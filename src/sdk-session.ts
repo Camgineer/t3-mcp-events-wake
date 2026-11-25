@@ -1,0 +1,312 @@
+import { createServer } from "node:http";
+
+import {
+  Client,
+  SdkHttpError,
+  StreamableHTTPClientTransport,
+  UnauthorizedError,
+  type FetchLike,
+} from "@modelcontextprotocol/client";
+
+import type { Config } from "./config.ts";
+import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadRead } from "./domain.ts";
+import { FileOAuthClientProvider } from "./oauth-file.ts";
+import {
+  EVENTS_LIST_METHOD,
+  EVENTS_POLL_METHOD,
+  THREAD_READ_TOOL,
+  assertWatchedTypes,
+  extensionAdvertised,
+  parseEventList,
+  parsePollPage,
+  pollParams,
+  type PollRequest,
+} from "./protocol.ts";
+import type { Logger } from "./redact.ts";
+import {
+  ReauthRequiredError,
+  StaleCursorError,
+  TransientError,
+  isStaleCursorMessage,
+  type EventsSession,
+  type ThreadReadResult,
+} from "./session.ts";
+
+function asRpcClient(client: Client): RpcClient {
+  return client as unknown as RpcClient;
+}
+
+const looseResult = {
+  "~standard": {
+    version: 1 as const,
+    vendor: "t3-mcp-events-wake",
+    validate: (value: unknown) => ({ value }),
+  },
+};
+
+type RpcClient = {
+  request(
+    request: { method: string; params?: Record<string, unknown> },
+    schema: typeof looseResult,
+  ): Promise<unknown>;
+  listTools(): Promise<{ tools?: Array<{ name?: string }> }>;
+  callTool(params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+  }): Promise<{ structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> }>;
+  getProtocolEra?(): string | undefined;
+  getDiscoverResult?(): { capabilities?: { extensions?: unknown } } | undefined;
+  getServerCapabilities?(): { extensions?: unknown } | undefined;
+  close(): Promise<void>;
+};
+
+export function withEventNameHeader(base: FetchLike): FetchLike {
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    const rawBody = typeof init?.body === "string" ? init.body : undefined;
+    if (rawBody && !headers.has("mcp-name") && !headers.has("Mcp-Name")) {
+      try {
+        const message = JSON.parse(rawBody) as { method?: unknown; params?: { name?: unknown } };
+        if (
+          (message.method === EVENTS_POLL_METHOD || message.method === "events/stream") &&
+          typeof message.params?.name === "string"
+        ) {
+          headers.set("Mcp-Name", message.params.name);
+        }
+      } catch {
+        return base(input, init);
+      }
+    }
+    return base(input, { ...init, headers });
+  };
+}
+
+function extensionsOf(client: RpcClient): unknown {
+  return (
+    client.getDiscoverResult?.()?.capabilities?.extensions ??
+    client.getServerCapabilities?.()?.extensions
+  );
+}
+
+export async function assertEventsReady(client: RpcClient): Promise<void> {
+  const era = client.getProtocolEra?.();
+  if (era !== undefined && era !== "modern") {
+    throw new Error(
+      `Server protocol revision is older than ${PROTOCOL_REVISION}. Events requires that revision.`,
+    );
+  }
+  if (!extensionAdvertised(extensionsOf(client))) {
+    throw new Error(
+      `Server does not advertise ${EVENTS_EXTENSION}. The server is too old or the extension is missing.`,
+    );
+  }
+  const listed = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const result = await client.request(
+      {
+        method: EVENTS_LIST_METHOD,
+        params: cursor ? { cursor } : {},
+      },
+      looseResult,
+    );
+    const parsed = parseEventList(result);
+    listed.push(...parsed.events);
+    if (!parsed.nextCursor) break;
+    cursor = parsed.nextCursor;
+  }
+  assertWatchedTypes(listed);
+}
+
+function toolPayload(result: {
+  structuredContent?: unknown;
+  content?: Array<{ type?: string; text?: string }>;
+}): unknown {
+  if (result.structuredContent !== undefined) return result.structuredContent;
+  const text = result.content?.find((block) => block.type === "text")?.text;
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+export function mapSdkError(error: unknown): Error {
+  if (error instanceof ReauthRequiredError) return error;
+  if (UnauthorizedError.isInstance(error)) return new ReauthRequiredError(401);
+  if (SdkHttpError.isInstance(error)) {
+    if (error.status === 401 || error.status === 403) return new ReauthRequiredError(error.status);
+    if (error.status >= 500 || error.status === 408 || error.status === 429) {
+      return new TransientError("mcp http transient failure");
+    }
+  }
+  if (error instanceof Error && isStaleCursorMessage(error.message)) return new StaleCursorError();
+  if (error instanceof Error && /timeout|ECONNRESET|EAI_AGAIN|fetch failed/i.test(error.message)) {
+    return new TransientError("mcp network failure");
+  }
+  return error instanceof Error ? error : new Error("mcp request failed");
+}
+
+export class SdkEventsSession implements EventsSession {
+  private readonly client: RpcClient;
+
+  constructor(client: RpcClient) {
+    this.client = client;
+  }
+
+  async assertReady(): Promise<void> {
+    try {
+      await assertEventsReady(this.client);
+    } catch (error) {
+      throw mapSdkError(error);
+    }
+  }
+
+  async poll(request: PollRequest) {
+    try {
+      const result = await this.client.request(
+        { method: EVENTS_POLL_METHOD, params: pollParams(request) },
+        looseResult,
+      );
+      return parsePollPage(result);
+    } catch (error) {
+      throw mapSdkError(error);
+    }
+  }
+
+  async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
+    try {
+      const listed = await this.client.listTools();
+      const present = listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) === true;
+      if (!present) return { available: false };
+      const result = await this.client.callTool({
+        name: THREAD_READ_TOOL,
+        arguments: {
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+        },
+      });
+      const view = parseThreadRead(toolPayload(result));
+      if (!view) return { available: false };
+      return { available: true, view };
+    } catch (error) {
+      const mapped = mapSdkError(error);
+      if (mapped instanceof ReauthRequiredError) throw mapped;
+      return { available: false };
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.client.close();
+  }
+}
+
+function clientOptions() {
+  return {
+    versionNegotiation: { mode: { pin: PROTOCOL_REVISION } },
+  } as const;
+}
+
+export function createMcpClient(): Client {
+  return new Client({ name: "t3-mcp-events-wake", version: "0.1.0" }, clientOptions());
+}
+
+export function createTransport(config: Config, onRedirect: (url: URL) => void): StreamableHTTPClientTransport {
+  const provider = new FileOAuthClientProvider(
+    config.oauthTokenPath,
+    {
+      client_name: "t3-mcp-events-wake",
+      redirect_uris: [config.oauthRedirectUrl],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    },
+    onRedirect,
+  );
+  return new StreamableHTTPClientTransport(new URL(config.t3McpUrl), {
+    authProvider: provider,
+    fetch: withEventNameHeader(globalThis.fetch),
+    onInsufficientScope: "throw",
+  });
+}
+
+function waitForCallback(
+  port: number,
+  timeoutMs: number,
+): { done: Promise<URLSearchParams>; close: () => void } {
+  let closeServer = () => undefined as void;
+  const done = new Promise<URLSearchParams>((resolve, reject) => {
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (url.pathname !== "/callback") {
+        response.statusCode = 404;
+        response.end("not found");
+        return;
+      }
+      response.statusCode = 200;
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p>");
+      server.close();
+      resolve(url.searchParams);
+    });
+    const timer = setTimeout(() => {
+      server.close();
+      reject(new Error("authorization timed out before the browser callback"));
+    }, timeoutMs);
+    closeServer = () => {
+      clearTimeout(timer);
+      server.close();
+    };
+    server.on("close", () => clearTimeout(timer));
+    server.listen(port, "127.0.0.1");
+    server.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  return { done, close: () => closeServer() };
+}
+
+export async function connectInteractive(
+  config: Config,
+  log: Logger,
+  onRedirect: (authorizationUrl: URL) => void,
+): Promise<SdkEventsSession> {
+  const callback = waitForCallback(config.oauthCallbackPort, config.oauthTimeoutMs);
+  let printed = false;
+  const open = (redirect: (url: URL) => void) => {
+    const client = createMcpClient();
+    const transport = createTransport(config, redirect);
+    return { client, transport };
+  };
+  const first = open((url) => {
+    printed = true;
+    onRedirect(url);
+  });
+  try {
+    await first.client.connect(first.transport);
+    callback.close();
+    return new SdkEventsSession(asRpcClient(first.client));
+  } catch (error) {
+    if (!UnauthorizedError.isInstance(error)) {
+      callback.close();
+      await first.transport.close().catch(() => undefined);
+      await first.client.close().catch(() => undefined);
+      throw mapSdkError(error);
+    }
+    if (!printed) log.log("re-authorization is required");
+    try {
+      const params = await callback.done;
+      await first.transport.finishAuth(params);
+      await first.transport.close().catch(() => undefined);
+      await first.client.close().catch(() => undefined);
+      const second = open(() => undefined);
+      await second.client.connect(second.transport);
+      return new SdkEventsSession(asRpcClient(second.client));
+    } catch (again) {
+      callback.close();
+      throw mapSdkError(again);
+    }
+  }
+}

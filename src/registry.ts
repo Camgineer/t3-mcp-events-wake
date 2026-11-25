@@ -1,0 +1,52 @@
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+import type { Registration } from "./domain.ts";
+
+export type RegistryFile = {
+  schemaVersion: 1;
+  updatedAt: string;
+  destinationHint: "configured in the Grok Bot routine prompt, not in this file";
+  registrations: Array<{
+    environmentId: string;
+    threadId: string;
+    runId: string | null;
+    projectId: string | null;
+    title: string | null;
+    link: string | null;
+    registeredAt: string;
+    lastEventType: Registration["lastEventType"];
+    lastEventId: string | null;
+    lastKnownStatus: Registration["lastKnownStatus"];
+    lastOutcome: Registration["lastOutcome"];
+  }>;
+};
+
+export function registryDocument(registrations: readonly Registration[], updatedAt: string): RegistryFile {
+  return {
+    schemaVersion: 1,
+    updatedAt,
+    destinationHint: "configured in the Grok Bot routine prompt, not in this file",
+    registrations: registrations.map((registration) => ({
+      environmentId: registration.environmentId,
+      threadId: registration.threadId,
+      runId: registration.runId,
+      projectId: registration.projectId,
+      title: registration.title,
+      link: registration.link,
+      registeredAt: registration.registeredAt,
+      lastEventType: registration.lastEventType,
+      lastEventId: registration.lastEventId,
+      lastKnownStatus: registration.lastKnownStatus,
+      lastOutcome: registration.lastOutcome,
+    })),
+  };
+}
+
+export function writeRegistry(path: string, registrations: readonly Registration[], updatedAt: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.tmp`;
+  const body = `${JSON.stringify(registryDocument(registrations, updatedAt), null, 2)}\n`;
+  writeFileSync(temporary, body, { mode: 0o644 });
+  renameSync(temporary, path);
+}

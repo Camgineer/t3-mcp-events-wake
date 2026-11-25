@@ -1,0 +1,14 @@
+node_modules/
+data/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+oauth-tokens.json
+*tokens*.json
+*.tar.gz
+coverage/
+dist/
