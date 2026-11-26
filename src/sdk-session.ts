@@ -15,12 +15,13 @@ import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
   THREAD_READ_TOOL,
-  assertWatchedTypes,
   extensionAdvertised,
   parseEventList,
   parsePollPage,
   pollParams,
+  selectPollTypes,
   type PollRequest,
+  type PollSelection,
 } from "./protocol.ts";
 import type { Logger } from "./redact.ts";
 import {
@@ -88,7 +89,7 @@ function extensionsOf(client: RpcClient): unknown {
   );
 }
 
-export async function assertEventsReady(client: RpcClient): Promise<void> {
+export async function assertEventsReady(client: RpcClient): Promise<PollSelection> {
   const era = client.getProtocolEra?.();
   if (era !== undefined && era !== "modern") {
     throw new Error(
@@ -115,7 +116,7 @@ export async function assertEventsReady(client: RpcClient): Promise<void> {
     if (!parsed.nextCursor) break;
     cursor = parsed.nextCursor;
   }
-  assertWatchedTypes(listed);
+  return selectPollTypes(listed);
 }
 
 function toolPayload(result: {
@@ -155,9 +156,9 @@ export class SdkEventsSession implements EventsSession {
     this.client = client;
   }
 
-  async assertReady(): Promise<void> {
+  async assertReady(): Promise<PollSelection> {
     try {
-      await assertEventsReady(this.client);
+      return await assertEventsReady(this.client);
     } catch (error) {
       throw mapSdkError(error);
     }

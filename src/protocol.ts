@@ -1,8 +1,8 @@
 import {
-  WATCHED_EVENT_TYPES,
+  PR_WATCH_WAKE,
+  REQUIRED_EVENT_TYPES,
+  type PollEventType,
   type PollPage,
-  type WatchedEventType,
-  isWatchedEventType,
 } from "./domain.ts";
 
 export const EVENTS_LIST_METHOD = "events/list";
@@ -17,7 +17,7 @@ export type PollArguments = {
 };
 
 export type PollRequest = {
-  name: WatchedEventType;
+  name: PollEventType;
   arguments: PollArguments;
   cursor: string | null;
   maxEvents?: number;
@@ -106,23 +106,55 @@ export function parseEventList(raw: unknown): { events: ListedEventType[]; nextC
   };
 }
 
-export function assertWatchedTypes(listed: readonly ListedEventType[]): void {
+export type PollSelection = {
+  pollTypes: PollEventType[];
+  watch: "absent" | "not_pollable" | "polling";
+  unknownNames: string[];
+};
+
+function isPollable(delivery: readonly string[]): boolean {
+  return delivery.length === 0 || delivery.includes("poll");
+}
+
+export function selectPollTypes(listed: readonly ListedEventType[]): PollSelection {
   const missing: string[] = [];
-  for (const required of WATCHED_EVENT_TYPES) {
+  const pollTypes: PollEventType[] = [];
+  for (const required of REQUIRED_EVENT_TYPES) {
     const found = listed.find((event) => event.name === required);
     if (!found) {
       missing.push(required);
       continue;
     }
-    if (found.delivery.length > 0 && !found.delivery.includes("poll")) {
+    if (!isPollable(found.delivery)) {
       missing.push(`${required} (poll delivery is not advertised)`);
+      continue;
     }
+    pollTypes.push(required);
   }
   if (missing.length > 0) {
     throw new Error(
       `events/list is missing watched types: ${missing.join(", ")}. Refusing to poll.`,
     );
   }
+  const watchEntry = listed.find((event) => event.name === PR_WATCH_WAKE);
+  let watch: PollSelection["watch"] = "absent";
+  if (watchEntry) {
+    if (isPollable(watchEntry.delivery)) {
+      watch = "polling";
+      pollTypes.push(PR_WATCH_WAKE);
+    } else {
+      watch = "not_pollable";
+    }
+  }
+  const known = new Set<string>([...REQUIRED_EVENT_TYPES, PR_WATCH_WAKE]);
+  const unknownNames: string[] = [];
+  const seen = new Set<string>();
+  for (const event of listed) {
+    if (known.has(event.name) || seen.has(event.name)) continue;
+    seen.add(event.name);
+    unknownNames.push(event.name);
+  }
+  return { pollTypes, watch, unknownNames };
 }
 
 export function extensionAdvertised(extensions: unknown): boolean {
@@ -130,6 +162,3 @@ export function extensionAdvertised(extensions: unknown): boolean {
   return record !== undefined && Object.prototype.hasOwnProperty.call(record, "io.modelcontextprotocol/events");
 }
 
-export function isWatchedName(value: string): value is WatchedEventType {
-  return isWatchedEventType(value);
-}

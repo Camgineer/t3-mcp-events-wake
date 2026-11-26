@@ -19,6 +19,7 @@ export type RegistryFile = {
     lastEventId: string | null;
     lastKnownStatus: Registration["lastKnownStatus"];
     lastOutcome: Registration["lastOutcome"];
+    lastNoticeClass: Registration["lastNoticeClass"];
   }>;
 };
 
@@ -39,6 +40,7 @@ export function registryDocument(registrations: readonly Registration[], updated
       lastEventId: registration.lastEventId,
       lastKnownStatus: registration.lastKnownStatus,
       lastOutcome: registration.lastOutcome,
+      lastNoticeClass: registration.lastNoticeClass,
     })),
   };
 }

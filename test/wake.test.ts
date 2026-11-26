@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { SdkErrorCode, SdkHttpError, UnauthorizedError } from "@modelcontextprotocol/client";
@@ -10,6 +11,7 @@ import { SdkErrorCode, SdkHttpError, UnauthorizedError } from "@modelcontextprot
 import { iso, type Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { EVENTS_EXTENSION, type Registration } from "../src/domain.ts";
+import { parsePrUrl } from "../src/notice.ts";
 import { runCycles } from "../src/loop.ts";
 import { FileOAuthClientProvider } from "../src/oauth-file.ts";
 import { pollParams } from "../src/protocol.ts";
@@ -301,7 +303,9 @@ test("events readiness requires the extension and both watched types", async () 
     },
     async close() {},
   };
-  await assertEventsReady(ready);
+  const selection = await assertEventsReady(ready);
+  assert.deepEqual(selection.pollTypes, ["thread.run_settled", "thread.needs_input"]);
+  assert.equal(selection.watch, "absent");
   await assert.rejects(
     () => assertEventsReady({ ...ready, getServerCapabilities: () => ({ extensions: {} }) }),
     /does not advertise/,
@@ -442,11 +446,16 @@ test("first start uses cursor null and wakes an already settled run", async () =
         outcome: "completed",
         kind: null,
         untrusted: true,
+        notice: { class: "coding_round_incomplete" },
       });
       assert.equal(ctx.hits[0]?.authorization === `Bearer ${SECRET}`, true);
       assert.equal(JSON.stringify(ctx.hits).includes("evt_history"), false);
       assert.equal(polls(ctx).every((call) => call.params.cursor === null), true);
       assert.equal(polls(ctx).length, 2);
+      assert.deepEqual(
+        polls(ctx).map((call) => call.params.name),
+        ["thread.run_settled", "thread.needs_input"],
+      );
       const first = polls(ctx)[0];
       assert.equal(first?.mcpName, "thread.run_settled");
       const args = first?.params.arguments as { threadIds?: string[]; includeSubagentChildren?: boolean };
@@ -460,7 +469,7 @@ test("first start uses cursor null and wakes an already settled run", async () =
         registry.destinationHint,
         "configured in the Grok Bot routine prompt, not in this file",
       );
-      assert.equal(registry.registrations[0]?.lastKnownStatus, "settled");
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "turn_ended");
       assert.equal(registry.registrations[0]?.lastEventId, null);
     },
   );
@@ -747,4 +756,505 @@ test("rate limit leaves the rest of a burst pending", async () => {
     },
     { config: { maxSendsPerHour: 2 } },
   );
+});
+
+function listedWith(
+  extra: Array<{ name: string; delivery: string[] }> = [],
+): RpcResult {
+  return {
+    result: {
+      events: [
+        { name: "thread.run_settled", delivery: ["poll"] },
+        { name: "thread.needs_input", delivery: ["poll"] },
+        ...extra,
+      ],
+    },
+  };
+}
+
+function watchData(
+  summary: string,
+  outcome = "updated",
+  threadId = THREAD_ID,
+) {
+  return {
+    occurredAt: WHEN,
+    projectId: PROJECT_ID,
+    threadId,
+    isSubagentChild: false,
+    pullRequests: [{ host: "github.com", repository: "acme/app", number: 12 }],
+    outcome,
+    summary,
+    watchEnded: summary.includes("stopped watching"),
+  };
+}
+
+function pollNames(ctx: Fixture): string[] {
+  return polls(ctx).map((call) => String(call.params.name));
+}
+
+test("parsePrUrl keeps an https pull request and rejects dirty input", () => {
+  assert.equal(
+    parsePrUrl("https://github.com/acme/app/pull/12?diff=1#files"),
+    "https://github.com/acme/app/pull/12",
+  );
+  assert.equal(
+    parsePrUrl("https://gitlab.com/group/proj/-/merge_requests/3"),
+    "https://gitlab.com/group/proj/-/merge_requests/3",
+  );
+  assert.equal(parsePrUrl("http://github.com/acme/app/pull/12"), undefined);
+  assert.equal(parsePrUrl("https://example.invalid/threads/fixture"), undefined);
+  assert.equal(parsePrUrl("https://github.com/acme/app/pull/0"), undefined);
+});
+
+test("a non-pollable watch and an unknown listed name are not polled", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") {
+        return listedWith([
+          { name: "pr.watch_wake", delivery: ["webhook"] },
+          { name: "widget.unknown", delivery: ["poll"] },
+        ]);
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock);
+      await cycle(ctx);
+      assert.deepEqual(pollNames(ctx), ["thread.run_settled", "thread.needs_input"]);
+      assert.equal(ctx.hits.length, 0);
+      const mentions = ctx.lines.filter((line) => line.includes("unknown event type=widget.unknown"));
+      assert.equal(mentions.length, 1);
+      assert.equal(ctx.lines.some((line) => line.includes("unknown event type=pr.watch_wake")), false);
+    },
+  );
+});
+
+test("a run-scoped registration receives checks passed as ci_succeeded", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") {
+        return listedWith([{ name: "pr.watch_wake", delivery: [] }]);
+      }
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_pass", watchData("#12: checks passed", "completed"))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      assert.equal(pollNames(ctx).includes("pr.watch_wake"), true);
+      assert.equal(ctx.hits.length, 1);
+      const body = ctx.hits[0]?.body as {
+        eventType: string;
+        outcome: null;
+        kind: null;
+        runId: null;
+        watchOutcome: string;
+        notice: { class: string; prUrl: string | null };
+      };
+      assert.equal(body.eventType, "pr.watch_wake");
+      assert.equal(body.outcome, null);
+      assert.equal(body.kind, null);
+      assert.equal(body.runId, null);
+      assert.equal(body.watchOutcome, "completed");
+      assert.equal(body.notice.class, "ci_succeeded");
+      assert.equal(body.notice.prUrl, "https://github.com/acme/app/pull/12");
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string; lastOutcome: string | null }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "running");
+      assert.equal(registry.registrations[0]?.lastOutcome, null);
+    },
+  );
+});
+
+test("checks failed and checks finished become ci_failed", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [
+              pollEvent("evt_fail", watchData("#12: checks failed", "failed")),
+              pollEvent("evt_finished", watchData("#12: checks finished", "failed")),
+            ],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      const notices = ctx.hits.map((hit) => (hit.body as { notice: { class: string } }).notice.class);
+      assert.deepEqual(notices, ["ci_failed", "ci_failed"]);
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "running");
+    },
+  );
+});
+
+test("a merged watch with outcome completed is watch_noted and does not settle", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_merged", watchData("#12: merged, stopped watching", "completed"))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      const body = ctx.hits[0]?.body as {
+        outcome: string | null;
+        watchOutcome: string;
+        watchEnded: boolean;
+        notice: { class: string };
+      };
+      assert.equal(body.notice.class, "watch_noted");
+      assert.equal(body.outcome, null);
+      assert.equal(body.watchOutcome, "completed");
+      assert.equal(body.watchEnded, true);
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string; lastOutcome: string | null }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "running");
+      assert.equal(registry.registrations[0]?.lastOutcome, null);
+      assert.notEqual(registry.registrations[0]?.lastKnownStatus, "settled");
+    },
+  );
+});
+
+test("a read failure summary is watch_noted and not ci_failed", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_read", watchData("could not read it; checks failed", "failed"))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      const notice = (ctx.hits[0]?.body as { notice: { class: string } }).notice;
+      assert.equal(notice.class, "watch_noted");
+      assert.notEqual(notice.class, "ci_failed");
+    },
+  );
+});
+
+test("a registration pull request link on a turn is coding_round_finished", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll" && call.params.name === "thread.run_settled") {
+        return {
+          result: {
+            events: [pollEvent("evt_turn", settledData(RUN_ID))],
+            cursor: "turn",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { link: "https://github.com/acme/app/pull/12" });
+      await cycle(ctx);
+      const body = ctx.hits[0]?.body as {
+        eventType: string;
+        outcome: string;
+        notice: { class: string; prUrl?: string };
+      };
+      assert.equal(body.eventType, "thread.run_settled");
+      assert.equal(body.outcome, "completed");
+      assert.equal(body.notice.class, "coding_round_finished");
+      assert.equal(body.notice.prUrl, "https://github.com/acme/app/pull/12");
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string; lastOutcome: string | null }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "turn_ended");
+      assert.equal(registry.registrations[0]?.lastOutcome, "completed");
+    },
+  );
+});
+
+test("approval kind is approval_reminder and user_input is user_question", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll" && call.params.name === "thread.needs_input") {
+        return {
+          result: {
+            events: [
+              pollEvent("evt_approve", inputData("req-approve")),
+              pollEvent("evt_ask", { ...inputData("req-ask"), kind: "user_input" }),
+            ],
+            cursor: "input",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running", lastOutcome: "completed" });
+      await cycle(ctx);
+      const bodies = ctx.hits.map((hit) => hit.body as {
+        kind: string;
+        outcome: string | null;
+        notice: { class: string; requestId: string | null };
+      });
+      assert.equal(bodies[0]?.kind, "approval");
+      assert.equal(bodies[0]?.notice.class, "approval_reminder");
+      assert.equal(bodies[0]?.notice.requestId, "req-approve");
+      assert.equal(bodies[1]?.kind, "user_input");
+      assert.equal(bodies[1]?.notice.class, "user_question");
+      assert.equal(bodies[1]?.notice.requestId, "req-ask");
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string; lastOutcome: string | null }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "needs_input");
+      assert.equal(registry.registrations[0]?.lastOutcome, "completed");
+    },
+  );
+});
+
+test("checks await approval is approval_reminder and sets needs_input", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_await", watchData("#12: checks await approval", "updated"))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      const body = ctx.hits[0]?.body as {
+        requestId: string | null;
+        notice: { class: string; requestId: string | null };
+      };
+      assert.equal(body.notice.class, "approval_reminder");
+      assert.equal(body.notice.requestId, null);
+      assert.equal(body.requestId, null);
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ lastKnownStatus: string; lastOutcome: string | null }>;
+      };
+      assert.equal(registry.registrations[0]?.lastKnownStatus, "needs_input");
+      assert.equal(registry.registrations[0]?.lastOutcome, null);
+    },
+  );
+});
+
+test("an unregistered thread is not posted", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_other", watchData("#12: checks passed", "completed", OTHER_THREAD))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock);
+      await cycle(ctx);
+      assert.equal(ctx.hits.length, 0);
+    },
+  );
+});
+
+test("an event data.type other than the poll name is not forwarded", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll" && call.params.name === "thread.run_settled") {
+        return {
+          result: {
+            events: [pollEvent("evt_odd", { ...settledData(RUN_ID), type: "widget.odd" })],
+            cursor: "odd",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock);
+      await cycle(ctx);
+      assert.equal(ctx.hits.length, 0);
+      assert.equal(
+        ctx.lines.some((line) => line.includes(`unknown event type=widget.odd thread=${THREAD_ID} not forwarded`)),
+        true,
+      );
+    },
+  );
+});
+
+test("an empty summary is forwarded as watch_noted", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [
+              pollEvent("evt_empty", watchData("", "updated")),
+              pollEvent("evt_mixed", watchData("#12: checks passed but checks failed", "failed")),
+            ],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
+      await cycle(ctx);
+      const notices = ctx.hits.map((hit) => (hit.body as { notice: { class: string } }).notice.class);
+      assert.deepEqual(notices, ["watch_noted", "watch_noted"]);
+    },
+  );
+});
+
+test("the earliest matching registration is the only row a watch updates", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedWith([{ name: "pr.watch_wake", delivery: ["poll"] }]);
+      if (call.method === "events/poll" && call.params.name === "pr.watch_wake") {
+        return {
+          result: {
+            events: [pollEvent("evt_one", watchData("#12: checks passed", "completed"))],
+            cursor: "watch",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      register(ctx.store, {
+        runId: RUN_ID,
+        registeredAt: "2026-11-01T00:00:00.000Z",
+        snapshotted: true,
+        lastKnownStatus: "running",
+      });
+      register(ctx.store, {
+        runId: RUN_TWO,
+        registeredAt: "2026-11-02T00:00:00.000Z",
+        snapshotted: true,
+        lastKnownStatus: "running",
+      });
+      ctx.store.setBootstrapped(iso(ctx.clock));
+      ctx.store.saveCursor("thread.run_settled", "cursor-kept", iso(ctx.clock));
+      ctx.store.saveCursor("thread.needs_input", "cursor-kept", iso(ctx.clock));
+      await cycle(ctx);
+      assert.equal(ctx.hits.length, 1);
+      assert.equal((ctx.hits[0]?.body as { environmentId: string }).environmentId, ENV_ID);
+      const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
+        registrations: Array<{ runId: string | null; lastNoticeClass: string | null; lastKnownStatus: string }>;
+      };
+      const earliest = registry.registrations.find((row) => row.runId === RUN_ID);
+      const later = registry.registrations.find((row) => row.runId === RUN_TWO);
+      assert.equal(earliest?.lastNoticeClass, "ci_succeeded");
+      assert.equal(earliest?.lastKnownStatus, "running");
+      assert.equal(later?.lastNoticeClass, null);
+      assert.equal(later?.lastKnownStatus, "running");
+    },
+  );
+});
+
+test("a stored settled status is read back as turn_ended", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "t3-wake-legacy-"));
+  const databasePath = join(dir, "wake.sqlite");
+  try {
+    const first = new Store(databasePath);
+    first.upsertRegistration(
+      emptyRegistration({
+        environmentId: ENV_ID,
+        threadId: THREAD_ID,
+        runId: RUN_ID,
+        projectId: PROJECT_ID,
+        title: null,
+        link: null,
+        registeredAt: WHEN,
+      }),
+    );
+    first.close();
+    const db = new DatabaseSync(databasePath);
+    db.prepare("UPDATE registration SET last_known_status = ?").run("settled");
+    db.close();
+    const second = new Store(databasePath);
+    try {
+      assert.equal(second.listRegistrations()[0]?.lastKnownStatus, "turn_ended");
+    } finally {
+      second.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

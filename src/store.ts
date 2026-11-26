@@ -4,12 +4,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   isOutcome,
-  isWatchedEventType,
-  type Outcome,
+  isPollEventType,
+  type PollEventType,
   type Registration,
   type Wake,
-  type WatchedEventType,
 } from "./domain.ts";
+import { activityAfter, isNoticeClass, type Activity } from "./notice.ts";
 
 type Row = Record<string, unknown>;
 
@@ -26,7 +26,7 @@ export type OutboxCounts = {
 };
 
 export type CursorView = {
-  eventType: WatchedEventType;
+  eventType: PollEventType;
   cursor: string | null;
   updatedAt: string | null;
 };
@@ -99,10 +99,18 @@ export class Store {
         last_event_id TEXT,
         last_known_status TEXT NOT NULL,
         last_outcome TEXT,
+        last_notice_class TEXT,
         snapshotted INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (environment_id, thread_id, run_key)
       );
     `);
+    this.ensureNoticeColumn();
+  }
+
+  private ensureNoticeColumn(): void {
+    const rows = this.db.prepare("PRAGMA table_info(registration)").all() as Row[];
+    const present = rows.some((row) => text(row, "name") === "last_notice_class");
+    if (!present) this.db.exec("ALTER TABLE registration ADD COLUMN last_notice_class TEXT");
   }
 
   close(): void {
@@ -160,7 +168,7 @@ export class Store {
     return row ? text(row, "value") : null;
   }
 
-  getCursor(eventType: WatchedEventType): string | null {
+  getCursor(eventType: PollEventType): string | null {
     const row = this.db.prepare("SELECT cursor FROM cursor WHERE event_type = ?").get(eventType) as
       | Row
       | undefined;
@@ -172,7 +180,7 @@ export class Store {
     const rows = this.db.prepare("SELECT event_type, cursor, updated_at FROM cursor").all() as Row[];
     return rows.flatMap((row) => {
       const eventType = text(row, "event_type");
-      if (!eventType || !isWatchedEventType(eventType)) return [];
+      if (!eventType || !isPollEventType(eventType)) return [];
       return [
         {
           eventType,
@@ -183,7 +191,7 @@ export class Store {
     });
   }
 
-  saveCursor(eventType: WatchedEventType, cursor: string | null, updatedAt: string): void {
+  saveCursor(eventType: PollEventType, cursor: string | null, updatedAt: string): void {
     this.db
       .prepare(
         `INSERT INTO cursor (event_type, cursor, updated_at) VALUES (?, ?, ?)
@@ -278,8 +286,9 @@ export class Store {
       .prepare(
         `INSERT INTO registration (
            environment_id, thread_id, run_key, project_id, title, link, registered_at,
-           last_event_type, last_event_id, last_known_status, last_outcome, snapshotted
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           last_event_type, last_event_id, last_known_status, last_outcome, last_notice_class,
+           snapshotted
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(environment_id, thread_id, run_key) DO UPDATE SET
            project_id = excluded.project_id,
            title = COALESCE(excluded.title, registration.title),
@@ -288,6 +297,7 @@ export class Store {
            last_event_id = excluded.last_event_id,
            last_known_status = excluded.last_known_status,
            last_outcome = excluded.last_outcome,
+           last_notice_class = excluded.last_notice_class,
            snapshotted = excluded.snapshotted`,
       )
       .run(
@@ -302,6 +312,7 @@ export class Store {
         registration.lastEventId,
         registration.lastKnownStatus,
         registration.lastOutcome,
+        registration.lastNoticeClass,
         registration.snapshotted ? 1 : 0,
       );
   }
@@ -319,7 +330,8 @@ export class Store {
     const rows = this.db
       .prepare(
         `SELECT environment_id, thread_id, run_key, project_id, title, link, registered_at,
-                last_event_type, last_event_id, last_known_status, last_outcome, snapshotted
+                last_event_type, last_event_id, last_known_status, last_outcome, last_notice_class,
+                snapshotted
          FROM registration ORDER BY registered_at`,
       )
       .all() as Row[];
@@ -330,7 +342,7 @@ export class Store {
     const runKey = text(row, "run_key");
     const lastEventType = text(row, "last_event_type");
     const lastOutcome = text(row, "last_outcome");
-    const status = text(row, "last_known_status");
+    const noticeClass = text(row, "last_notice_class");
     return {
       environmentId: text(row, "environment_id") ?? "",
       threadId: text(row, "thread_id") ?? "",
@@ -339,13 +351,11 @@ export class Store {
       title: text(row, "title"),
       link: text(row, "link"),
       registeredAt: text(row, "registered_at") ?? "",
-      lastEventType: lastEventType && isWatchedEventType(lastEventType) ? lastEventType : null,
+      lastEventType: lastEventType && isPollEventType(lastEventType) ? lastEventType : null,
       lastEventId: text(row, "last_event_id"),
-      lastKnownStatus:
-        status === "running" || status === "settled" || status === "needs_input" || status === "unknown"
-          ? status
-          : "unknown",
+      lastKnownStatus: readActivity(text(row, "last_known_status") ?? ""),
       lastOutcome: lastOutcome && isOutcome(lastOutcome) ? lastOutcome : null,
+      lastNoticeClass: noticeClass && isNoticeClass(noticeClass) ? noticeClass : null,
       snapshotted: numberValue(row, "snapshotted") === 1,
     };
   }
@@ -366,16 +376,25 @@ export function emptyRegistration(input: {
     lastEventId: null,
     lastKnownStatus: "unknown",
     lastOutcome: null,
+    lastNoticeClass: null,
     snapshotted: false,
   };
 }
 
-export function applyWakeToRegistration(
+export function readActivity(stored: string): Activity {
+  if (stored === "settled") return "turn_ended";
+  if (stored === "running" || stored === "needs_input" || stored === "turn_ended" || stored === "unknown") {
+    return stored;
+  }
+  return "unknown";
+}
+
+export function nextRegistration(
   registration: Registration,
   wake: Wake,
   view?: { projectId: string | null; title: string | null; link: string | null },
 ): Registration {
-  const outcome: Outcome | null = wake.body.outcome;
+  const lastOutcome = wake.body.eventType === "thread.run_settled" ? wake.body.outcome : registration.lastOutcome;
   return {
     ...registration,
     projectId: view?.projectId ?? wake.body.projectId ?? registration.projectId,
@@ -383,8 +402,9 @@ export function applyWakeToRegistration(
     link: view?.link ?? registration.link,
     lastEventType: wake.body.eventType,
     lastEventId: wake.body.eventId,
-    lastKnownStatus: wake.body.eventType === "thread.run_settled" ? "settled" : "needs_input",
-    lastOutcome: wake.body.eventType === "thread.run_settled" ? outcome : registration.lastOutcome,
+    lastKnownStatus: activityAfter(registration.lastKnownStatus, wake.body.notice),
+    lastOutcome,
+    lastNoticeClass: wake.body.notice.class,
     snapshotted: true,
   };
 }

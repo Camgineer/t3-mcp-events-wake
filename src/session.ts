@@ -1,5 +1,5 @@
-import type { PollPage, ThreadReadView, WatchedEventType } from "./domain.ts";
-import type { PollRequest } from "./protocol.ts";
+import type { PollPage, ThreadReadView } from "./domain.ts";
+import type { PollRequest, PollSelection } from "./protocol.ts";
 
 export class ReauthRequiredError extends Error {
   readonly status: 401 | 403;
@@ -29,7 +29,7 @@ export type ThreadReadResult =
   | { available: true; view: ThreadReadView };
 
 export type EventsSession = {
-  assertReady(): Promise<void>;
+  assertReady(): Promise<PollSelection>;
   poll(request: PollRequest): Promise<PollPage>;
   readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult>;
   close(): Promise<void>;
@@ -38,5 +38,3 @@ export type EventsSession = {
 export function isStaleCursorMessage(message: string): boolean {
   return /cursor/i.test(message) && /(expired|stale|unknown|invalid|rejected)/i.test(message);
 }
-
-export type WatchedPoll = PollRequest & { name: WatchedEventType };

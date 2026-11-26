@@ -5,11 +5,12 @@ import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
   THREAD_READ_TOOL,
-  assertWatchedTypes,
   parseEventList,
   parsePollPage,
   pollParams,
+  selectPollTypes,
   type PollRequest,
+  type PollSelection,
 } from "../src/protocol.ts";
 import {
   ReauthRequiredError,
@@ -92,9 +93,9 @@ export class JsonRpcEventsSession implements EventsSession {
     this.endpoint = endpoint;
   }
 
-  async assertReady(): Promise<void> {
+  async assertReady(): Promise<PollSelection> {
     const result = await this.rpc(EVENTS_LIST_METHOD, {});
-    assertWatchedTypes(parseEventList(result).events);
+    return selectPollTypes(parseEventList(result).events);
   }
 
   async poll(request: PollRequest) {

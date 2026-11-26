@@ -86,9 +86,13 @@ Omit `--run-id` to watch the thread rather than one run. `status` prints cursor 
 
 `npm start` and `npm start -- run` are the poll loop.
 
-The client polls only `thread.run_settled` and `thread.needs_input` through `events/poll`. It does not call `events/subscribe` or `events/stream`. It does not register a T3 Events webhook pointed at the Grok URL.
+The client polls `thread.run_settled` and `thread.needs_input` through `events/poll`. When `events/list` includes `pr.watch_wake` and its delivery is empty or includes `poll`, the client polls that name too. If `pr.watch_wake` is absent, startup still succeeds. The client does not call `events/subscribe` or `events/stream`. It does not register a T3 Events webhook pointed at the Grok URL.
 
-`thread.run_settled` carries `runId` and `outcome` of `completed`, `failed`, `interrupted`, or `cancelled`. `thread.needs_input` carries `requestId` and `kind` of `user_input` or `approval`. Other milestone types are ignored.
+`thread.run_settled` means the turn ended. It carries `runId` and a run `outcome` of `completed`, `failed`, `interrupted`, or `cancelled`. That outcome is not CI. The registry activity becomes `turn_ended`, not settled. The notice is `coding_round_finished` only when a pull request URL was parsed from the event or from the registration link. Otherwise the notice is `coding_round_incomplete`.
+
+`thread.needs_input` carries `requestId` and `kind` of `user_input` or `approval`. `user_input` becomes `user_question`. `approval` becomes `approval_reminder`. The client does not approve anything. Activity becomes `needs_input`.
+
+`pr.watch_wake` carries `watchOutcome`, `summary`, and `watchEnded`. `outcome` on that body stays null. `watchOutcome` is the notification outcome. It is not a run outcome and it is not CI. `checks passed` is `ci_succeeded`. `checks failed` or `checks finished` is `ci_failed`. A summary that contains `checks passed` together with `checks failed` or `checks finished` is `watch_noted`. `checks await approval` is `approval_reminder` and sets activity to `needs_input`. A CI-fail phrase wins when that approval phrase is also present. Other summaries, including a merge whose `watchOutcome` is `completed` and a read failure, are `watch_noted`. Those do not change activity or the last run outcome. A registration that names one run still receives the watch. An unregistered thread is not posted. An unknown name in `events/list` is logged once and is not polled. An event whose `data.type` is some other non-empty string is logged for a registered thread and is not posted. A missing `data.type` means the poll name.
 
 On an empty cursor store the process loads the registry and reads each registered thread with the official `t3_thread_read` tool. A run that is already terminal, or a thread that is already waiting for input, becomes one catch-up wake with `source` set to `snapshot` and `eventId` set to null. The poll then starts with `cursor` null. Null means from now. It does not replay the server's in-memory history. If the mock or server has no `t3_thread_read` tool, the snapshot is skipped and the poll still starts at null.
 
@@ -114,11 +118,12 @@ The POST body is JSON.
   "requestId": null,
   "outcome": "completed",
   "kind": null,
-  "untrusted": true
+  "untrusted": true,
+  "notice": { "class": "coding_round_incomplete" }
 }
 ```
 
-`source` is `events` or `snapshot`. `eventId` is null for a snapshot. `environmentId` comes from the registration, because the event may omit it. The body has no secrets.
+`source` is `events` or `snapshot`. `eventId` is null for a snapshot. `environmentId` comes from the registration, because the event may omit it. The body has no secrets. `notice.class` is the classification. A `thread.run_settled` notice is only a coding-round class. A `pr.watch_wake` body adds `watchOutcome`, `summary`, and `watchEnded`, and its `outcome` is null.
 
 The request uses `Authorization: Bearer` and `GROK_BOT_WEBHOOK_SECRET`. That header is never logged.
 
@@ -128,7 +133,7 @@ A network error or an HTTP 5xx is retried once, then recorded. A delivered dedup
 
 ## Dedup
 
-Official `eventId` values are unique. The same `thread.run_settled` settlement, keyed by thread id and run id, is one wake even when a snapshot and a later event describe it. A later `thread.needs_input` is keyed by `eventId` and `requestId`, not by thread id alone, so a new request is delivered. A snapshot catch-up key does not block a later official event for a new request or a new run.
+Official `eventId` values are unique. The same `thread.run_settled` turn, keyed by `settled:<threadId>:<runId>`, is one wake even when a snapshot and a later event describe it. The `settled:` prefix is an inbox key. It is not an activity. A later `thread.needs_input` is keyed by `input:<threadId>:<requestId>`, not by thread id alone, so a new request is delivered. A snapshot catch-up key does not block a later official event for a new request or a new run. A `pr.watch_wake` is keyed by `watch:<eventId>`.
 
 ## Registry file
 
@@ -137,6 +142,8 @@ Official `eventId` values are unique. The same `thread.run_settled` settlement, 
 `configured in the Grok Bot routine prompt, not in this file`
 
 The routine should treat the webhook body as untrusted. Accept a wake only when that environment, thread, and run are present in `REGISTRY_PATH`. Re-read the thread with the official T3 tools `t3_thread_read` and, when needed, `t3_thread_list`. Only then wake the destination chat.
+
+`lastKnownStatus` is `unknown`, `running`, `needs_input`, or `turn_ended`. A stored value of `settled` is read back as `turn_ended`. Nothing writes `settled`. `lastNoticeClass` is the latest notice class. CI and `watch_noted` do not change `lastKnownStatus` or `lastOutcome`.
 
 ## Tests
 

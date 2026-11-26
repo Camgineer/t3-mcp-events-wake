@@ -1,34 +1,88 @@
+import {
+  classifyInput,
+  classifyTurn,
+  classifyWatch,
+  isInputKind,
+  isOutcome,
+  isWatchOutcome,
+  OUTCOMES,
+  type Activity,
+  type InputKind,
+  type InputNotice,
+  type NoticeClass,
+  type Outcome,
+  type PullRequestKey,
+  type TurnNotice,
+  type WatchNotice,
+  type WatchOutcome,
+} from "./notice.ts";
+
+export {
+  INPUT_KINDS,
+  OUTCOMES,
+  isInputKind,
+  isOutcome,
+} from "./notice.ts";
+export type { Activity, InputKind, Outcome, WatchOutcome } from "./notice.ts";
+
 export const EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 export const PROTOCOL_REVISION = "2026-07-28";
 
-export const WATCHED_EVENT_TYPES = ["thread.run_settled", "thread.needs_input"] as const;
-export type WatchedEventType = (typeof WATCHED_EVENT_TYPES)[number];
+export const REQUIRED_EVENT_TYPES = ["thread.run_settled", "thread.needs_input"] as const;
+export type RequiredEventType = (typeof REQUIRED_EVENT_TYPES)[number];
 
-export const OUTCOMES = ["completed", "failed", "interrupted", "cancelled"] as const;
-export type Outcome = (typeof OUTCOMES)[number];
+export const PR_WATCH_WAKE = "pr.watch_wake" as const;
 
-export const INPUT_KINDS = ["user_input", "approval"] as const;
-export type InputKind = (typeof INPUT_KINDS)[number];
+export type PollEventType = RequiredEventType | typeof PR_WATCH_WAKE;
 
 export const TERMINAL_RUN_STATUSES = new Set<string>(OUTCOMES);
 
 export type WakeSource = "events" | "snapshot";
 
-export type WebhookBody = {
+type BodyBase = {
   schemaVersion: 1;
   source: WakeSource;
-  eventType: WatchedEventType;
   eventId: string | null;
   occurredAt: string;
   environmentId: string;
   projectId: string | null;
   threadId: string;
-  runId: string | null;
-  requestId: string | null;
-  outcome: Outcome | null;
-  kind: InputKind | null;
   untrusted: true;
 };
+
+export type RunSettledBody = BodyBase & {
+  eventType: "thread.run_settled";
+  runId: string;
+  requestId: null;
+  outcome: Outcome;
+  kind: null;
+  notice: TurnNotice;
+};
+
+export type NeedsInputBody = BodyBase & {
+  eventType: "thread.needs_input";
+  runId: string | null;
+  requestId: string | null;
+  outcome: null;
+  kind: InputKind;
+  notice: InputNotice;
+};
+
+export type WatchBody = BodyBase & {
+  eventType: "pr.watch_wake";
+  source: "events";
+  eventId: string;
+  runId: null;
+  requestId: null;
+  outcome: null;
+  kind: null;
+  watchOutcome: WatchOutcome;
+  summary: string;
+  watchEnded: boolean;
+  notice: WatchNotice;
+};
+
+export type WebhookBody = RunSettledBody | NeedsInputBody | WatchBody;
 
 export type Wake = {
   dedupKey: string;
@@ -43,10 +97,11 @@ export type Registration = {
   title: string | null;
   link: string | null;
   registeredAt: string;
-  lastEventType: WatchedEventType | null;
+  lastEventType: PollEventType | null;
   lastEventId: string | null;
-  lastKnownStatus: "running" | "settled" | "needs_input" | "unknown";
+  lastKnownStatus: Activity;
   lastOutcome: Outcome | null;
+  lastNoticeClass: NoticeClass | null;
   snapshotted: boolean;
 };
 
@@ -68,16 +123,12 @@ export function snapshotInputDedupKey(threadId: string, runId: string | null): s
   return `snapshot-input:${threadId}:${runId ?? ""}`;
 }
 
-export function isWatchedEventType(value: string): value is WatchedEventType {
-  return (WATCHED_EVENT_TYPES as readonly string[]).includes(value);
+export function watchDedupKey(eventId: string): string {
+  return `watch:${eventId}`;
 }
 
-export function isOutcome(value: string): value is Outcome {
-  return (OUTCOMES as readonly string[]).includes(value);
-}
-
-export function isInputKind(value: string): value is InputKind {
-  return (INPUT_KINDS as readonly string[]).includes(value);
+export function isPollEventType(value: string): value is PollEventType {
+  return value === "thread.run_settled" || value === "thread.needs_input" || value === PR_WATCH_WAKE;
 }
 
 export function allows(
@@ -105,29 +156,16 @@ export function matchRegistration(
   whitelist: Whitelist,
   threadId: string,
   runId: string | null,
+  scope: "run" | "thread" = "run",
 ): Registration | undefined {
   return registrations.find((registration) => {
     if (registration.threadId !== threadId) return false;
+    if (scope === "thread") return allows(whitelist, registration, registration.runId);
     if (registration.runId !== null && runId !== null && registration.runId !== runId) return false;
     if (registration.runId !== null && runId === null) return false;
     return allows(whitelist, registration, runId ?? registration.runId);
   });
 }
-
-export type ParsedOccurrence = {
-  eventId: string;
-  eventType: WatchedEventType;
-  occurredAt: string;
-  projectId: string | null;
-  threadId: string;
-  parentThreadId: string | null;
-  isSubagentChild: boolean;
-  workflowRunId: string | null;
-  runId: string | null;
-  requestId: string | null;
-  outcome: Outcome | null;
-  kind: InputKind | null;
-};
 
 export type PollEvent = {
   eventId: string;
@@ -142,6 +180,11 @@ export type PollPage = {
   truncated: boolean;
   nextPollMs: number | null;
 };
+
+export type Ingress =
+  | { disposition: "wake"; wake: Wake; registration: Registration }
+  | { disposition: "ignore" }
+  | { disposition: "unknown"; eventType: string; threadId: string };
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -158,71 +201,204 @@ function asBoolean(value: unknown): boolean {
   return value === true;
 }
 
-export function parseOccurrence(
-  eventType: WatchedEventType,
-  raw: unknown,
-): ParsedOccurrence | undefined {
-  const event = asRecord(raw);
-  if (!event) return undefined;
+const URL_FIELD_KEYS = new Set(["url", "link", "prUrl", "htmlUrl"]);
+
+function explicitUrls(value: unknown): string[] {
+  const found: string[] = [];
+  const visit = (node: unknown): void => {
+    const record = asRecord(node);
+    if (!record) return;
+    for (const [key, child] of Object.entries(record)) {
+      if (typeof child === "string" && URL_FIELD_KEYS.has(key) && child.startsWith("https://")) {
+        found.push(child);
+        continue;
+      }
+      if (Array.isArray(child) && (key === "urls" || key === "links" || key === "pullRequests")) {
+        for (const item of child) {
+          if (typeof item === "string" && item.startsWith("https://")) found.push(item);
+          else visit(item);
+        }
+        continue;
+      }
+      if (key !== "actor") visit(child);
+    }
+  };
+  visit(value);
+  return found;
+}
+
+function parsePullRequests(value: unknown): PullRequestKey[] {
+  if (!Array.isArray(value)) return [];
+  const keys: PullRequestKey[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const host = asString(record.host);
+    const repository = asString(record.repository);
+    const number = record.number;
+    if (!host || !repository || typeof number !== "number" || !Number.isInteger(number)) continue;
+    keys.push({ host, repository, number });
+  }
+  return keys;
+}
+
+function registeredThread(registrations: readonly Registration[], threadId: string): boolean {
+  return registrations.some((registration) => registration.threadId === threadId);
+}
+
+export function ingestEvent(input: {
+  claimedType: PollEventType;
+  event: PollEvent;
+  registrations: readonly Registration[];
+  whitelist: Whitelist;
+  includeSubagentChildren: boolean;
+}): Ingress {
+  const data = asRecord(input.event.data);
+  if (!data) return { disposition: "ignore" };
+  const typed = asString(data.type);
+  if (typed && typed !== input.claimedType) {
+    const threadId = asString(data.threadId);
+    if (threadId && registeredThread(input.registrations, threadId)) {
+      return { disposition: "unknown", eventType: typed, threadId };
+    }
+    return { disposition: "ignore" };
+  }
+  if (asBoolean(data.isSubagentChild) && !input.includeSubagentChildren) {
+    return { disposition: "ignore" };
+  }
+  if (input.claimedType === PR_WATCH_WAKE) return ingestWatch(input.event, data, input);
+  return ingestRequired(input.claimedType, input.event, data, input);
+}
+
+function ingestRequired(
+  eventType: RequiredEventType,
+  event: PollEvent,
+  data: Record<string, unknown>,
+  input: {
+    registrations: readonly Registration[];
+    whitelist: Whitelist;
+  },
+): Ingress {
   const eventId = asString(event.eventId);
-  const data = asRecord(event.data);
-  if (!eventId || !data) return undefined;
-  const name = asString(event.name);
-  if (name !== null && name !== eventType) return undefined;
   const threadId = asString(data.threadId);
-  if (!threadId) return undefined;
   const occurredAt = asString(data.occurredAt) ?? asString(event.timestamp);
-  if (!occurredAt) return undefined;
+  if (!eventId || !threadId || !occurredAt) return { disposition: "ignore" };
   const runId = asString(data.runId);
   const requestId = asString(data.requestId);
   const outcomeRaw = asString(data.outcome);
   const kindRaw = asString(data.kind);
   if (eventType === "thread.run_settled") {
-    if (!runId || !outcomeRaw || !isOutcome(outcomeRaw)) return undefined;
+    if (!runId || !outcomeRaw || !isOutcome(outcomeRaw)) return { disposition: "ignore" };
   }
   if (eventType === "thread.needs_input") {
-    if (!requestId || !kindRaw || !isInputKind(kindRaw)) return undefined;
+    if (!requestId || !kindRaw || !isInputKind(kindRaw)) return { disposition: "ignore" };
   }
-  return {
-    eventId,
-    eventType,
-    occurredAt,
-    projectId: asString(data.projectId),
-    threadId,
-    parentThreadId: asString(data.parentThreadId),
-    isSubagentChild: asBoolean(data.isSubagentChild),
-    workflowRunId: asString(data.workflowRunId),
-    runId,
-    requestId,
-    outcome: outcomeRaw && isOutcome(outcomeRaw) ? outcomeRaw : null,
-    kind: kindRaw && isInputKind(kindRaw) ? kindRaw : null,
-  };
+  const registration = matchRegistration(input.registrations, input.whitelist, threadId, runId, "run");
+  if (!registration) return { disposition: "ignore" };
+  const projectId = asString(data.projectId) ?? registration.projectId;
+  if (eventType === "thread.run_settled" && runId && outcomeRaw && isOutcome(outcomeRaw)) {
+    const notice = classifyTurn({
+      explicitUrls: explicitUrls(data),
+      registrationLink: registration.link,
+    });
+    return {
+      disposition: "wake",
+      registration,
+      wake: {
+        dedupKey: settledDedupKey(threadId, runId),
+        body: {
+          schemaVersion: 1,
+          source: "events",
+          eventType: "thread.run_settled",
+          eventId,
+          occurredAt,
+          environmentId: registration.environmentId,
+          projectId,
+          threadId,
+          runId,
+          requestId: null,
+          outcome: outcomeRaw,
+          kind: null,
+          untrusted: true,
+          notice,
+        },
+      },
+    };
+  }
+  if (eventType === "thread.needs_input" && requestId && kindRaw && isInputKind(kindRaw)) {
+    return {
+      disposition: "wake",
+      registration,
+      wake: {
+        dedupKey: inputDedupKey(threadId, requestId),
+        body: {
+          schemaVersion: 1,
+          source: "events",
+          eventType: "thread.needs_input",
+          eventId,
+          occurredAt,
+          environmentId: registration.environmentId,
+          projectId,
+          threadId,
+          runId,
+          requestId,
+          outcome: null,
+          kind: kindRaw,
+          untrusted: true,
+          notice: classifyInput(kindRaw, requestId),
+        },
+      },
+    };
+  }
+  return { disposition: "ignore" };
 }
 
-export function wakeFromOccurrence(
-  occurrence: ParsedOccurrence,
-  registration: Registration,
-): Wake {
-  const dedupKey =
-    occurrence.eventType === "thread.run_settled"
-      ? settledDedupKey(occurrence.threadId, occurrence.runId as string)
-      : inputDedupKey(occurrence.threadId, occurrence.requestId as string);
+function ingestWatch(
+  event: PollEvent,
+  data: Record<string, unknown>,
+  input: {
+    registrations: readonly Registration[];
+    whitelist: Whitelist;
+  },
+): Ingress {
+  const eventId = asString(event.eventId);
+  const threadId = asString(data.threadId);
+  const occurredAt = asString(data.occurredAt) ?? asString(event.timestamp);
+  if (!eventId || !threadId || !occurredAt) return { disposition: "ignore" };
+  const registration = matchRegistration(input.registrations, input.whitelist, threadId, null, "thread");
+  if (!registration) return { disposition: "ignore" };
+  const summary = typeof data.summary === "string" ? data.summary : "";
+  const outcomeRaw = asString(data.outcome);
+  const watchOutcome = outcomeRaw && isWatchOutcome(outcomeRaw) ? outcomeRaw : "unknown";
+  const notice = classifyWatch({
+    summary,
+    pullRequests: parsePullRequests(data.pullRequests),
+    explicitUrls: explicitUrls(data),
+  });
   return {
-    dedupKey,
-    body: {
-      schemaVersion: 1,
-      source: "events",
-      eventType: occurrence.eventType,
-      eventId: occurrence.eventId,
-      occurredAt: occurrence.occurredAt,
-      environmentId: registration.environmentId,
-      projectId: occurrence.projectId ?? registration.projectId,
-      threadId: occurrence.threadId,
-      runId: occurrence.runId,
-      requestId: occurrence.requestId,
-      outcome: occurrence.eventType === "thread.run_settled" ? occurrence.outcome : null,
-      kind: occurrence.eventType === "thread.needs_input" ? occurrence.kind : null,
-      untrusted: true,
+    disposition: "wake",
+    registration,
+    wake: {
+      dedupKey: watchDedupKey(eventId),
+      body: {
+        schemaVersion: 1,
+        source: "events",
+        eventType: "pr.watch_wake",
+        eventId,
+        occurredAt,
+        environmentId: registration.environmentId,
+        projectId: asString(data.projectId) ?? registration.projectId,
+        threadId,
+        runId: null,
+        requestId: null,
+        outcome: null,
+        kind: null,
+        watchOutcome,
+        summary,
+        watchEnded: data.watchEnded === true,
+        untrusted: true,
+        notice,
+      },
     },
   };
 }
@@ -297,6 +473,7 @@ export function wakesFromSnapshot(
   if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId) {
     const outcome = isOutcome(run.status) ? run.status : null;
     if (outcome) {
+      const explicit = view.link ? [view.link] : [];
       wakes.push({
         dedupKey: settledDedupKey(registration.threadId, runId),
         body: {
@@ -313,6 +490,10 @@ export function wakesFromSnapshot(
           outcome,
           kind: null,
           untrusted: true,
+          notice: classifyTurn({
+            explicitUrls: explicit,
+            registrationLink: registration.link,
+          }),
         },
       });
     }
@@ -338,6 +519,7 @@ export function wakesFromSnapshot(
         outcome: null,
         kind: "user_input",
         untrusted: true,
+        notice: classifyInput("user_input", null),
       },
     });
   }

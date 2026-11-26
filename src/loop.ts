@@ -1,14 +1,10 @@
 import { iso, type Clock } from "./clock.ts";
 import type { Config } from "./config.ts";
 import {
-  matchRegistration,
-  parseOccurrence,
+  ingestEvent,
   wakesFromSnapshot,
-  wakeFromOccurrence,
-  WATCHED_EVENT_TYPES,
   type Registration,
   type Wake,
-  type WatchedEventType,
 } from "./domain.ts";
 import type { PollArguments } from "./protocol.ts";
 import { writeRegistry } from "./registry.ts";
@@ -19,7 +15,7 @@ import {
   TransientError,
   type EventsSession,
 } from "./session.ts";
-import { applyWakeToRegistration, runningRegistration, type Store } from "./store.ts";
+import { nextRegistration, runningRegistration, type Store } from "./store.ts";
 import { postWake, type FetchLike } from "./webhook.ts";
 
 type LoopInput = {
@@ -84,9 +80,21 @@ async function pollOnce(
   throw new TransientError("poll retries exhausted");
 }
 
+function sameRegistration(left: Registration, right: Registration): boolean {
+  return (
+    left.environmentId === right.environmentId &&
+    left.threadId === right.threadId &&
+    left.runId === right.runId
+  );
+}
+
 export async function runCycles(input: LoopInput & { maxCycles: number }): Promise<void> {
   const { config, session, store, clock, log } = input;
-  await session.assertReady();
+  const ready = await session.assertReady();
+  for (const name of ready.unknownNames) {
+    log.log(`unknown event type=${name} not forwarded`);
+  }
+  const pollTypes = ready.pollTypes;
   const cooled = new Set<string>();
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
     const registrations = store.listRegistrations();
@@ -98,7 +106,7 @@ export async function runCycles(input: LoopInput & { maxCycles: number }): Promi
     if (fresh.length > 0) await compensate(input, fresh, true, cooled);
     let waitMs = config.pollIntervalMs;
     const argumentsObject = pollArguments(config, store.listRegistrations());
-    for (const eventType of WATCHED_EVENT_TYPES) {
+    for (const eventType of pollTypes) {
       let cursor = store.getCursor(eventType);
       for (let pageIndex = 0; pageIndex < MAX_HAS_MORE; pageIndex += 1) {
         let page;
@@ -140,16 +148,38 @@ export async function runCycles(input: LoopInput & { maxCycles: number }): Promi
         }
         const now = iso(clock);
         const current = store.listRegistrations();
+        const found: Array<{ wake: Wake; registration: Registration }> = [];
+        for (const event of page.events) {
+          const ingress = ingestEvent({
+            claimedType: eventType,
+            event,
+            registrations: current,
+            whitelist: config.whitelist,
+            includeSubagentChildren: config.includeSubagentChildren,
+          });
+          if (ingress.disposition === "unknown") {
+            log.log(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
+            continue;
+          }
+          if (ingress.disposition === "wake") {
+            found.push({ wake: ingress.wake, registration: ingress.registration });
+          }
+        }
         const accepted = store.transaction(() => {
-          const wakes = collectEventWakes(config, current, eventType, page.events);
-          const stored: Wake[] = [];
-          for (const wake of wakes) {
-            if (store.acceptWake(wake, now)) stored.push(wake);
+          const rows = current.slice();
+          let count = 0;
+          for (const item of found) {
+            const index = rows.findIndex((row) => sameRegistration(row, item.registration));
+            const registration = index >= 0 ? rows[index] : item.registration;
+            if (!registration || !store.acceptWake(item.wake, now)) continue;
+            const next = nextRegistration(registration, item.wake);
+            store.upsertRegistration(next);
+            if (index >= 0) rows[index] = next;
+            count += 1;
           }
           store.saveCursor(eventType, page.cursor, now);
           store.notePoll(now);
-          for (const wake of stored) remember(store, current, wake);
-          return stored.length;
+          return count;
         });
         publish(config, store, now);
         log.log(
@@ -168,34 +198,6 @@ export async function runCycles(input: LoopInput & { maxCycles: number }): Promi
     }
     await clock.sleep(waitMs);
   }
-}
-
-function collectEventWakes(
-  config: Config,
-  registrations: readonly Registration[],
-  eventType: WatchedEventType,
-  events: { eventId: string; timestamp: string; data: unknown }[],
-): Wake[] {
-  const wakes: Wake[] = [];
-  for (const event of events) {
-    const occurrence = parseOccurrence(eventType, {
-      eventId: event.eventId,
-      timestamp: event.timestamp,
-      name: eventType,
-      data: event.data,
-    });
-    if (!occurrence) continue;
-    if (occurrence.isSubagentChild && !config.includeSubagentChildren) continue;
-    const registration = matchRegistration(
-      registrations,
-      config.whitelist,
-      occurrence.threadId,
-      occurrence.runId,
-    );
-    if (!registration) continue;
-    wakes.push(wakeFromOccurrence(occurrence, registration));
-  }
-  return wakes;
 }
 
 async function compensate(
@@ -230,7 +232,7 @@ async function compensate(
       let next = registration;
       for (const wake of found) {
         wakes.push(wake);
-        next = applyWakeToRegistration(next, wake, read.view);
+        next = nextRegistration(next, wake, read.view);
       }
       updates.push(next);
     }
@@ -241,17 +243,6 @@ async function compensate(
   });
   publish(input.config, input.store, now);
   await drain(input, cooled);
-}
-
-function remember(store: Store, registrations: readonly Registration[], wake: Wake): void {
-  const registration = registrations.find(
-    (item) =>
-      item.threadId === wake.body.threadId &&
-      item.environmentId === wake.body.environmentId &&
-      (item.runId === null || item.runId === wake.body.runId),
-  );
-  if (!registration) return;
-  store.upsertRegistration(applyWakeToRegistration(registration, wake));
 }
 
 function publish(config: Config, store: Store, now: string): void {
