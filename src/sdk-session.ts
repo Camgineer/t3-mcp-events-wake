@@ -10,7 +10,7 @@ import {
 
 import type { Config } from "./config.ts";
 import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadRead } from "./domain.ts";
-import { FileOAuthClientProvider } from "./oauth-file.ts";
+import { assertCallbackState, FileOAuthClientProvider } from "./oauth-file.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
@@ -212,8 +212,8 @@ export function createMcpClient(): Client {
   return new Client({ name: "t3-mcp-events-wake", version: "0.1.0" }, clientOptions());
 }
 
-export function createTransport(config: Config, onRedirect: (url: URL) => void): StreamableHTTPClientTransport {
-  const provider = new FileOAuthClientProvider(
+function createProvider(config: Config, onRedirect: (url: URL) => void): FileOAuthClientProvider {
+  return new FileOAuthClientProvider(
     config.oauthTokenPath,
     {
       client_name: "t3-mcp-events-wake",
@@ -224,6 +224,9 @@ export function createTransport(config: Config, onRedirect: (url: URL) => void):
     },
     onRedirect,
   );
+}
+
+function transportFor(config: Config, provider: FileOAuthClientProvider): StreamableHTTPClientTransport {
   return new StreamableHTTPClientTransport(new URL(config.t3McpUrl), {
     authProvider: provider,
     fetch: withEventNameHeader(globalThis.fetch),
@@ -231,41 +234,74 @@ export function createTransport(config: Config, onRedirect: (url: URL) => void):
   });
 }
 
-function waitForCallback(
+export function createTransport(config: Config, onRedirect: (url: URL) => void): StreamableHTTPClientTransport {
+  return transportFor(config, createProvider(config, onRedirect));
+}
+
+export async function waitForCallback(
   port: number,
   timeoutMs: number,
-): { done: Promise<URLSearchParams>; close: () => void } {
-  let closeServer = () => undefined as void;
+  expectedState: () => string | undefined,
+): Promise<{ done: Promise<URLSearchParams>; close: () => void; port: number }> {
+  let resolveDone: (params: URLSearchParams) => void = () => undefined;
+  let rejectDone: (error: Error) => void = () => undefined;
   const done = new Promise<URLSearchParams>((resolve, reject) => {
-    const server = createServer((request, response) => {
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      if (url.pathname !== "/callback") {
-        response.statusCode = 404;
-        response.end("not found");
-        return;
-      }
-      response.statusCode = 200;
+    resolveDone = resolve;
+    rejectDone = reject;
+  });
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname !== "/callback") {
+      response.statusCode = 404;
+      response.end("not found");
+      return;
+    }
+    let expected: string | undefined;
+    try {
+      expected = expectedState();
+    } catch {
+      expected = undefined;
+    }
+    try {
+      assertCallbackState(url.searchParams, expected);
+    } catch {
+      response.statusCode = 400;
       response.setHeader("content-type", "text/html; charset=utf-8");
-      response.end("<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p>");
-      server.close();
-      resolve(url.searchParams);
-    });
-    const timer = setTimeout(() => {
-      server.close();
-      reject(new Error("authorization timed out before the browser callback"));
-    }, timeoutMs);
-    closeServer = () => {
-      clearTimeout(timer);
-      server.close();
-    };
-    server.on("close", () => clearTimeout(timer));
-    server.listen(port, "127.0.0.1");
-    server.on("error", (error) => {
+      response.end("<!doctype html><title>Sign-in</title><p>The sign-in request was rejected.</p>");
+      return;
+    }
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    response.statusCode = 200;
+    response.setHeader("content-type", "text/html; charset=utf-8");
+    response.end("<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p>");
+    server.close();
+    resolveDone(url.searchParams);
+  });
+  timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    server.close();
+    rejectDone(new Error("authorization timed out before the browser callback"));
+  }, timeoutMs);
+  const close = () => {
+    clearTimeout(timer);
+    server.closeAllConnections?.();
+    server.close();
+  };
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (error) => {
       clearTimeout(timer);
       reject(error);
     });
+    server.listen(port, "127.0.0.1", () => resolve());
   });
-  return { done, close: () => closeServer() };
+  const address = server.address();
+  const bound = address !== null && typeof address !== "string" ? address.port : port;
+  return { done, close, port: bound };
 }
 
 export async function connectInteractive(
@@ -273,17 +309,22 @@ export async function connectInteractive(
   log: Logger,
   onRedirect: (authorizationUrl: URL) => void,
 ): Promise<SdkEventsSession> {
-  const callback = waitForCallback(config.oauthCallbackPort, config.oauthTimeoutMs);
+  let active: FileOAuthClientProvider | undefined;
+  const callback = await waitForCallback(config.oauthCallbackPort, config.oauthTimeoutMs, () =>
+    active?.currentState(),
+  );
   let printed = false;
   const open = (redirect: (url: URL) => void) => {
+    const provider = createProvider(config, redirect);
     const client = createMcpClient();
-    const transport = createTransport(config, redirect);
-    return { client, transport };
+    const transport = transportFor(config, provider);
+    return { client, transport, provider };
   };
   const first = open((url) => {
     printed = true;
     onRedirect(url);
   });
+  active = first.provider;
   try {
     await first.client.connect(first.transport);
     callback.close();
@@ -298,6 +339,7 @@ export async function connectInteractive(
     if (!printed) log.log("re-authorization is required");
     try {
       const params = await callback.done;
+      assertCallbackState(params, active.currentState());
       await first.transport.finishAuth(params);
       await first.transport.close().catch(() => undefined);
       await first.client.close().catch(() => undefined);
