@@ -16,7 +16,17 @@ HTTP and OAuth use the published `@modelcontextprotocol/client` package. Events 
 
 ## Configure
 
-Copy `.env.example` to `.env` and replace the placeholders. `CONFIG_PATH` may point at a JSON file with the same settings. Environment variables win over the file.
+Copy `.env.example` to `.env` and replace the placeholders. `CONFIG_PATH` may point at a JSON file with the same settings. Environment variables win over the file. Copy `config.example.json` to `config.json` when you want that file. `config.json` is gitignored.
+
+The process does not read `.env` by itself. When the values live in `.env`, start the process with `node --env-file=.env --experimental-strip-types src/cli.ts`. `npm start` does not add `--env-file`.
+
+Set `T3_MCP_URL` to the MCP URL from T3 Settings. `npm start -- auth` stores OAuth tokens at `OAUTH_TOKEN_PATH`. The default path is `./data/oauth-tokens.json`. `OAUTH_TIMEOUT_MS` is how long the process waits for the browser callback. The default is 600000 milliseconds.
+
+`REGISTRY_PATH` is the registry file another process on this machine can read. The default is `./data/registry.json`. `DATABASE_PATH` is the SQLite file for the cursor, inbox, outbox, and registrations. The default is `./data/wake.sqlite`.
+
+`GROK_BOT_WEBHOOK_URL` is the wake URL for one Grok Bot routine. `GROK_BOT_WEBHOOK_SECRET` is the bearer secret for that URL. When the variable is unset, the process reads `GROK_BOT_WEBHOOK_SECRET_FILE`. Keep the secret out of git. Example files use placeholder text only.
+
+The license is chosen by the maintainers before publication. This package stays private until then.
 
 | Variable | Role |
 | --- | --- |

@@ -12,3 +12,6 @@ oauth-tokens.json
 *.tar.gz
 coverage/
 dist/
+/config.json
+/registry.json
+/webhook-secret
