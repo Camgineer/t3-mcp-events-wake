@@ -4,7 +4,7 @@
 
 Local MCP client that polls T3 Code MCP Events and POSTs a wake to a Grok Bot webhook routine.
 
-This package is not published. It has no public remote.
+The repository at https://github.com/schrodinger01/t3-mcp-events-wake is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install it from the GitHub repository.
 
 The process does not merge, deploy, restart services, or write to the T3 environment it watches. A wake is a signal. It is not permission to act and it is not a merge decision.
 
@@ -26,17 +26,21 @@ Set `T3_MCP_URL` to the MCP URL from T3 Settings. `npm start -- auth` stores OAu
 
 `GROK_BOT_WEBHOOK_URL` is the wake URL for one Grok Bot routine. `GROK_BOT_WEBHOOK_SECRET` is the bearer secret for that URL. When the variable is unset, the process reads `GROK_BOT_WEBHOOK_SECRET_FILE`. Keep the secret out of git. Example files use placeholder text only.
 
-The license is chosen by the maintainers before publication. This package stays private until then.
+The license is MIT. See `LICENSE`. The package stays private on npm.
 
 | Variable | Role |
 | --- | --- |
+| `CONFIG_PATH` | Optional JSON file. Environment variables win over the file |
 | `T3_MCP_URL` | Streamable HTTP MCP URL copied from T3 Settings |
 | `OAUTH_TOKEN_PATH` | Local token file. Mode 0600. Never commit it |
 | `OAUTH_CALLBACK_PORT` | Localhost port for the OAuth callback |
 | `OAUTH_REDIRECT_URL` | Redirect URL, normally `http://127.0.0.1:<port>/callback` |
+| `OAUTH_TIMEOUT_MS` | How long a terminal waits for the browser callback. Default 600000 |
 | `GROK_BOT_WEBHOOK_URL` | Wake URL for one Grok Bot routine |
 | `GROK_BOT_WEBHOOK_SECRET` | Bearer secret for that webhook |
 | `GROK_BOT_WEBHOOK_SECRET_FILE` | Optional file used when the secret variable is unset |
+| `MCP_REQUEST_TIMEOUT_MS` | MCP HTTP request timeout in milliseconds. Default 30000 |
+| `WEBHOOK_TIMEOUT_MS` | Webhook POST timeout in milliseconds. Default 15000 |
 | `DATABASE_PATH` | SQLite file. Default `./data/wake.sqlite` |
 | `REGISTRY_PATH` | Operator registry JSON. Default `./data/registry.json` |
 | `ENVIRONMENT_ID` | Environment id copied onto every wake |
@@ -59,16 +63,28 @@ An empty whitelist does not mean all events. Only explicit registrations are wat
 
 ## Authorize
 
+`auth` requires `T3_MCP_URL` only. `run` also requires `GROK_BOT_WEBHOOK_URL`, `GROK_BOT_WEBHOOK_SECRET`, and `ENVIRONMENT_ID`.
+
 1. In T3, open Settings and copy the MCP URL into `T3_MCP_URL`.
 2. Run `npm start -- auth`.
-3. The process prints an authorization URL. Open that URL in a browser and approve access.
+3. When stdin is a terminal, the process prints an authorization URL. Open that URL in a browser and approve access.
 4. The process listens on `127.0.0.1` for the callback, stores tokens at `OAUTH_TOKEN_PATH` with mode 0600, and exits.
+
+When stdin is not a terminal, `auth` and the initial `run` connect do not open a browser and do not wait for a callback.
 
 Logs contain the authorization URL only. They do not contain the callback code, tokens, the code verifier, or the webhook secret.
 
 After connect, the client calls `events/list` and requires `thread.run_settled` and `thread.needs_input`. If initialize does not advertise `io.modelcontextprotocol/events`, the process stops. The server is too old or the extension is missing. There is no fallback poll tool.
 
-HTTP 401 or 403 exits with status 2. Re-authorization is required. Those statuses are not retried in a loop. Timeouts and HTTP 5xx reconnect with exponential backoff.
+HTTP 401 or 403 exits with status 2 during startup and during polling. The process does not retry those statuses. When stdin is a terminal, the initial `auth` or `run` connect prints an authorization URL and waits up to `OAUTH_TIMEOUT_MS` instead of exiting immediately. If that wait ends without a callback, the process exits with status 1. After the poll loop has started, 401 or 403 stops the process with status 2 and does not open a browser.
+
+The initial connect does not reconnect. A timeout, a network error, or HTTP 408, 429, or 5xx on that connect exits with status 1.
+
+Inside the poll loop, a call that returns HTTP 408, HTTP 429, HTTP 5xx, or that times out, is tried up to 5 times. After a failed try, the process waits 500 milliseconds. That wait doubles after each later failure, and the wait never exceeds 30 seconds. When the 5 tries are exhausted, the process closes the MCP session and opens a new one, then calls `events/list` again. If that reconnect fails with a timeout, a network error, or HTTP 408, 429, or 5xx, the process waits 1000 milliseconds and tries the reconnect again. That wait doubles after each failed reconnect, and it also never exceeds 30 seconds. Reconnect continues until the new session is ready, the process receives SIGINT or SIGTERM, or the server returns 401 or 403. Reconnect does not open a browser.
+
+SIGINT or SIGTERM stops the poll loop, closes the MCP session, closes the SQLite store, and exits with status 0.
+
+MCP requests abort after `MCP_REQUEST_TIMEOUT_MS` milliseconds. The default is 30000. Webhook posts abort after `WEBHOOK_TIMEOUT_MS` milliseconds. The default is 15000. A webhook network error, timeout, or HTTP 5xx is retried once, then recorded.
 
 ## Register and status
 
@@ -84,7 +100,7 @@ Omit `--run-id` to watch the thread rather than one run. `status` prints cursor 
 
 ## Run
 
-`npm start` and `npm start -- run` are the poll loop.
+`npm start` and `npm start -- run` are the poll loop. SIGINT or SIGTERM exits with status 0 after the MCP session and the SQLite store close. HTTP 401 or 403 during polling exits with status 2.
 
 The client polls `thread.run_settled` and `thread.needs_input` through `events/poll`. When `events/list` includes `pr.watch_wake` and its delivery is empty or includes `poll`, the client polls that name too. If `pr.watch_wake` is absent, startup still succeeds. The client does not call `events/subscribe` or `events/stream`. It does not register a T3 Events webhook pointed at the Grok URL.
 
@@ -129,7 +145,7 @@ The request uses `Authorization: Bearer` and `GROK_BOT_WEBHOOK_SECRET`. That hea
 
 HTTP 200 means the routine accepted the run. It does not mean the routine finished.
 
-A network error or an HTTP 5xx is retried once, then recorded. A delivered dedup key is not posted again. The same wake is also cooled down inside the process. The default cap is 60 sends an hour, which stays under the Grok Bot routine limits of about 200 an hour for one routine and 300 an hour for all routines.
+A network error, a timeout, or an HTTP 5xx is retried once, then recorded. The POST aborts after `WEBHOOK_TIMEOUT_MS` milliseconds. The default is 15000. A delivered dedup key is not posted again. The same wake is also cooled down inside the process for one hour, and the cooldown keeps at most 4096 keys. The default cap is 60 sends an hour, which stays under the Grok Bot routine limits of about 200 an hour for one routine and 300 an hour for all routines.
 
 ## Dedup
 

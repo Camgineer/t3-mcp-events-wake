@@ -6,7 +6,7 @@
   "oauthTimeoutMs": 600000,
   "webhookUrl": "https://example.invalid/hooks/routine",
   "webhookSecret": "replace-with-fake-secret",
-  "webhookSecretFile": "./data/webhook-secret",
+  "webhookSecretFile": null,
   "databasePath": "./data/wake.sqlite",
   "registryPath": "./data/registry.json",
   "environmentId": "00000000-0000-4000-8000-000000000000",

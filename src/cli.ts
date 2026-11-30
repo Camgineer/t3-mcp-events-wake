@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 
 import { systemClock } from "./clock.ts";
-import { assertRuntimeConfig, loadConfig, type Config } from "./config.ts";
+import { assertAuthConfig, assertRuntimeConfig, loadConfig, type Config } from "./config.ts";
 import { emptyRegistration } from "./store.ts";
 import { runCycles } from "./loop.ts";
 import { writeRegistry } from "./registry.ts";
@@ -78,6 +78,24 @@ function openStore(config: Config): Store {
   return new Store(config.databasePath);
 }
 
+export function installStopHandlers(abort: () => void): () => void {
+  let stopped = false;
+  const onStop = () => {
+    if (stopped) {
+      process.exit(0);
+      return;
+    }
+    stopped = true;
+    abort();
+  };
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
+  return () => {
+    process.off("SIGINT", onStop);
+    process.off("SIGTERM", onStop);
+  };
+}
+
 function requireThread(flags: Map<string, string | true>, config: Config): {
   environmentId: string;
   threadId: string;
@@ -107,7 +125,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
     return 0;
   }
   const config = loadConfig(env, { cwd });
-  if (parsed.command === "auth" || parsed.command === "run") assertRuntimeConfig(config);
+  if (parsed.command === "auth") assertAuthConfig(config);
+  if (parsed.command === "run") assertRuntimeConfig(config);
   const log = createLogger([config.webhookSecret]);
   if (parsed.command === "register" || parsed.command === "unregister" || parsed.command === "status") {
     const store = openStore(config);
@@ -159,20 +178,41 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       store.close();
     }
   }
+  const interactive = process.stdin.isTTY === true;
   if (parsed.command === "auth") {
-    const session = await connectInteractive(config, log, (url) => {
-      process.stdout.write(`${url.toString()}\n`);
-    });
-    await session.close();
-    process.stdout.write("auth ok\n");
-    return 0;
+    try {
+      const session = await connectInteractive(
+        config,
+        log,
+        (url) => {
+          process.stdout.write(`${url.toString()}\n`);
+        },
+        { interactive },
+      );
+      await session.close();
+      process.stdout.write("auth ok\n");
+      return 0;
+    } catch (error) {
+      if (error instanceof ReauthRequiredError) {
+        log.log(`re-authorization is required status=${error.status}`);
+        return 2;
+      }
+      throw error;
+    }
   }
   const store = openStore(config);
+  const stop = new AbortController();
+  const removeStopHandlers = installStopHandlers(() => stop.abort());
   let session: Awaited<ReturnType<typeof connectInteractive>> | undefined;
   try {
-    session = await connectInteractive(config, log, (url) => {
-      process.stdout.write(`${url.toString()}\n`);
-    });
+    session = await connectInteractive(
+      config,
+      log,
+      (url) => {
+        process.stdout.write(`${url.toString()}\n`);
+      },
+      { interactive, signal: stop.signal },
+    );
     await runCycles({
       config,
       session,
@@ -181,9 +221,19 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       log,
       fetchImpl: globalThis.fetch,
       maxCycles: Number.POSITIVE_INFINITY,
+      signal: stop.signal,
+      reconnect: async () => {
+        const next = await connectInteractive(config, log, () => undefined, {
+          interactive: false,
+          signal: stop.signal,
+        });
+        session = next;
+        return next;
+      },
     });
     return 0;
   } catch (error) {
+    if (stop.signal.aborted) return 0;
     if (error instanceof ReauthRequiredError) {
       log.log(`re-authorization is required status=${error.status}`);
       return 2;
@@ -192,6 +242,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
     log.log(message);
     return 1;
   } finally {
+    removeStopHandlers();
     await session?.close().catch(() => undefined);
     store.close();
   }

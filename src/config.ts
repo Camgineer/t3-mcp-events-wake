@@ -22,6 +22,8 @@ export type Config = {
   pollMaxAgeMs: number | null;
   includeSubagentChildren: boolean;
   maxSendsPerHour: number;
+  mcpRequestTimeoutMs: number;
+  webhookTimeoutMs: number;
 };
 
 export type ConfigEnv = Record<string, string | undefined>;
@@ -56,6 +58,19 @@ function readSecretFile(cwd: string, value: string): string {
   return readFileSync(path, "utf8").trim();
 }
 
+function secretFilePath(value: string | null | undefined): string {
+  if (typeof value !== "string") return "";
+  return value.trim();
+}
+
+function positiveInteger(value: string | undefined, fallback: number): number {
+  const parsed = integer(value, fallback);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`expected a positive integer, received ${parsed}`);
+  }
+  return parsed;
+}
+
 type FileConfig = {
   t3McpUrl?: string;
   oauthTokenPath?: string;
@@ -64,7 +79,7 @@ type FileConfig = {
   oauthTimeoutMs?: number;
   webhookUrl?: string;
   webhookSecret?: string;
-  webhookSecretFile?: string;
+  webhookSecretFile?: string | null;
   databasePath?: string;
   registryPath?: string;
   environmentId?: string;
@@ -78,6 +93,8 @@ type FileConfig = {
   pollMaxAgeMs?: number | null;
   includeSubagentChildren?: boolean;
   maxSendsPerHour?: number;
+  mcpRequestTimeoutMs?: number;
+  webhookTimeoutMs?: number;
 };
 
 function readFileConfig(cwd: string, configPath: string | undefined): FileConfig {
@@ -104,7 +121,7 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
   const cwd = options?.cwd ?? process.cwd();
   const file = readFileConfig(cwd, env.CONFIG_PATH);
   const webhookFromEnv = env.GROK_BOT_WEBHOOK_SECRET;
-  const secretFile = env.GROK_BOT_WEBHOOK_SECRET_FILE ?? file.webhookSecretFile;
+  const secretFile = secretFilePath(env.GROK_BOT_WEBHOOK_SECRET_FILE ?? file.webhookSecretFile);
   let webhookSecret = "";
   if (webhookFromEnv !== undefined && webhookFromEnv !== "") {
     webhookSecret = webhookFromEnv;
@@ -168,11 +185,20 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
         ? flag(env.INCLUDE_SUBAGENT_CHILDREN)
         : file.includeSubagentChildren === true,
     maxSendsPerHour: integer(env.MAX_SENDS_PER_HOUR, file.maxSendsPerHour ?? 60),
+    mcpRequestTimeoutMs: positiveInteger(
+      env.MCP_REQUEST_TIMEOUT_MS,
+      file.mcpRequestTimeoutMs ?? 30_000,
+    ),
+    webhookTimeoutMs: positiveInteger(env.WEBHOOK_TIMEOUT_MS, file.webhookTimeoutMs ?? 15_000),
   };
 }
 
-export function assertRuntimeConfig(config: Config): void {
+export function assertAuthConfig(config: Config): void {
   if (!config.t3McpUrl) throw new Error("T3_MCP_URL is required");
+}
+
+export function assertRuntimeConfig(config: Config): void {
+  assertAuthConfig(config);
   if (!config.webhookUrl) throw new Error("GROK_BOT_WEBHOOK_URL is required");
   if (!config.webhookSecret) throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
   if (!config.environmentId) throw new Error("ENVIRONMENT_ID is required");

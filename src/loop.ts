@@ -1,12 +1,14 @@
 import { iso, type Clock } from "./clock.ts";
 import type { Config } from "./config.ts";
 import {
+  allows,
   ingestEvent,
   wakesFromSnapshot,
   type Registration,
   type Wake,
+  type Whitelist,
 } from "./domain.ts";
-import type { PollArguments } from "./protocol.ts";
+import type { PollArguments, PollSelection } from "./protocol.ts";
 import { writeRegistry } from "./registry.ts";
 import type { Logger } from "./redact.ts";
 import {
@@ -25,11 +27,47 @@ type LoopInput = {
   clock: Clock;
   log: Logger;
   fetchImpl: FetchLike;
+  signal?: AbortSignal;
+  reconnect?: () => Promise<EventsSession>;
 };
 
 const HOUR_MS = 3_600_000;
 const MAX_TRANSIENT_ATTEMPTS = 5;
 const MAX_HAS_MORE = 20;
+const COOL_MAX_ENTRIES = 4_096;
+const RECONNECT_MAX_DELAY_MS = 30_000;
+
+export type WakeCooldown = {
+  has(key: string, now: number): boolean;
+  add(key: string, now: number): void;
+};
+
+export function createWakeCooldown(ttlMs = HOUR_MS, maxEntries = COOL_MAX_ENTRIES): WakeCooldown {
+  const entries = new Map<string, number>();
+  return {
+    has(key, now) {
+      const until = entries.get(key);
+      if (until === undefined) return false;
+      if (until <= now) {
+        entries.delete(key);
+        return false;
+      }
+      return true;
+    },
+    add(key, now) {
+      for (const [existing, until] of entries) {
+        if (until <= now) entries.delete(existing);
+      }
+      if (entries.has(key)) entries.delete(key);
+      entries.set(key, now + ttlMs);
+      while (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    },
+  };
+}
 
 function pollArguments(config: Config, registrations: readonly Registration[]): PollArguments {
   const threadIds = [...new Set(registrations.map((registration) => registration.threadId))];
@@ -59,25 +97,70 @@ function waitFor(pageMs: number | null, config: Config, hasMore: boolean): numbe
   return Math.max(advised, config.pollMinIntervalMs);
 }
 
+function allowsSnapshotRead(whitelist: Whitelist, registration: Registration): boolean {
+  const environmentAndThread = allows({ ...whitelist, runIds: [] }, registration, registration.runId);
+  if (!environmentAndThread) return false;
+  if (registration.runId === null) return true;
+  return allows(whitelist, registration, registration.runId);
+}
+
+function noteReady(ready: PollSelection, log: Logger): void {
+  for (const name of ready.unknownNames) {
+    log.log(`unknown event type=${name} not forwarded`);
+  }
+}
+
 async function pollOnce(
   session: EventsSession,
   request: Parameters<EventsSession["poll"]>[0],
   clock: Clock,
   log: Logger,
+  signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<EventsSession["poll"]>>> {
   let delay = 500;
   for (let attempt = 1; attempt <= MAX_TRANSIENT_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new TransientError("aborted");
     try {
       return await session.poll(request);
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (error instanceof ReauthRequiredError || error instanceof StaleCursorError) throw error;
       if (!(error instanceof TransientError) || attempt === MAX_TRANSIENT_ATTEMPTS) throw error;
       log.log(`poll transient attempt=${attempt} type=${request.name}`);
-      await clock.sleep(delay);
-      delay = Math.min(delay * 2, 30_000);
+      await clock.sleep(delay, signal);
+      delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS);
     }
   }
   throw new TransientError("poll retries exhausted");
+}
+
+async function reopen(
+  input: LoopInput,
+  current: EventsSession,
+): Promise<{ session: EventsSession; ready: PollSelection }> {
+  const reconnect = input.reconnect;
+  if (!reconnect) throw new TransientError("session reconnect is not configured");
+  let delay = 1_000;
+  let active = current;
+  for (;;) {
+    if (input.signal?.aborted) {
+      throw input.signal.reason instanceof Error ? input.signal.reason : new TransientError("aborted");
+    }
+    await active.close().catch(() => undefined);
+    try {
+      const next = await reconnect();
+      active = next;
+      const ready = await next.assertReady();
+      return { session: next, ready };
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      if (error instanceof ReauthRequiredError) throw error;
+      if (!(error instanceof TransientError)) throw error;
+      input.log.log(`reconnect transient delayMs=${delay}`);
+      await input.clock.sleep(delay, input.signal);
+      delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS);
+    }
+  }
 }
 
 function sameRegistration(left: Registration, right: Registration): boolean {
@@ -89,62 +172,61 @@ function sameRegistration(left: Registration, right: Registration): boolean {
 }
 
 export async function runCycles(input: LoopInput & { maxCycles: number }): Promise<void> {
-  const { config, session, store, clock, log } = input;
-  const ready = await session.assertReady();
-  for (const name of ready.unknownNames) {
-    log.log(`unknown event type=${name} not forwarded`);
+  try {
+    await runCyclesBody(input);
+  } catch (error) {
+    if (input.signal?.aborted) return;
+    throw error;
   }
-  const pollTypes = ready.pollTypes;
-  const cooled = new Set<string>();
+}
+
+async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<void> {
+  const { config, store, clock, log } = input;
+  if (input.signal?.aborted) return;
+  let session = input.session;
+  let ready: PollSelection;
+  try {
+    ready = await session.assertReady();
+  } catch (error) {
+    if (input.signal?.aborted) return;
+    if (error instanceof TransientError && input.reconnect) {
+      const opened = await reopen(input, session);
+      session = opened.session;
+      ready = opened.ready;
+    } else {
+      throw error;
+    }
+  }
+  noteReady(ready, log);
+  let pollTypes = ready.pollTypes;
+  const cooled = createWakeCooldown();
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
+    if (input.signal?.aborted) return;
     const registrations = store.listRegistrations();
     if (!store.isBootstrapped()) {
-      await compensate(input, registrations, true, cooled);
+      await compensate(input, registrations, true, cooled, session);
+      if (input.signal?.aborted) return;
       store.transaction(() => store.setBootstrapped(iso(clock)));
     }
     const fresh = store.listRegistrations().filter((registration) => !registration.snapshotted);
-    if (fresh.length > 0) await compensate(input, fresh, true, cooled);
+    if (fresh.length > 0) {
+      await compensate(input, fresh, true, cooled, session);
+      if (input.signal?.aborted) return;
+    }
     let waitMs = config.pollIntervalMs;
     const argumentsObject = pollArguments(config, store.listRegistrations());
     for (const eventType of pollTypes) {
       let cursor = store.getCursor(eventType);
       for (let pageIndex = 0; pageIndex < MAX_HAS_MORE; pageIndex += 1) {
-        let page;
-        try {
-          page = await pollOnce(
-            session,
-            {
-              name: eventType,
-              arguments: argumentsObject,
-              cursor,
-              maxEvents: config.pollMaxEvents,
-              ...(config.pollMaxAgeMs === null ? {} : { maxAgeMs: config.pollMaxAgeMs }),
-            },
-            clock,
-            log,
-          );
-        } catch (error) {
-          if (error instanceof StaleCursorError) {
-            log.log(`stale cursor type=${eventType}`);
-            await compensate(input, store.listRegistrations(), false, cooled);
-            page = await pollOnce(
-              session,
-              {
-                name: eventType,
-                arguments: argumentsObject,
-                cursor: null,
-                maxEvents: config.pollMaxEvents,
-              },
-              clock,
-              log,
-            );
-          } else {
-            throw error;
-          }
-        }
+        if (input.signal?.aborted) return;
+        const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, (next) => {
+          session = next.session;
+          pollTypes = next.ready.pollTypes;
+        });
+        if (page === undefined) return;
         if (page.truncated) {
           log.log(`truncated type=${eventType}`);
-          await compensate(input, store.listRegistrations(), false, cooled);
+          await compensate(input, store.listRegistrations(), false, cooled, session);
         }
         const now = iso(clock);
         const current = store.listRegistrations();
@@ -189,14 +271,64 @@ export async function runCycles(input: LoopInput & { maxCycles: number }): Promi
         cursor = page.cursor;
         const delay = waitFor(page.nextPollMs, config, page.hasMore);
         if (page.hasMore) {
-          if (delay > 0) await clock.sleep(delay);
+          if (delay > 0) await clock.sleep(delay, input.signal);
           continue;
         }
         waitMs = delay;
         break;
       }
     }
-    await clock.sleep(waitMs);
+    await clock.sleep(waitMs, input.signal);
+  }
+}
+
+async function readPage(
+  input: LoopInput,
+  session: EventsSession,
+  eventType: Parameters<EventsSession["poll"]>[0]["name"],
+  argumentsObject: PollArguments,
+  cursor: string | null,
+  cooled: WakeCooldown,
+  replace: (opened: { session: EventsSession; ready: PollSelection }) => void,
+): Promise<Awaited<ReturnType<EventsSession["poll"]>> | undefined> {
+  let current = session;
+  let requestCursor = cursor;
+  let recoveredStale = false;
+  const { config, clock, log } = input;
+  for (;;) {
+    if (input.signal?.aborted) return undefined;
+    try {
+      return await pollOnce(
+        current,
+        {
+          name: eventType,
+          arguments: argumentsObject,
+          cursor: requestCursor,
+          maxEvents: config.pollMaxEvents,
+          ...(recoveredStale || config.pollMaxAgeMs === null ? {} : { maxAgeMs: config.pollMaxAgeMs }),
+        },
+        clock,
+        log,
+        input.signal,
+      );
+    } catch (error) {
+      if (input.signal?.aborted) return undefined;
+      if (error instanceof StaleCursorError && !recoveredStale) {
+        recoveredStale = true;
+        requestCursor = null;
+        log.log(`stale cursor type=${eventType}`);
+        await compensate(input, input.store.listRegistrations(), false, cooled, current);
+        continue;
+      }
+      if (error instanceof TransientError && input.reconnect) {
+        const opened = await reopen(input, current);
+        current = opened.session;
+        replace(opened);
+        noteReady(opened.ready, log);
+        continue;
+      }
+      throw error;
+    }
   }
 }
 
@@ -204,20 +336,17 @@ async function compensate(
   input: LoopInput,
   registrations: readonly Registration[],
   onlyUnsnapshotted: boolean,
-  cooled: Set<string>,
+  cooled: WakeCooldown,
+  session: EventsSession,
 ): Promise<void> {
   const now = iso(input.clock);
   const updates: Registration[] = [];
   const wakes: Wake[] = [];
   for (const registration of registrations) {
+    if (input.signal?.aborted) return;
     if (onlyUnsnapshotted && registration.snapshotted) continue;
-    if (
-      input.config.whitelist.environmentIds.length > 0 &&
-      !input.config.whitelist.environmentIds.includes(registration.environmentId)
-    ) {
-      continue;
-    }
-    const read = await input.session.readThread({
+    if (!allowsSnapshotRead(input.config.whitelist, registration)) continue;
+    const read = await session.readThread({
       environmentId: registration.environmentId,
       threadId: registration.threadId,
     });
@@ -226,16 +355,19 @@ async function compensate(
       continue;
     }
     const found = wakesFromSnapshot(registration, read.view, now);
-    if (found.length === 0) {
-      updates.push(runningRegistration(registration, read.view));
-    } else {
-      let next = registration;
-      for (const wake of found) {
-        wakes.push(wake);
-        next = nextRegistration(next, wake, read.view);
-      }
-      updates.push(next);
+    const visible = found.filter((wake) =>
+      allows(input.config.whitelist, registration, wake.body.runId),
+    );
+    if (visible.length === 0) {
+      if (found.length === 0) updates.push(runningRegistration(registration, read.view));
+      continue;
     }
+    let next = registration;
+    for (const wake of visible) {
+      wakes.push(wake);
+      next = nextRegistration(next, wake, read.view);
+    }
+    updates.push(next);
   }
   input.store.transaction(() => {
     for (const wake of wakes) input.store.acceptWake(wake, now);
@@ -249,16 +381,17 @@ function publish(config: Config, store: Store, now: string): void {
   writeRegistry(config.registryPath, store.listRegistrations(), now);
 }
 
-async function drain(input: LoopInput, cooled: Set<string>): Promise<void> {
+async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
   const pending = input.store.pendingOutbox(100);
   for (const row of pending) {
-    if (cooled.has(row.dedupKey)) continue;
+    if (input.signal?.aborted) return;
+    if (cooled.has(row.dedupKey, input.clock.now())) continue;
     const since = input.clock.now() - HOUR_MS;
     if (input.store.countSendsSince(since) >= input.config.maxSendsPerHour) {
       input.log.log("rate limit reached, outbox left pending");
       return;
     }
-    cooled.add(row.dedupKey);
+    cooled.add(row.dedupKey, input.clock.now());
     let body;
     try {
       body = JSON.parse(row.bodyJson) as Wake["body"];
@@ -273,6 +406,8 @@ async function drain(input: LoopInput, cooled: Set<string>): Promise<void> {
       fetchImpl: input.fetchImpl,
       clock: input.clock,
       log: input.log,
+      timeoutMs: input.config.webhookTimeoutMs,
+      signal: input.signal,
     });
     const now = iso(input.clock);
     input.store.transaction(() => {

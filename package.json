@@ -2,6 +2,11 @@
   "name": "t3-mcp-events-wake",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/schrodinger01/t3-mcp-events-wake.git"
+  },
   "type": "module",
   "description": "Poll T3 Code MCP Events and POST a wake to a Grok Bot webhook routine.",
   "engines": {
