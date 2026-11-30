@@ -1,14 +1,16 @@
 import { createServer } from "node:http";
 
-import { parseThreadRead } from "../src/domain.ts";
+import { parseThreadList, parseThreadRead } from "../src/domain.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
+  THREAD_LIST_TOOL,
   THREAD_READ_TOOL,
   parseEventList,
   parsePollPage,
   pollParams,
   selectPollTypes,
+  threadListArguments,
   type PollRequest,
   type PollSelection,
 } from "../src/protocol.ts";
@@ -18,6 +20,7 @@ import {
   TransientError,
   isStaleCursorMessage,
   type EventsSession,
+  type ThreadListResult,
   type ThreadReadResult,
 } from "../src/session.ts";
 
@@ -121,6 +124,30 @@ export class JsonRpcEventsSession implements EventsSession {
       const view = parseThreadRead(payload);
       if (!view) return { available: false };
       return { available: true, view };
+    } catch (error) {
+      if (error instanceof ReauthRequiredError) throw error;
+      return { available: false };
+    }
+  }
+
+  async listThreads(input: {
+    environmentId: string;
+    projectIds: readonly string[];
+  }): Promise<ThreadListResult> {
+    try {
+      const listed = (await this.rpc("tools/list", {})) as {
+        tools?: Array<{ name?: string; inputSchema?: unknown }>;
+      };
+      const tool = listed.tools?.find((item) => item.name === THREAD_LIST_TOOL);
+      if (!tool) return { available: false };
+      const result = (await this.rpc("tools/call", {
+        name: THREAD_LIST_TOOL,
+        arguments: threadListArguments(tool.inputSchema, input),
+      })) as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> };
+      const payload =
+        result.structuredContent ??
+        jsonOrUndefined(result.content?.find((block) => block.type === "text")?.text);
+      return { available: true, threads: parseThreadList(payload, input.environmentId) };
     } catch (error) {
       if (error instanceof ReauthRequiredError) throw error;
       return { available: false };

@@ -1,0 +1,17 @@
+[Unit]
+Description=T3 MCP events wake daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=example
+WorkingDirectory=/opt/t3-mcp-events-wake
+EnvironmentFile=/opt/t3-mcp-events-wake/.env
+ExecStart=/usr/bin/node /opt/t3-mcp-events-wake/bin/t3-mcp-events-wake.js run
+Restart=on-failure
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

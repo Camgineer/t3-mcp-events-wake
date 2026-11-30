@@ -82,7 +82,14 @@ export type WatchBody = BodyBase & {
   notice: WatchNotice;
 };
 
-export type WebhookBody = RunSettledBody | NeedsInputBody | WatchBody;
+export type WakeRouting = {
+  chatId?: string;
+  conversationId?: string;
+  sessionId?: string;
+  replyTo?: string;
+};
+
+export type WebhookBody = (RunSettledBody | NeedsInputBody | WatchBody) & WakeRouting;
 
 export type Wake = {
   dedupKey: string;
@@ -96,6 +103,13 @@ export type Registration = {
   projectId: string | null;
   title: string | null;
   link: string | null;
+  chatId: string | null;
+  conversationId: string | null;
+  sessionId: string | null;
+  replyTo: string | null;
+  webhookTarget: string | null;
+  prWatchEnded: boolean;
+  settledRunId: string | null;
   registeredAt: string;
   lastEventType: PollEventType | null;
   lastEventId: string | null;
@@ -401,6 +415,41 @@ function ingestWatch(
       },
     },
   };
+}
+
+export type ThreadListItem = {
+  environmentId: string;
+  threadId: string;
+  projectId: string | null;
+  title: string | null;
+  link: string | null;
+};
+
+export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): ThreadListItem[] {
+  const record = asRecord(raw);
+  const entries = Array.isArray(raw)
+    ? raw
+    : Array.isArray(record?.threads)
+      ? record.threads
+      : Array.isArray(record?.items)
+        ? record.items
+        : [];
+  const items: ThreadListItem[] = [];
+  for (const entry of entries) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    const thread = asRecord(row.thread) ?? row;
+    const threadId = asString(thread.threadId) ?? asString(thread.id);
+    if (!threadId) continue;
+    items.push({
+      environmentId: asString(thread.environmentId) ?? fallbackEnvironmentId,
+      threadId,
+      projectId: asString(thread.projectId),
+      title: asString(thread.title),
+      link: asString(thread.link),
+    });
+  }
+  return items;
 }
 
 export type ThreadRunView = {

@@ -13,10 +13,13 @@ import { activityAfter, isNoticeClass, type Activity } from "./notice.ts";
 
 type Row = Record<string, unknown>;
 
+export const SEND_WINDOW_MS = 3_600_000;
+
 export type OutboxRow = {
   id: number;
   dedupKey: string;
   bodyJson: string;
+  webhookTarget: string | null;
 };
 
 export type OutboxCounts = {
@@ -81,7 +84,8 @@ export class Store {
         attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        webhook_target TEXT
       );
       CREATE TABLE IF NOT EXISTS send_log (
         id INTEGER PRIMARY KEY,
@@ -101,16 +105,35 @@ export class Store {
         last_outcome TEXT,
         last_notice_class TEXT,
         snapshotted INTEGER NOT NULL DEFAULT 0,
+        chat_id TEXT,
+        conversation_id TEXT,
+        session_id TEXT,
+        reply_to TEXT,
+        webhook_target TEXT,
+        pr_watch_ended INTEGER NOT NULL DEFAULT 0,
+        settled_run_id TEXT,
         PRIMARY KEY (environment_id, thread_id, run_key)
       );
     `);
-    this.ensureNoticeColumn();
+    this.ensureColumn("registration", "last_notice_class", "ALTER TABLE registration ADD COLUMN last_notice_class TEXT");
+    this.ensureColumn("registration", "chat_id", "ALTER TABLE registration ADD COLUMN chat_id TEXT");
+    this.ensureColumn("registration", "conversation_id", "ALTER TABLE registration ADD COLUMN conversation_id TEXT");
+    this.ensureColumn("registration", "session_id", "ALTER TABLE registration ADD COLUMN session_id TEXT");
+    this.ensureColumn("registration", "reply_to", "ALTER TABLE registration ADD COLUMN reply_to TEXT");
+    this.ensureColumn("registration", "webhook_target", "ALTER TABLE registration ADD COLUMN webhook_target TEXT");
+    this.ensureColumn(
+      "registration",
+      "pr_watch_ended",
+      "ALTER TABLE registration ADD COLUMN pr_watch_ended INTEGER NOT NULL DEFAULT 0",
+    );
+    this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
+    this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
   }
 
-  private ensureNoticeColumn(): void {
-    const rows = this.db.prepare("PRAGMA table_info(registration)").all() as Row[];
-    const present = rows.some((row) => text(row, "name") === "last_notice_class");
-    if (!present) this.db.exec("ALTER TABLE registration ADD COLUMN last_notice_class TEXT");
+  private ensureColumn(table: string, name: string, ddl: string): void {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[];
+    const present = rows.some((row) => text(row, "name") === name);
+    if (!present) this.db.exec(ddl);
   }
 
   close(): void {
@@ -162,9 +185,38 @@ export class Store {
   }
 
   lastPollAt(): string | null {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = 'last_poll_at'").get() as
-      | Row
-      | undefined;
+    return this.getMeta("last_poll_at");
+  }
+
+  setAuthFailure(status: 401 | 403, at: string): void {
+    this.setMeta("auth_status", "reauth_required");
+    this.setMeta("auth_error_status", String(status));
+    this.setMeta("auth_error_at", at);
+  }
+
+  clearAuthStatus(): void {
+    this.setMeta("auth_status", "ok");
+    this.db.prepare("DELETE FROM meta WHERE key IN ('auth_error_status', 'auth_error_at')").run();
+  }
+
+  authView(): { status: string; httpStatus: string | null; at: string | null } {
+    return {
+      status: this.getMeta("auth_status") ?? "unknown",
+      httpStatus: this.getMeta("auth_error_status"),
+      at: this.getMeta("auth_error_at"),
+    };
+  }
+
+  private setMeta(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value);
+  }
+
+  private getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as Row | undefined;
     return row ? text(row, "value") : null;
   }
 
@@ -200,7 +252,7 @@ export class Store {
       .run(eventType, cursor, updatedAt);
   }
 
-  acceptWake(wake: Wake, acceptedAt: string): boolean {
+  acceptWake(wake: Wake, acceptedAt: string, webhookTarget: string | null = null): boolean {
     const eventId = wake.body.eventId;
     if (eventId) {
       const existing = this.db.prepare("SELECT 1 AS hit FROM inbox WHERE event_id = ?").get(eventId) as
@@ -227,24 +279,44 @@ export class Store {
     if (inserted.changes !== 1) return false;
     this.db
       .prepare(
-        `INSERT INTO outbox (dedup_key, event_id, body_json, state, attempts, created_at, updated_at)
-         VALUES (?, ?, ?, 'pending', 0, ?, ?)`,
+        `INSERT INTO outbox (dedup_key, event_id, body_json, state, attempts, created_at, updated_at, webhook_target)
+         VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
       )
-      .run(wake.dedupKey, eventId, JSON.stringify(wake.body), acceptedAt, acceptedAt);
+      .run(wake.dedupKey, eventId, JSON.stringify(wake.body), acceptedAt, acceptedAt, webhookTarget);
     return true;
   }
 
   pendingOutbox(limit: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        "SELECT id, dedup_key, body_json FROM outbox WHERE state = 'pending' ORDER BY id LIMIT ?",
+        "SELECT id, dedup_key, body_json, webhook_target FROM outbox WHERE state = 'pending' ORDER BY id LIMIT ?",
       )
       .all(limit) as Row[];
-    return rows.map((row) => ({
+    return rows.map((row) => this.outboxFromRow(row));
+  }
+
+  failedOutbox(limit: number, id?: number): OutboxRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, dedup_key, body_json, webhook_target FROM outbox
+         WHERE state = 'failed' AND (? IS NULL OR id = ?)
+         ORDER BY id LIMIT ?`,
+      )
+      .all(id ?? null, id ?? null, limit) as Row[];
+    return rows.map((row) => this.outboxFromRow(row));
+  }
+
+  private outboxFromRow(row: Row): OutboxRow {
+    return {
       id: numberValue(row, "id"),
       dedupKey: text(row, "dedup_key") ?? "",
       bodyJson: text(row, "body_json") ?? "{}",
-    }));
+      webhookTarget: text(row, "webhook_target"),
+    };
+  }
+
+  canSend(max: number, now: number, windowMs: number): boolean {
+    return this.countSendsSince(now - windowMs) < max;
   }
 
   markOutbox(id: number, state: "accepted" | "failed", now: string, lastError: string | null): void {
@@ -287,18 +359,26 @@ export class Store {
         `INSERT INTO registration (
            environment_id, thread_id, run_key, project_id, title, link, registered_at,
            last_event_type, last_event_id, last_known_status, last_outcome, last_notice_class,
-           snapshotted
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           snapshotted, chat_id, conversation_id, session_id, reply_to, webhook_target,
+           pr_watch_ended, settled_run_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(environment_id, thread_id, run_key) DO UPDATE SET
            project_id = excluded.project_id,
            title = COALESCE(excluded.title, registration.title),
            link = COALESCE(excluded.link, registration.link),
+           chat_id = COALESCE(excluded.chat_id, registration.chat_id),
+           conversation_id = COALESCE(excluded.conversation_id, registration.conversation_id),
+           session_id = COALESCE(excluded.session_id, registration.session_id),
+           reply_to = COALESCE(excluded.reply_to, registration.reply_to),
+           webhook_target = COALESCE(excluded.webhook_target, registration.webhook_target),
            last_event_type = excluded.last_event_type,
            last_event_id = excluded.last_event_id,
            last_known_status = excluded.last_known_status,
            last_outcome = excluded.last_outcome,
            last_notice_class = excluded.last_notice_class,
-           snapshotted = excluded.snapshotted`,
+           snapshotted = excluded.snapshotted,
+           pr_watch_ended = excluded.pr_watch_ended,
+           settled_run_id = excluded.settled_run_id`,
       )
       .run(
         registration.environmentId,
@@ -314,6 +394,13 @@ export class Store {
         registration.lastOutcome,
         registration.lastNoticeClass,
         registration.snapshotted ? 1 : 0,
+        registration.chatId,
+        registration.conversationId,
+        registration.sessionId,
+        registration.replyTo,
+        registration.webhookTarget,
+        registration.prWatchEnded ? 1 : 0,
+        registration.settledRunId,
       );
   }
 
@@ -331,7 +418,8 @@ export class Store {
       .prepare(
         `SELECT environment_id, thread_id, run_key, project_id, title, link, registered_at,
                 last_event_type, last_event_id, last_known_status, last_outcome, last_notice_class,
-                snapshotted
+                snapshotted, chat_id, conversation_id, session_id, reply_to, webhook_target,
+                pr_watch_ended, settled_run_id
          FROM registration ORDER BY registered_at`,
       )
       .all() as Row[];
@@ -350,6 +438,13 @@ export class Store {
       projectId: text(row, "project_id"),
       title: text(row, "title"),
       link: text(row, "link"),
+      chatId: text(row, "chat_id"),
+      conversationId: text(row, "conversation_id"),
+      sessionId: text(row, "session_id"),
+      replyTo: text(row, "reply_to"),
+      webhookTarget: text(row, "webhook_target"),
+      prWatchEnded: numberValue(row, "pr_watch_ended") === 1,
+      settledRunId: text(row, "settled_run_id"),
       registeredAt: text(row, "registered_at") ?? "",
       lastEventType: lastEventType && isPollEventType(lastEventType) ? lastEventType : null,
       lastEventId: text(row, "last_event_id"),
@@ -372,6 +467,13 @@ export function emptyRegistration(input: {
 }): Registration {
   return {
     ...input,
+    chatId: null,
+    conversationId: null,
+    sessionId: null,
+    replyTo: null,
+    webhookTarget: null,
+    prWatchEnded: false,
+    settledRunId: null,
     lastEventType: null,
     lastEventId: null,
     lastKnownStatus: "unknown",
@@ -395,6 +497,16 @@ export function nextRegistration(
   view?: { projectId: string | null; title: string | null; link: string | null },
 ): Registration {
   const lastOutcome = wake.body.eventType === "thread.run_settled" ? wake.body.outcome : registration.lastOutcome;
+  let settledRunId = registration.settledRunId;
+  let prWatchEnded = registration.prWatchEnded;
+  if (wake.body.eventType === "thread.run_settled") {
+    if (settledRunId !== wake.body.runId) prWatchEnded = false;
+    settledRunId = wake.body.runId;
+  } else if (wake.body.eventType === "thread.needs_input") {
+    settledRunId = null;
+  } else if (wake.body.eventType === "pr.watch_wake" && wake.body.watchEnded) {
+    prWatchEnded = true;
+  }
   return {
     ...registration,
     projectId: view?.projectId ?? wake.body.projectId ?? registration.projectId,
@@ -406,6 +518,8 @@ export function nextRegistration(
     lastOutcome,
     lastNoticeClass: wake.body.notice.class,
     snapshotted: true,
+    settledRunId,
+    prWatchEnded,
   };
 }
 
@@ -422,5 +536,6 @@ export function runningRegistration(registration: Registration, view: {
     lastKnownStatus:
       registration.lastKnownStatus === "unknown" ? "running" : registration.lastKnownStatus,
     snapshotted: true,
+    settledRunId: null,
   };
 }

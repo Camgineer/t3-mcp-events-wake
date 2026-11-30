@@ -9,17 +9,19 @@ import {
 } from "@modelcontextprotocol/client";
 
 import type { Config } from "./config.ts";
-import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadRead } from "./domain.ts";
+import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList, parseThreadRead } from "./domain.ts";
 import { assertCallbackState, FileOAuthClientProvider } from "./oauth-file.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
+  THREAD_LIST_TOOL,
   THREAD_READ_TOOL,
   extensionAdvertised,
   parseEventList,
   parsePollPage,
   pollParams,
   selectPollTypes,
+  threadListArguments,
   type PollRequest,
   type PollSelection,
 } from "./protocol.ts";
@@ -31,6 +33,7 @@ import {
   TransientError,
   isStaleCursorMessage,
   type EventsSession,
+  type ThreadListResult,
   type ThreadReadResult,
 } from "./session.ts";
 
@@ -51,7 +54,7 @@ type RpcClient = {
     request: { method: string; params?: Record<string, unknown> },
     schema: typeof looseResult,
   ): Promise<unknown>;
-  listTools(): Promise<{ tools?: Array<{ name?: string }> }>;
+  listTools(): Promise<{ tools?: Array<{ name?: string; inputSchema?: unknown }> }>;
   callTool(params: {
     name: string;
     arguments?: Record<string, unknown>;
@@ -217,6 +220,29 @@ export class SdkEventsSession implements EventsSession {
       const view = parseThreadRead(toolPayload(result));
       if (!view) return { available: false };
       return { available: true, view };
+    } catch (error) {
+      const mapped = mapSdkError(error);
+      if (mapped instanceof ReauthRequiredError) throw mapped;
+      return { available: false };
+    }
+  }
+
+  async listThreads(input: {
+    environmentId: string;
+    projectIds: readonly string[];
+  }): Promise<ThreadListResult> {
+    try {
+      const listed = await this.client.listTools();
+      const tool = listed.tools?.find((item) => item.name === THREAD_LIST_TOOL);
+      if (!tool) return { available: false };
+      const result = await this.client.callTool({
+        name: THREAD_LIST_TOOL,
+        arguments: threadListArguments(tool.inputSchema, input),
+      });
+      return {
+        available: true,
+        threads: parseThreadList(toolPayload(result), input.environmentId),
+      };
     } catch (error) {
       const mapped = mapSdkError(error);
       if (mapped instanceof ReauthRequiredError) throw mapped;

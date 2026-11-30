@@ -1,4 +1,4 @@
-import type { PollPage, ThreadReadView } from "./domain.ts";
+import type { PollPage, ThreadListItem, ThreadReadView } from "./domain.ts";
 import type { PollRequest, PollSelection } from "./protocol.ts";
 
 export class ReauthRequiredError extends Error {
@@ -28,10 +28,15 @@ export type ThreadReadResult =
   | { available: false }
   | { available: true; view: ThreadReadView };
 
+export type ThreadListResult =
+  | { available: false }
+  | { available: true; threads: ThreadListItem[] };
+
 export type EventsSession = {
   assertReady(): Promise<PollSelection>;
   poll(request: PollRequest): Promise<PollPage>;
   readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult>;
+  listThreads(input: { environmentId: string; projectIds: readonly string[] }): Promise<ThreadListResult>;
   close(): Promise<void>;
 };
 

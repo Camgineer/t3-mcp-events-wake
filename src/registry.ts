@@ -14,6 +14,11 @@ export type RegistryFile = {
     projectId: string | null;
     title: string | null;
     link: string | null;
+    chatId: string | null;
+    conversationId: string | null;
+    sessionId: string | null;
+    replyTo: string | null;
+    webhookTarget: string | null;
     registeredAt: string;
     lastEventType: Registration["lastEventType"];
     lastEventId: string | null;
@@ -35,6 +40,11 @@ export function registryDocument(registrations: readonly Registration[], updated
       projectId: registration.projectId,
       title: registration.title,
       link: registration.link,
+      chatId: registration.chatId,
+      conversationId: registration.conversationId,
+      sessionId: registration.sessionId,
+      replyTo: registration.replyTo,
+      webhookTarget: registration.webhookTarget,
       registeredAt: registration.registeredAt,
       lastEventType: registration.lastEventType,
       lastEventId: registration.lastEventId,

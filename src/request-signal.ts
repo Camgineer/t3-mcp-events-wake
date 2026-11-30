@@ -6,7 +6,8 @@ export function openRequestSignal(
   const timer = setTimeout(() => {
     controller.abort(new DOMException(`request timed out after ${timeoutMs}ms`, "TimeoutError"));
   }, timeoutMs);
-  timer.unref();
+  // Stay referenced until close(). Node 22 drops a pending fetch that has no
+  // other ref'd handle, so an unref'd timer never fires and the event loop ends.
   const onAbort = () => controller.abort(caller?.reason);
   if (caller?.aborted) controller.abort(caller.reason);
   else caller?.addEventListener("abort", onAbort, { once: true });

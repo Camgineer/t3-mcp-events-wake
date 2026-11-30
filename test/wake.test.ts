@@ -10,7 +10,7 @@ import test from "node:test";
 import { SdkErrorCode, SdkHttpError, UnauthorizedError } from "@modelcontextprotocol/client";
 
 import { iso, type Clock } from "../src/clock.ts";
-import { assertAuthConfig, assertRuntimeConfig, loadConfig, type Config } from "../src/config.ts";
+import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "../src/config.ts";
 import { EVENTS_EXTENSION, type Registration } from "../src/domain.ts";
 import { parsePrUrl } from "../src/notice.ts";
 import { createWakeCooldown, runCycles } from "../src/loop.ts";
@@ -202,6 +202,11 @@ async function withFixture(
       maxSendsPerHour: 60,
       mcpRequestTimeoutMs: 30_000,
       webhookTimeoutMs: 15_000,
+      webhookTargets: {},
+      webhookTargetByProject: {},
+      webhookTargetByEnvironment: {},
+      enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
+      autoUnregister: false,
       ...options?.config,
     };
     store = new Store(config.databasePath);
@@ -219,6 +224,7 @@ async function withFixture(
     assert.equal(lines.join("\n").includes(SECRET), false);
     const database = await readFile(config.databasePath);
     assert.equal(database.includes(Buffer.from(SECRET)), false);
+    assert.equal(database.includes(Buffer.from(hook.url)), false);
     const registry = await readFile(config.registryPath, "utf8").catch(() => "");
     assert.equal(registry.includes(SECRET), false);
     assert.equal(registry.includes(hook.url), false);
@@ -261,7 +267,7 @@ async function cycle(
     session: ctx.session,
     store: ctx.store,
     clock: ctx.clock,
-    log: createLogger([ctx.config.webhookSecret], (line) => ctx.lines.push(line)),
+    log: createLogger(redactionSecrets(ctx.config), (line) => ctx.lines.push(line)),
     fetchImpl: globalThis.fetch,
     maxCycles,
     signal: extra?.signal,

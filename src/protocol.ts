@@ -8,6 +8,7 @@ import {
 export const EVENTS_LIST_METHOD = "events/list";
 export const EVENTS_POLL_METHOD = "events/poll";
 export const THREAD_READ_TOOL = "t3_thread_read";
+export const THREAD_LIST_TOOL = "t3_thread_list";
 
 export type PollArguments = {
   projectIds?: string[];
@@ -155,6 +156,24 @@ export function selectPollTypes(listed: readonly ListedEventType[]): PollSelecti
     unknownNames.push(event.name);
   }
   return { pollTypes, watch, unknownNames };
+}
+
+export function threadListArguments(
+  schema: unknown,
+  input: { environmentId: string; projectIds: readonly string[] },
+): Record<string, unknown> {
+  const record = asRecord(schema);
+  const properties = record ? asRecord(record.properties) : undefined;
+  if (!properties) return {};
+  const names = new Set(Object.keys(properties));
+  const args: Record<string, unknown> = {};
+  if (names.has("environmentId") && input.environmentId) args.environmentId = input.environmentId;
+  if (names.has("projectIds") && input.projectIds.length > 0) args.projectIds = [...input.projectIds];
+  if (names.has("projectId") && input.projectIds.length === 1) {
+    const projectId = input.projectIds[0];
+    if (projectId) args.projectId = projectId;
+  }
+  return args;
 }
 
 export function extensionAdvertised(extensions: unknown): boolean {

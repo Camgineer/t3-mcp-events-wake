@@ -1,5 +1,6 @@
+import { noteAuth } from "./auth-state.ts";
 import { iso, type Clock } from "./clock.ts";
-import type { Config } from "./config.ts";
+import { resolveWebhookDelivery, type Config } from "./config.ts";
 import {
   allows,
   ingestEvent,
@@ -8,6 +9,14 @@ import {
   type Wake,
   type Whitelist,
 } from "./domain.ts";
+import {
+  enrollmentConfigured,
+  enrollmentMatches,
+  enrollmentVisible,
+  selectWebhookTargetName,
+  shouldAutoUnregister,
+  withRouting,
+} from "./policy.ts";
 import type { PollArguments, PollSelection } from "./protocol.ts";
 import { writeRegistry } from "./registry.ts";
 import type { Logger } from "./redact.ts";
@@ -17,7 +26,7 @@ import {
   TransientError,
   type EventsSession,
 } from "./session.ts";
-import { nextRegistration, runningRegistration, type Store } from "./store.ts";
+import { emptyRegistration, nextRegistration, runningRegistration, SEND_WINDOW_MS, type Store } from "./store.ts";
 import { postWake, type FetchLike } from "./webhook.ts";
 
 type LoopInput = {
@@ -31,7 +40,7 @@ type LoopInput = {
   reconnect?: () => Promise<EventsSession>;
 };
 
-const HOUR_MS = 3_600_000;
+const HOUR_MS = SEND_WINDOW_MS;
 const MAX_TRANSIENT_ATTEMPTS = 5;
 const MAX_HAS_MORE = 20;
 const COOL_MAX_ENTRIES = 4_096;
@@ -198,19 +207,28 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
     }
   }
   noteReady(ready, log);
+  noteAuth(store, { kind: "ok" });
   let pollTypes = ready.pollTypes;
+  let watchMode = ready.watch;
+  let notedListSkip = false;
   const cooled = createWakeCooldown();
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
     if (input.signal?.aborted) return;
+    await autoEnroll(input, session, () => {
+      if (notedListSkip) return;
+      notedListSkip = true;
+      log.log("auto-enroll skipped, t3_thread_list is unavailable");
+    });
+    if (input.signal?.aborted) return;
     const registrations = store.listRegistrations();
     if (!store.isBootstrapped()) {
-      await compensate(input, registrations, true, cooled, session);
+      await compensate(input, registrations, true, cooled, session, watchMode);
       if (input.signal?.aborted) return;
       store.transaction(() => store.setBootstrapped(iso(clock)));
     }
     const fresh = store.listRegistrations().filter((registration) => !registration.snapshotted);
     if (fresh.length > 0) {
-      await compensate(input, fresh, true, cooled, session);
+      await compensate(input, fresh, true, cooled, session, watchMode);
       if (input.signal?.aborted) return;
     }
     let waitMs = config.pollIntervalMs;
@@ -222,11 +240,12 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
         const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, (next) => {
           session = next.session;
           pollTypes = next.ready.pollTypes;
-        });
+          watchMode = next.ready.watch;
+        }, () => watchMode);
         if (page === undefined) return;
         if (page.truncated) {
           log.log(`truncated type=${eventType}`);
-          await compensate(input, store.listRegistrations(), false, cooled, session);
+          await compensate(input, store.listRegistrations(), false, cooled, session, watchMode);
         }
         const now = iso(clock);
         const current = store.listRegistrations();
@@ -253,9 +272,12 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
           for (const item of found) {
             const index = rows.findIndex((row) => sameRegistration(row, item.registration));
             const registration = index >= 0 ? rows[index] : item.registration;
-            if (!registration || !store.acceptWake(item.wake, now)) continue;
+            if (!registration) continue;
+            const routed = withRouting(item.wake, registration);
+            if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;
             const next = nextRegistration(registration, item.wake);
             store.upsertRegistration(next);
+            retireIfDone(store, config, next, watchMode, log);
             if (index >= 0) rows[index] = next;
             count += 1;
           }
@@ -290,6 +312,7 @@ async function readPage(
   cursor: string | null,
   cooled: WakeCooldown,
   replace: (opened: { session: EventsSession; ready: PollSelection }) => void,
+  watchOf: () => PollSelection["watch"],
 ): Promise<Awaited<ReturnType<EventsSession["poll"]>> | undefined> {
   let current = session;
   let requestCursor = cursor;
@@ -317,7 +340,7 @@ async function readPage(
         recoveredStale = true;
         requestCursor = null;
         log.log(`stale cursor type=${eventType}`);
-        await compensate(input, input.store.listRegistrations(), false, cooled, current);
+        await compensate(input, input.store.listRegistrations(), false, cooled, current, watchOf());
         continue;
       }
       if (error instanceof TransientError && input.reconnect) {
@@ -332,16 +355,91 @@ async function readPage(
   }
 }
 
+function targetFor(config: Config, registration: Registration, projectId: string | null): string | null {
+  return selectWebhookTargetName({
+    registrationTarget: registration.webhookTarget,
+    projectId: projectId ?? registration.projectId,
+    environmentId: registration.environmentId,
+    byProject: config.webhookTargetByProject,
+    byEnvironment: config.webhookTargetByEnvironment,
+  });
+}
+
+function retireIfDone(
+  store: Store,
+  config: Config,
+  registration: Registration,
+  watch: PollSelection["watch"],
+  log: Logger,
+): void {
+  if (!shouldAutoUnregister({ enabled: config.autoUnregister, registration, watch })) return;
+  store.removeRegistration(registration.environmentId, registration.threadId, registration.runId);
+  log.log(`auto-unregister thread=${registration.threadId}`);
+}
+
+async function autoEnroll(input: LoopInput, session: EventsSession, noteSkip: () => void): Promise<void> {
+  const rules = input.config.enrollment;
+  if (!enrollmentConfigured(rules)) return;
+  let listed;
+  try {
+    listed = await session.listThreads({
+      environmentId: input.config.environmentId,
+      projectIds: rules.projectIds,
+    });
+  } catch (error) {
+    if (error instanceof ReauthRequiredError) throw error;
+    if (input.signal?.aborted) throw error;
+    noteSkip();
+    return;
+  }
+  if (!listed.available) {
+    noteSkip();
+    return;
+  }
+  const existing = input.store.listRegistrations();
+  const now = iso(input.clock);
+  let added = 0;
+  input.store.transaction(() => {
+    for (const thread of listed.threads) {
+      const environmentId = thread.environmentId || input.config.environmentId;
+      const candidate = { ...thread, environmentId };
+      if (!environmentId || !candidate.threadId) continue;
+      if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(input.config.whitelist, candidate)) continue;
+      const already = existing.some(
+        (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
+      );
+      if (already) continue;
+      input.store.upsertRegistration(
+        emptyRegistration({
+          environmentId,
+          threadId: candidate.threadId,
+          runId: null,
+          projectId: candidate.projectId,
+          title: candidate.title,
+          link: candidate.link,
+          registeredAt: now,
+        }),
+      );
+      added += 1;
+    }
+  });
+  if (added > 0) {
+    input.log.log(`auto-enroll added=${added}`);
+    publish(input.config, input.store, now);
+  }
+}
+
 async function compensate(
   input: LoopInput,
   registrations: readonly Registration[],
   onlyUnsnapshotted: boolean,
   cooled: WakeCooldown,
   session: EventsSession,
+  watch: PollSelection["watch"],
 ): Promise<void> {
   const now = iso(input.clock);
   const updates: Registration[] = [];
-  const wakes: Wake[] = [];
+  const queued: Array<{ wake: Wake; target: string | null }> = [];
   for (const registration of registrations) {
     if (input.signal?.aborted) return;
     if (onlyUnsnapshotted && registration.snapshotted) continue;
@@ -364,14 +462,18 @@ async function compensate(
     }
     let next = registration;
     for (const wake of visible) {
-      wakes.push(wake);
+      const routed = withRouting(wake, registration);
+      queued.push({ wake: routed, target: targetFor(input.config, registration, routed.body.projectId) });
       next = nextRegistration(next, wake, read.view);
     }
     updates.push(next);
   }
   input.store.transaction(() => {
-    for (const wake of wakes) input.store.acceptWake(wake, now);
-    for (const registration of updates) input.store.upsertRegistration(registration);
+    for (const item of queued) input.store.acceptWake(item.wake, now, item.target);
+    for (const registration of updates) {
+      input.store.upsertRegistration(registration);
+      retireIfDone(input.store, input.config, registration, watch, input.log);
+    }
   });
   publish(input.config, input.store, now);
   await drain(input, cooled);
@@ -386,8 +488,7 @@ async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
   for (const row of pending) {
     if (input.signal?.aborted) return;
     if (cooled.has(row.dedupKey, input.clock.now())) continue;
-    const since = input.clock.now() - HOUR_MS;
-    if (input.store.countSendsSince(since) >= input.config.maxSendsPerHour) {
+    if (!input.store.canSend(input.config.maxSendsPerHour, input.clock.now(), HOUR_MS)) {
       input.log.log("rate limit reached, outbox left pending");
       return;
     }
@@ -399,9 +500,15 @@ async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
       input.store.markOutbox(row.id, "failed", iso(input.clock), "bad outbox json");
       continue;
     }
+    const delivery = resolveWebhookDelivery(input.config, row.webhookTarget);
+    if (!delivery) {
+      const label = row.webhookTarget && row.webhookTarget.length > 0 ? row.webhookTarget : "default";
+      input.store.markOutbox(row.id, "failed", iso(input.clock), `webhook target unresolved: ${label}`);
+      continue;
+    }
     const result = await postWake({
-      url: input.config.webhookUrl,
-      secret: input.config.webhookSecret,
+      url: delivery.url,
+      secret: delivery.secret,
       body,
       fetchImpl: input.fetchImpl,
       clock: input.clock,

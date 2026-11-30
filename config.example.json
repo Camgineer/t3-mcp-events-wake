@@ -19,5 +19,18 @@
   "pollMaxEvents": 50,
   "pollMaxAgeMs": null,
   "includeSubagentChildren": false,
-  "maxSendsPerHour": 60
+  "maxSendsPerHour": 60,
+  "webhookTargets": {
+    "alerts": {
+      "url": "https://example.invalid/hooks/alerts",
+      "secretEnv": "GROK_BOT_WEBHOOK_SECRET_ALERTS",
+      "secretFile": null
+    }
+  },
+  "webhookTargetByProject": {},
+  "webhookTargetByEnvironment": {},
+  "autoEnrollProjectIds": [],
+  "autoEnrollTitlePrefixes": [],
+  "autoEnrollEnvironmentIds": [],
+  "autoUnregister": false
 }
