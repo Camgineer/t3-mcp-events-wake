@@ -106,6 +106,19 @@ function releaseLock(lockPath: string): void {
   }
 }
 
+export type LockInspection =
+  | { state: "none" }
+  | { state: "alive"; pid: number }
+  | { state: "stale"; pid: number | null };
+
+export function inspectInstanceLock(lockPath: string): LockInspection {
+  const existing = readExisting(lockPath);
+  if (existing === "missing") return { state: "none" };
+  if (existing === undefined) return { state: "stale", pid: null };
+  if (probe(existing.pid) === "alive") return { state: "alive", pid: existing.pid };
+  return { state: "stale", pid: existing.pid };
+}
+
 export function acquireInstanceLock(lockPath: string): { release(): void } {
   if (createLock(lockPath)) return { release: () => releaseLock(lockPath) };
   if (!stealIfStale(lockPath) || !createLock(lockPath)) {

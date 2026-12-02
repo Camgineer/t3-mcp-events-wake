@@ -102,6 +102,15 @@ export type ReauthAlertBody = {
   untrusted: true;
 };
 
+export type DaemonPingBody = {
+  schemaVersion: 1;
+  source: "daemon";
+  eventType: "daemon.ping";
+  occurredAt: string;
+  environmentId: string;
+  untrusted: true;
+};
+
 export type WebhookBody = (RunSettledBody | NeedsInputBody | WatchBody) & WakeRouting;
 
 export type Wake = {

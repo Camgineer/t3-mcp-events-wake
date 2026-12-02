@@ -1,5 +1,5 @@
 import type { Clock } from "./clock.ts";
-import type { ReauthAlertBody, WebhookBody } from "./domain.ts";
+import type { DaemonPingBody, ReauthAlertBody, WebhookBody } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { openRequestSignal } from "./request-signal.ts";
 
@@ -9,7 +9,7 @@ export const DEFAULT_WEBHOOK_TIMEOUT_MS = 15_000;
 const RETRY_AFTER_CAP_MS = 30_000;
 const OUTBOX_BACKOFF_MS = [5_000, 30_000, 120_000, 600_000] as const;
 
-export type PostWakeBody = WebhookBody | ReauthAlertBody;
+export type PostWakeBody = WebhookBody | ReauthAlertBody | DaemonPingBody;
 
 export type PostWakeResult =
   | { outcome: "accepted" }

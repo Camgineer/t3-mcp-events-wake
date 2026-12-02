@@ -22,6 +22,7 @@ import {
   pollParams,
   selectPollTypes,
   threadListArguments,
+  type ListedEventType,
   type PollRequest,
   type PollSelection,
 } from "./protocol.ts";
@@ -111,19 +112,13 @@ function extensionsOf(client: RpcClient): unknown {
   );
 }
 
-export async function assertEventsReady(client: RpcClient): Promise<PollSelection> {
-  const era = client.getProtocolEra?.();
-  if (era !== undefined && era !== "modern") {
-    throw new Error(
-      `Server protocol revision is older than ${PROTOCOL_REVISION}. Events requires that revision.`,
-    );
-  }
-  if (!extensionAdvertised(extensionsOf(client))) {
-    throw new Error(
-      `Server does not advertise ${EVENTS_EXTENSION}. The server is too old or the extension is missing.`,
-    );
-  }
-  const listed = [];
+export type ReadinessReport = {
+  listed: ListedEventType[];
+  selection: PollSelection;
+};
+
+async function collectListedEvents(client: RpcClient): Promise<ListedEventType[]> {
+  const listed: ListedEventType[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 10; page += 1) {
     const result = await client.request(
@@ -138,7 +133,27 @@ export async function assertEventsReady(client: RpcClient): Promise<PollSelectio
     if (!parsed.nextCursor) break;
     cursor = parsed.nextCursor;
   }
-  return selectPollTypes(listed);
+  return listed;
+}
+
+export async function loadReadiness(client: RpcClient): Promise<ReadinessReport> {
+  const era = client.getProtocolEra?.();
+  if (era !== undefined && era !== "modern") {
+    throw new Error(
+      `Server protocol revision is older than ${PROTOCOL_REVISION}. Events requires that revision.`,
+    );
+  }
+  if (!extensionAdvertised(extensionsOf(client))) {
+    throw new Error(
+      `Server does not advertise ${EVENTS_EXTENSION}. The server is too old or the extension is missing.`,
+    );
+  }
+  const listed = await collectListedEvents(client);
+  return { listed, selection: selectPollTypes(listed) };
+}
+
+export async function assertEventsReady(client: RpcClient): Promise<PollSelection> {
+  return (await loadReadiness(client)).selection;
 }
 
 function toolPayload(result: {
@@ -191,12 +206,16 @@ export class SdkEventsSession implements EventsSession {
     return this.toolsCache;
   }
 
-  async assertReady(): Promise<PollSelection> {
+  async readinessReport(): Promise<ReadinessReport> {
     try {
-      return await assertEventsReady(this.client);
+      return await loadReadiness(this.client);
     } catch (error) {
       throw mapSdkError(error);
     }
+  }
+
+  async assertReady(): Promise<PollSelection> {
+    return (await this.readinessReport()).selection;
   }
 
   async poll(request: PollRequest) {

@@ -5,21 +5,35 @@ import { pathToFileURL } from "node:url";
 import { noteAuth, REAUTH_HINT } from "./auth-state.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "./config.ts";
+import { runDoctor } from "./doctor.ts";
 import type { Registration, ReauthAlertBody } from "./domain.ts";
+import { runInit } from "./init.ts";
 import { acquireInstanceLock } from "./lock.ts";
 import { runCycles } from "./loop.ts";
 import { replayFailed } from "./replay.ts";
 import { writeRegistry } from "./registry.ts";
 import { createLogger, type Logger } from "./redact.ts";
+import { runService, type ServiceAction } from "./service.ts";
 import { ReauthRequiredError, TransientError } from "./session.ts";
 import { connectInteractive } from "./sdk-session.ts";
 import { emptyRegistration, Store } from "./store.ts";
 import { postWake } from "./webhook.ts";
 
-type Command = "auth" | "register" | "unregister" | "run" | "status" | "replay" | "help";
+type Command =
+  | "auth"
+  | "register"
+  | "unregister"
+  | "run"
+  | "status"
+  | "replay"
+  | "init"
+  | "doctor"
+  | "service"
+  | "help";
 
 type Parsed = {
   command: Command;
+  args: string[];
   flags: Map<string, string | true>;
 };
 
@@ -48,18 +62,22 @@ function parse(argv: readonly string[]): Parsed {
     }
   }
   const name = positional[0] ?? "run";
-  if (name === "help" || flags.has("help")) return { command: "help", flags };
+  const args = positional.slice(1);
+  if (name === "help" || flags.has("help")) return { command: "help", args, flags };
   if (
     name === "auth" ||
     name === "register" ||
     name === "unregister" ||
     name === "run" ||
     name === "status" ||
-    name === "replay"
+    name === "replay" ||
+    name === "init" ||
+    name === "doctor" ||
+    name === "service"
   ) {
-    return { command: name, flags };
+    return { command: name, args, flags };
   }
-  if (name === "retry-failed") return { command: "replay", flags };
+  if (name === "retry-failed") return { command: "replay", args, flags };
   throw new Error(`unknown command ${name}`);
 }
 
@@ -79,6 +97,9 @@ function helpText(): string {
     "  status               Show cursor age, last poll, outbox counts, and auth state",
     "                       --json prints one JSON object and omits raw cursors and secrets",
     "  replay               Re-attempt failed outbox rows. retry-failed is an alias",
+    "  init                 Write a .env and print the routine prompt for a preset",
+    "  doctor               Check config, token file, lock, store, and MCP readiness",
+    "  service              Print, install, or remove a user service unit",
     "",
     "register and unregister flags:",
     "  --environment-id     Environment id. Defaults to ENVIRONMENT_ID",
@@ -97,7 +118,44 @@ function helpText(): string {
     "  --id                 Re-attempt one failed outbox id",
     "  --limit              Maximum failed rows. Default 20",
     "  --dry-run            Print matching rows and do not POST",
+    "",
+    "init flags:",
+    "  --t3-mcp-url         T3 MCP URL. https, or http on localhost or 127.0.0.1",
+    "  --webhook-url        Webhook URL. https, or http on localhost or 127.0.0.1",
+    "  --webhook-secret     Webhook bearer secret. Written to the env file only",
+    "  --environment-id     Environment UUID",
+    "  --auto-enroll-prefix Optional title prefix",
+    "  --auto-enroll-project-id Optional project UUID",
+    "  --preset             notify-only, assist, or autopilot. Default notify-only",
+    "  --out                Env file path. Default .env in the working directory",
+    "  --force              Overwrite an existing env file",
+    "  --skip-auth          Do not run OAuth after writing the env file",
+    "",
+    "doctor flags:",
+    "  --json               Print one JSON object",
+    "  --offline            Skip the MCP network probe",
+    "  --ping               POST daemon.ping to the default webhook",
+    "",
+    "service subcommands:",
+    "  service print        Render the unit or plist",
+    "  service install      Write the unit or plist and print the activation command",
+    "  service uninstall    Remove the unit or plist",
+    "",
+    "service flags:",
+    "  --platform           linux or darwin. Default is this operating system",
+    "  --env-file           Env file path. Default .env in the working directory",
+    "  --dir                Service directory. Tests should pass a temporary directory",
+    "  --dry-run            Print the target path and rendered text",
+    "  --apply              Run systemctl --user or launchctl",
   ].join("\n");
+}
+
+function serviceAction(args: readonly string[]): ServiceAction {
+  const action = args[0];
+  if (args.length > 1 || (action !== "print" && action !== "install" && action !== "uninstall")) {
+    throw new Error("service requires print, install, or uninstall");
+  }
+  return action;
 }
 
 function openStore(config: Config): Store {
@@ -282,7 +340,35 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
     process.stdout.write(`${helpText()}\n`);
     return 0;
   }
+  if (parsed.command === "init") {
+    return runInit({
+      flags: parsed.flags,
+      cwd,
+      env,
+      interactive: process.stdin.isTTY === true,
+    });
+  }
+  if (parsed.command === "service") {
+    return runService({
+      action: serviceAction(parsed.args),
+      cwd,
+      env,
+      platform: flag(parsed.flags, "platform"),
+      envFile: flag(parsed.flags, "env-file"),
+      dir: flag(parsed.flags, "dir"),
+      dryRun: parsed.flags.has("dry-run"),
+      apply: parsed.flags.has("apply"),
+    });
+  }
   const config = loadConfig(env, { cwd });
+  if (parsed.command === "doctor") {
+    return runDoctor({
+      config,
+      offline: parsed.flags.has("offline"),
+      ping: parsed.flags.has("ping"),
+      json: parsed.flags.has("json"),
+    });
+  }
   if (parsed.command === "auth") assertAuthConfig(config);
   if (parsed.command === "run" || parsed.command === "replay") assertRuntimeConfig(config);
   const log = createLogger(redactionSecrets(config));
