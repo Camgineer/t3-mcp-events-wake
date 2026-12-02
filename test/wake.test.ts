@@ -3,22 +3,24 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { SdkErrorCode, SdkHttpError, UnauthorizedError } from "@modelcontextprotocol/client";
 
 import { iso, type Clock } from "../src/clock.ts";
-import { loadConfig, type Config } from "../src/config.ts";
+import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "../src/config.ts";
 import { EVENTS_EXTENSION, type Registration } from "../src/domain.ts";
 import { parsePrUrl } from "../src/notice.ts";
-import { runCycles } from "../src/loop.ts";
+import { createWakeCooldown, runCycles } from "../src/loop.ts";
 import { FileOAuthClientProvider } from "../src/oauth-file.ts";
 import { pollParams } from "../src/protocol.ts";
 import { redact, createLogger } from "../src/redact.ts";
-import { assertEventsReady, mapSdkError, withEventNameHeader } from "../src/sdk-session.ts";
-import { ReauthRequiredError, StaleCursorError } from "../src/session.ts";
+import { assertEventsReady, mapSdkError, withEventNameHeader, withRequestTimeout } from "../src/sdk-session.ts";
+import { ReauthRequiredError, StaleCursorError, TransientError } from "../src/session.ts";
 import { Store, emptyRegistration } from "../src/store.ts";
+import { postWake } from "../src/webhook.ts";
 import { JsonRpcEventsSession, listenRpc, type RpcCall, type RpcResult } from "./json-rpc-session.ts";
 
 const ENV_ID = "00000000-0000-4000-8000-000000000001";
@@ -198,6 +200,13 @@ async function withFixture(
       pollMaxAgeMs: null,
       includeSubagentChildren: false,
       maxSendsPerHour: 60,
+      mcpRequestTimeoutMs: 30_000,
+      webhookTimeoutMs: 15_000,
+      webhookTargets: {},
+      webhookTargetByProject: {},
+      webhookTargetByEnvironment: {},
+      enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
+      autoUnregister: false,
       ...options?.config,
     };
     store = new Store(config.databasePath);
@@ -215,6 +224,7 @@ async function withFixture(
     assert.equal(lines.join("\n").includes(SECRET), false);
     const database = await readFile(config.databasePath);
     assert.equal(database.includes(Buffer.from(SECRET)), false);
+    assert.equal(database.includes(Buffer.from(hook.url)), false);
     const registry = await readFile(config.registryPath, "utf8").catch(() => "");
     assert.equal(registry.includes(SECRET), false);
     assert.equal(registry.includes(hook.url), false);
@@ -247,15 +257,21 @@ function arm(store: Store, clock: Clock, overrides?: Partial<Registration>): voi
   register(store, { snapshotted: true, ...overrides });
 }
 
-async function cycle(ctx: Fixture, maxCycles = 1): Promise<void> {
+async function cycle(
+  ctx: Fixture,
+  maxCycles = 1,
+  extra?: { signal?: AbortSignal; reconnect?: () => Promise<JsonRpcEventsSession> },
+): Promise<void> {
   await runCycles({
     config: ctx.config,
     session: ctx.session,
     store: ctx.store,
     clock: ctx.clock,
-    log: createLogger([ctx.config.webhookSecret], (line) => ctx.lines.push(line)),
+    log: createLogger(redactionSecrets(ctx.config), (line) => ctx.lines.push(line)),
     fetchImpl: globalThis.fetch,
     maxCycles,
+    signal: extra?.signal,
+    reconnect: extra?.reconnect,
   });
 }
 
@@ -326,6 +342,12 @@ test("sdk 401 and 403 map to re-authorization", () => {
   assert.ok(unauthorized instanceof ReauthRequiredError);
   assert.equal(unauthorized.status, 401);
   assert.ok(mapSdkError(new Error("cursor expired")) instanceof StaleCursorError);
+  const timedOut = mapSdkError(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  assert.ok(timedOut instanceof TransientError);
+  assert.equal(timedOut instanceof ReauthRequiredError, false);
+  const aborted = mapSdkError(new DOMException("The operation was aborted", "AbortError"));
+  assert.ok(aborted instanceof TransientError);
+  assert.equal(aborted instanceof ReauthRequiredError, false);
 });
 
 test("event name header is set for events/poll", async () => {
@@ -397,6 +419,43 @@ test("config paths stay under the fixture cwd", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("config.example.json loads the inline webhook secret", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const config = loadConfig({ CONFIG_PATH: "config.example.json" }, { cwd: root });
+  assert.equal(config.webhookSecret, "replace-with-fake-secret");
+  assert.equal(config.t3McpUrl, "https://example.invalid/mcp");
+  assert.equal(config.oauthTimeoutMs, 600_000);
+  assert.equal(config.mcpRequestTimeoutMs, 30_000);
+  assert.equal(config.webhookTimeoutMs, 15_000);
+});
+
+test("null and empty webhookSecretFile do not read a secret file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "t3-wake-secret-file-"));
+  try {
+    for (const webhookSecretFile of [null, ""]) {
+      await writeFile(
+        join(dir, "local.json"),
+        JSON.stringify({
+          t3McpUrl: "https://example.invalid/mcp",
+          webhookSecret: "inline-secret",
+          webhookSecretFile,
+        }),
+      );
+      const config = loadConfig({ CONFIG_PATH: "local.json" }, { cwd: dir });
+      assert.equal(config.webhookSecret, "inline-secret");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("auth config requires only the MCP URL", () => {
+  const config = loadConfig({ T3_MCP_URL: "https://example.invalid/mcp" });
+  assert.doesNotThrow(() => assertAuthConfig(config));
+  assert.throws(() => assertRuntimeConfig(config), /GROK_BOT_WEBHOOK_URL is required/);
+  assert.throws(() => assertAuthConfig(loadConfig({})), /T3_MCP_URL is required/);
 });
 
 test("redact removes the bearer secret", () => {
@@ -1257,4 +1316,294 @@ test("a stored settled status is read back as turn_ended", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("cooldown drops the oldest key at the cap and forgets a key after its ttl", () => {
+  const cooled = createWakeCooldown(1_000, 2);
+  cooled.add("a", 0);
+  cooled.add("b", 0);
+  cooled.add("c", 0);
+  assert.equal(cooled.has("a", 0), false);
+  assert.equal(cooled.has("b", 0), true);
+  assert.equal(cooled.has("c", 0), true);
+  assert.equal(cooled.has("b", 999), true);
+  assert.equal(cooled.has("c", 1_000), false);
+});
+
+test("mcp and webhook timeouts abort the request", async () => {
+  const timed = withRequestTimeout(async (_url, init) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+      });
+    });
+  }, 40);
+  await assert.rejects(
+    () => timed("https://example.invalid/mcp"),
+    (error: unknown) => error instanceof DOMException && error.name === "TimeoutError",
+  );
+
+  const controller = new AbortController();
+  const guarded = withRequestTimeout(async (_url, init) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+      });
+    });
+  }, 30_000);
+  const pending = guarded("https://example.invalid/mcp", { signal: controller.signal });
+  controller.abort(new DOMException("stopped", "AbortError"));
+  await assert.rejects(
+    pending,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+
+  let posts = 0;
+  const result = await postWake({
+    url: "https://example.invalid/hooks/routine",
+    secret: SECRET,
+    body: {
+      schemaVersion: 1,
+      source: "events",
+      eventType: "thread.needs_input",
+      eventId: "evt_timeout",
+      occurredAt: WHEN,
+      environmentId: ENV_ID,
+      projectId: null,
+      threadId: THREAD_ID,
+      runId: null,
+      requestId: "req-timeout",
+      outcome: null,
+      kind: "user_input",
+      untrusted: true,
+      notice: { class: "user_question", requestId: "req-timeout" },
+    },
+    fetchImpl: async (_url, init) => {
+      posts += 1;
+      if (posts === 1) throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      assert.ok(init?.signal);
+      return new Response("{}", { status: 200 });
+    },
+    clock: clockAt(Date.parse(WHEN)),
+    log: createLogger([SECRET], () => undefined),
+    retryDelayMs: 0,
+    timeoutMs: 15_000,
+  });
+  assert.equal(result, "accepted");
+  assert.equal(posts, 2);
+});
+
+function threadReads(ctx: Fixture): string[] {
+  return ctx.calls
+    .filter((call) => call.method === "tools/call")
+    .map((call) => {
+      const args = call.params.arguments;
+      if (args !== null && typeof args === "object" && "threadId" in args && typeof args.threadId === "string") {
+        return args.threadId;
+      }
+      return "";
+    });
+}
+
+test("compensate skips threads outside WHITELIST_THREAD_IDS", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "tools/list") return { result: { tools: [{ name: "t3_thread_read" }] } };
+      if (call.method === "tools/call") {
+        return { result: { structuredContent: threadPayload("completed") } };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("now") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      register(ctx.store, { runId: null });
+      register(ctx.store, { threadId: OTHER_THREAD, runId: null });
+      await cycle(ctx);
+      assert.deepEqual(threadReads(ctx), [THREAD_ID]);
+      const bodies = ctx.hits.map((hit) => (hit.body as { threadId: string }).threadId);
+      assert.deepEqual(bodies, [THREAD_ID]);
+      const other = ctx.store.listRegistrations().find((row) => row.threadId === OTHER_THREAD);
+      assert.equal(other?.snapshotted, false);
+      assert.equal(other?.lastKnownStatus, "unknown");
+    },
+    { config: { whitelist: { environmentIds: [], threadIds: [THREAD_ID], runIds: [] } } },
+  );
+});
+
+test("compensate skips a registration whose run is outside WHITELIST_RUN_IDS", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "tools/list") return { result: { tools: [{ name: "t3_thread_read" }] } };
+      if (call.method === "tools/call") {
+        return { result: { structuredContent: threadPayload("completed", RUN_ID) } };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("now") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      register(ctx.store, { runId: RUN_ID });
+      await cycle(ctx);
+      assert.deepEqual(threadReads(ctx), []);
+      assert.equal(ctx.hits.length, 0);
+      assert.equal(ctx.store.listRegistrations()[0]?.snapshotted, false);
+      assert.equal(ctx.store.listRegistrations()[0]?.lastKnownStatus, "unknown");
+    },
+    { config: { whitelist: { environmentIds: [], threadIds: [], runIds: [RUN_TWO] } } },
+  );
+});
+
+test("compensate drops a snapshot wake whose run is outside WHITELIST_RUN_IDS", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "tools/list") return { result: { tools: [{ name: "t3_thread_read" }] } };
+      if (call.method === "tools/call") {
+        return { result: { structuredContent: threadPayload("completed", RUN_TWO) } };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("now") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      register(ctx.store, { runId: null });
+      await cycle(ctx);
+      const reads = threadReads(ctx);
+      assert.ok(reads.length >= 1);
+      assert.equal(reads.every((threadId) => threadId === THREAD_ID), true);
+      assert.equal(ctx.hits.length, 0);
+      const row = ctx.store.listRegistrations()[0];
+      assert.equal(row?.snapshotted, false);
+      assert.equal(row?.lastKnownStatus, "unknown");
+    },
+    { config: { whitelist: { environmentIds: [], threadIds: [], runIds: [RUN_ID] } } },
+  );
+});
+
+test("compensate posts a snapshot wake whose run is inside WHITELIST_RUN_IDS", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "tools/list") return { result: { tools: [{ name: "t3_thread_read" }] } };
+      if (call.method === "tools/call") {
+        return { result: { structuredContent: threadPayload("completed", RUN_ID) } };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("now") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      register(ctx.store, { runId: null });
+      await cycle(ctx);
+      assert.equal(ctx.hits.length, 1);
+      const body = ctx.hits[0]?.body as { source: string; runId: string };
+      assert.equal(body.source, "snapshot");
+      assert.equal(body.runId, RUN_ID);
+      assert.equal(ctx.store.listRegistrations()[0]?.snapshotted, true);
+    },
+    { config: { whitelist: { environmentIds: [], threadIds: [], runIds: [RUN_ID] } } },
+  );
+});
+
+test("transient poll failures reconnect and then deliver", async () => {
+  let settledPolls = 0;
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll" && call.params.name === "thread.run_settled") {
+        settledPolls += 1;
+        if (settledPolls <= 5) {
+          return { status: 503, error: { code: -32000, message: "unavailable" } };
+        }
+        return {
+          result: {
+            events: [pollEvent("evt_ok", settledData(RUN_ID))],
+            cursor: "ok",
+            hasMore: false,
+            truncated: false,
+          },
+        };
+      }
+      if (call.method === "events/poll") return { result: emptyPage("ok") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      let reconnects = 0;
+      arm(ctx.store, ctx.clock);
+      await cycle(ctx, 1, {
+        reconnect: async () => {
+          reconnects += 1;
+          if (reconnects === 1) throw new TransientError("mcp network failure");
+          return ctx.session;
+        },
+      });
+      assert.equal(reconnects, 2);
+      assert.equal(ctx.hits.length, 1);
+      assert.equal((ctx.hits[0]?.body as { eventId: string }).eventId, "evt_ok");
+      assert.equal(ctx.lines.some((line) => line.includes("reconnect transient")), true);
+    },
+  );
+});
+
+test("401 during polling does not reconnect", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll") return { status: 401, error: { code: -32001, message: "denied" } };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      let reconnects = 0;
+      arm(ctx.store, ctx.clock);
+      await assert.rejects(
+        () =>
+          cycle(ctx, 1, {
+            reconnect: async () => {
+              reconnects += 1;
+              return ctx.session;
+            },
+          }),
+        (error: unknown) => error instanceof ReauthRequiredError && error.status === 401,
+      );
+      assert.equal(reconnects, 0);
+      assert.equal(polls(ctx).length, 1);
+      assert.equal(ctx.hits.length, 0);
+    },
+  );
+});
+
+test("an aborted signal stops the loop", async () => {
+  await withFixture(
+    (call) => {
+      if (call.method === "events/list") return listedTypes();
+      if (call.method === "events/poll") return { result: emptyPage("quiet") };
+      return { error: { code: -32601, message: "method not found" } };
+    },
+    async (ctx) => {
+      arm(ctx.store, ctx.clock);
+      const controller = new AbortController();
+      controller.abort();
+      await cycle(ctx, 5, { signal: controller.signal });
+      assert.equal(polls(ctx).length, 0);
+
+      const later = new AbortController();
+      let now = Date.parse(WHEN);
+      await runCycles({
+        config: ctx.config,
+        session: ctx.session,
+        store: ctx.store,
+        clock: {
+          now: () => now,
+          sleep: async () => {
+            now += 1;
+            later.abort();
+          },
+        },
+        log: createLogger([SECRET], (line) => ctx.lines.push(line)),
+        fetchImpl: globalThis.fetch,
+        maxCycles: 20,
+        signal: later.signal,
+      });
+      assert.equal(polls(ctx).length, 2);
+    },
+  );
 });

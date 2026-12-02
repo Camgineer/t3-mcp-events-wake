@@ -2,6 +2,12 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 import type { Whitelist } from "./domain.ts";
+import type { EnrollmentRules } from "./policy.ts";
+
+export type WebhookTarget = {
+  url: string;
+  secret: string;
+};
 
 export type Config = {
   t3McpUrl: string;
@@ -22,6 +28,13 @@ export type Config = {
   pollMaxAgeMs: number | null;
   includeSubagentChildren: boolean;
   maxSendsPerHour: number;
+  mcpRequestTimeoutMs: number;
+  webhookTimeoutMs: number;
+  webhookTargets: Record<string, WebhookTarget>;
+  webhookTargetByProject: Record<string, string>;
+  webhookTargetByEnvironment: Record<string, string>;
+  enrollment: EnrollmentRules;
+  autoUnregister: boolean;
 };
 
 export type ConfigEnv = Record<string, string | undefined>;
@@ -56,6 +69,19 @@ function readSecretFile(cwd: string, value: string): string {
   return readFileSync(path, "utf8").trim();
 }
 
+function secretFilePath(value: string | null | undefined): string {
+  if (typeof value !== "string") return "";
+  return value.trim();
+}
+
+function positiveInteger(value: string | undefined, fallback: number): number {
+  const parsed = integer(value, fallback);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`expected a positive integer, received ${parsed}`);
+  }
+  return parsed;
+}
+
 type FileConfig = {
   t3McpUrl?: string;
   oauthTokenPath?: string;
@@ -64,7 +90,7 @@ type FileConfig = {
   oauthTimeoutMs?: number;
   webhookUrl?: string;
   webhookSecret?: string;
-  webhookSecretFile?: string;
+  webhookSecretFile?: string | null;
   databasePath?: string;
   registryPath?: string;
   environmentId?: string;
@@ -78,7 +104,115 @@ type FileConfig = {
   pollMaxAgeMs?: number | null;
   includeSubagentChildren?: boolean;
   maxSendsPerHour?: number;
+  mcpRequestTimeoutMs?: number;
+  webhookTimeoutMs?: number;
+  webhookTargets?: unknown;
+  webhookTargetByProject?: unknown;
+  webhookTargetByEnvironment?: unknown;
+  autoEnrollProjectIds?: unknown;
+  autoEnrollTitlePrefixes?: unknown;
+  autoEnrollEnvironmentIds?: unknown;
+  autoUnregister?: boolean;
 };
+
+const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+function stringListValue(value: unknown, label: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error(`${label} must be an array of strings`);
+  }
+  return value.map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
+function stringMap(value: unknown, label: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  const map: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new Error(`${label} values must be target names`);
+    }
+    map[key] = entry.trim();
+  }
+  return map;
+}
+
+function pairMap(value: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const part of list(value)) {
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq === part.length - 1) throw new Error(`expected id=target, received ${part}`);
+    map[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  return map;
+}
+
+type TargetSpec = {
+  url?: string;
+  urlEnv?: string;
+  secretEnv?: string;
+  secretFile?: string | null;
+};
+
+function targetSpec(value: unknown, name: string): TargetSpec {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`webhook target ${name} must be a JSON object`);
+  }
+  const record = value as Record<string, unknown>;
+  const url = record.url;
+  const urlEnv = record.urlEnv;
+  const secretEnv = record.secretEnv;
+  const secretFile = record.secretFile;
+  if (url !== undefined && typeof url !== "string") throw new Error(`webhook target ${name} url must be a string`);
+  if (urlEnv !== undefined && typeof urlEnv !== "string") {
+    throw new Error(`webhook target ${name} urlEnv must be a string`);
+  }
+  if (secretEnv !== undefined && typeof secretEnv !== "string") {
+    throw new Error(`webhook target ${name} secretEnv must be a string`);
+  }
+  if (secretFile !== undefined && secretFile !== null && typeof secretFile !== "string") {
+    throw new Error(`webhook target ${name} secretFile must be a string or null`);
+  }
+  return {
+    url: typeof url === "string" ? url : undefined,
+    urlEnv: typeof urlEnv === "string" ? urlEnv : undefined,
+    secretEnv: typeof secretEnv === "string" ? secretEnv : undefined,
+    secretFile: typeof secretFile === "string" ? secretFile : secretFile === null ? null : undefined,
+  };
+}
+
+function loadWebhookTargets(
+  cwd: string,
+  env: ConfigEnv,
+  fileValue: unknown,
+): Record<string, WebhookTarget> {
+  let source = fileValue;
+  if (env.WEBHOOK_TARGETS !== undefined && env.WEBHOOK_TARGETS !== "") {
+    source = JSON.parse(env.WEBHOOK_TARGETS) as unknown;
+  }
+  if (source === undefined) return {};
+  if (source === null || typeof source !== "object" || Array.isArray(source)) {
+    throw new Error("webhookTargets must be a JSON object");
+  }
+  const targets: Record<string, WebhookTarget> = {};
+  for (const [name, value] of Object.entries(source)) {
+    if (!TARGET_NAME.test(name)) throw new Error(`invalid webhook target name ${name}`);
+    const spec = targetSpec(value, name);
+    const urlFromEnv = spec.urlEnv ? env[spec.urlEnv] : undefined;
+    const url = urlFromEnv !== undefined && urlFromEnv !== "" ? urlFromEnv : (spec.url ?? "");
+    let secret = "";
+    const secretFromEnv = spec.secretEnv ? env[spec.secretEnv] : undefined;
+    if (secretFromEnv !== undefined && secretFromEnv !== "") secret = secretFromEnv;
+    else if (typeof spec.secretFile === "string" && spec.secretFile.trim() !== "") {
+      secret = readSecretFile(cwd, spec.secretFile.trim());
+    }
+    targets[name] = { url, secret };
+  }
+  return targets;
+}
 
 function readFileConfig(cwd: string, configPath: string | undefined): FileConfig {
   if (!configPath) return {};
@@ -104,7 +238,7 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
   const cwd = options?.cwd ?? process.cwd();
   const file = readFileConfig(cwd, env.CONFIG_PATH);
   const webhookFromEnv = env.GROK_BOT_WEBHOOK_SECRET;
-  const secretFile = env.GROK_BOT_WEBHOOK_SECRET_FILE ?? file.webhookSecretFile;
+  const secretFile = secretFilePath(env.GROK_BOT_WEBHOOK_SECRET_FILE ?? file.webhookSecretFile);
   let webhookSecret = "";
   if (webhookFromEnv !== undefined && webhookFromEnv !== "") {
     webhookSecret = webhookFromEnv;
@@ -168,12 +302,67 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
         ? flag(env.INCLUDE_SUBAGENT_CHILDREN)
         : file.includeSubagentChildren === true,
     maxSendsPerHour: integer(env.MAX_SENDS_PER_HOUR, file.maxSendsPerHour ?? 60),
+    mcpRequestTimeoutMs: positiveInteger(
+      env.MCP_REQUEST_TIMEOUT_MS,
+      file.mcpRequestTimeoutMs ?? 30_000,
+    ),
+    webhookTimeoutMs: positiveInteger(env.WEBHOOK_TIMEOUT_MS, file.webhookTimeoutMs ?? 15_000),
+    webhookTargets: loadWebhookTargets(cwd, env, file.webhookTargets),
+    webhookTargetByProject:
+      env.WEBHOOK_TARGET_BY_PROJECT !== undefined
+        ? pairMap(env.WEBHOOK_TARGET_BY_PROJECT)
+        : stringMap(file.webhookTargetByProject, "webhookTargetByProject"),
+    webhookTargetByEnvironment:
+      env.WEBHOOK_TARGET_BY_ENVIRONMENT !== undefined
+        ? pairMap(env.WEBHOOK_TARGET_BY_ENVIRONMENT)
+        : stringMap(file.webhookTargetByEnvironment, "webhookTargetByEnvironment"),
+    enrollment: {
+      projectIds:
+        env.AUTO_ENROLL_PROJECT_IDS !== undefined
+          ? list(env.AUTO_ENROLL_PROJECT_IDS)
+          : stringListValue(file.autoEnrollProjectIds, "autoEnrollProjectIds"),
+      titlePrefixes:
+        env.AUTO_ENROLL_TITLE_PREFIXES !== undefined
+          ? list(env.AUTO_ENROLL_TITLE_PREFIXES)
+          : stringListValue(file.autoEnrollTitlePrefixes, "autoEnrollTitlePrefixes"),
+      environmentIds:
+        env.AUTO_ENROLL_ENVIRONMENT_IDS !== undefined
+          ? list(env.AUTO_ENROLL_ENVIRONMENT_IDS)
+          : stringListValue(file.autoEnrollEnvironmentIds, "autoEnrollEnvironmentIds"),
+    },
+    autoUnregister:
+      env.AUTO_UNREGISTER !== undefined ? flag(env.AUTO_UNREGISTER) : file.autoUnregister === true,
   };
 }
 
-export function assertRuntimeConfig(config: Config): void {
+export function assertAuthConfig(config: Config): void {
   if (!config.t3McpUrl) throw new Error("T3_MCP_URL is required");
+}
+
+export function assertRuntimeConfig(config: Config): void {
+  assertAuthConfig(config);
   if (!config.webhookUrl) throw new Error("GROK_BOT_WEBHOOK_URL is required");
   if (!config.webhookSecret) throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
   if (!config.environmentId) throw new Error("ENVIRONMENT_ID is required");
+}
+
+export function resolveWebhookDelivery(
+  config: Config,
+  name: string | null,
+): { url: string; secret: string } | undefined {
+  if (name === null || name.trim() === "") {
+    if (!config.webhookUrl || !config.webhookSecret) return undefined;
+    return { url: config.webhookUrl, secret: config.webhookSecret };
+  }
+  const target = config.webhookTargets[name];
+  if (!target || !target.url || !target.secret) return undefined;
+  return { url: target.url, secret: target.secret };
+}
+
+export function redactionSecrets(config: Config): string[] {
+  const values = [config.webhookSecret, config.webhookUrl];
+  for (const target of Object.values(config.webhookTargets)) {
+    values.push(target.secret, target.url);
+  }
+  return values.filter((value) => value.length >= 4);
 }

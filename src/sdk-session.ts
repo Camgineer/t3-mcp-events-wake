@@ -9,27 +9,31 @@ import {
 } from "@modelcontextprotocol/client";
 
 import type { Config } from "./config.ts";
-import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadRead } from "./domain.ts";
+import { EVENTS_EXTENSION, PROTOCOL_REVISION, parseThreadList, parseThreadRead } from "./domain.ts";
 import { assertCallbackState, FileOAuthClientProvider } from "./oauth-file.ts";
 import {
   EVENTS_LIST_METHOD,
   EVENTS_POLL_METHOD,
+  THREAD_LIST_TOOL,
   THREAD_READ_TOOL,
   extensionAdvertised,
   parseEventList,
   parsePollPage,
   pollParams,
   selectPollTypes,
+  threadListArguments,
   type PollRequest,
   type PollSelection,
 } from "./protocol.ts";
 import type { Logger } from "./redact.ts";
+import { mergeSignals, openRequestSignal } from "./request-signal.ts";
 import {
   ReauthRequiredError,
   StaleCursorError,
   TransientError,
   isStaleCursorMessage,
   type EventsSession,
+  type ThreadListResult,
   type ThreadReadResult,
 } from "./session.ts";
 
@@ -50,7 +54,7 @@ type RpcClient = {
     request: { method: string; params?: Record<string, unknown> },
     schema: typeof looseResult,
   ): Promise<unknown>;
-  listTools(): Promise<{ tools?: Array<{ name?: string }> }>;
+  listTools(): Promise<{ tools?: Array<{ name?: string; inputSchema?: unknown }> }>;
   callTool(params: {
     name: string;
     arguments?: Record<string, unknown>;
@@ -60,6 +64,24 @@ type RpcClient = {
   getServerCapabilities?(): { extensions?: unknown } | undefined;
   close(): Promise<void>;
 };
+
+function isTimeoutOrAbort(error: unknown, depth = 0): boolean {
+  if (depth > 2 || error === null || typeof error !== "object") return false;
+  if ("name" in error && (error.name === "TimeoutError" || error.name === "AbortError")) return true;
+  if ("cause" in error) return isTimeoutOrAbort(error.cause, depth + 1);
+  return false;
+}
+
+export function withRequestTimeout(base: FetchLike, timeoutMs: number, stop?: AbortSignal): FetchLike {
+  return async (input, init) => {
+    const opened = openRequestSignal(timeoutMs, mergeSignals(init?.signal, stop));
+    try {
+      return await base(input, { ...init, signal: opened.signal });
+    } finally {
+      opened.close();
+    }
+  };
+}
 
 export function withEventNameHeader(base: FetchLike): FetchLike {
   return async (input, init) => {
@@ -133,16 +155,23 @@ function toolPayload(result: {
   }
 }
 
+function httpStatus(error: unknown): number | undefined {
+  if (error === null || typeof error !== "object" || !("status" in error)) return undefined;
+  return typeof error.status === "number" ? error.status : undefined;
+}
+
 export function mapSdkError(error: unknown): Error {
   if (error instanceof ReauthRequiredError) return error;
+  const status = httpStatus(error);
+  if (status === 401 || status === 403) return new ReauthRequiredError(status);
   if (UnauthorizedError.isInstance(error)) return new ReauthRequiredError(401);
   if (SdkHttpError.isInstance(error)) {
-    if (error.status === 401 || error.status === 403) return new ReauthRequiredError(error.status);
     if (error.status >= 500 || error.status === 408 || error.status === 429) {
       return new TransientError("mcp http transient failure");
     }
   }
   if (error instanceof Error && isStaleCursorMessage(error.message)) return new StaleCursorError();
+  if (isTimeoutOrAbort(error)) return new TransientError("mcp request timed out");
   if (error instanceof Error && /timeout|ECONNRESET|EAI_AGAIN|fetch failed/i.test(error.message)) {
     return new TransientError("mcp network failure");
   }
@@ -198,6 +227,29 @@ export class SdkEventsSession implements EventsSession {
     }
   }
 
+  async listThreads(input: {
+    environmentId: string;
+    projectIds: readonly string[];
+  }): Promise<ThreadListResult> {
+    try {
+      const listed = await this.client.listTools();
+      const tool = listed.tools?.find((item) => item.name === THREAD_LIST_TOOL);
+      if (!tool) return { available: false };
+      const result = await this.client.callTool({
+        name: THREAD_LIST_TOOL,
+        arguments: threadListArguments(tool.inputSchema, input),
+      });
+      return {
+        available: true,
+        threads: parseThreadList(toolPayload(result), input.environmentId),
+      };
+    } catch (error) {
+      const mapped = mapSdkError(error);
+      if (mapped instanceof ReauthRequiredError) throw mapped;
+      return { available: false };
+    }
+  }
+
   async close(): Promise<void> {
     await this.client.close();
   }
@@ -227,10 +279,14 @@ function createProvider(config: Config, onRedirect: (url: URL) => void): FileOAu
   );
 }
 
-function transportFor(config: Config, provider: FileOAuthClientProvider): StreamableHTTPClientTransport {
+function transportFor(
+  config: Config,
+  provider: FileOAuthClientProvider,
+  signal?: AbortSignal,
+): StreamableHTTPClientTransport {
   return new StreamableHTTPClientTransport(new URL(config.t3McpUrl), {
     authProvider: provider,
-    fetch: withEventNameHeader(globalThis.fetch),
+    fetch: withRequestTimeout(withEventNameHeader(globalThis.fetch), config.mcpRequestTimeoutMs, signal),
     onInsufficientScope: "throw",
   });
 }
@@ -305,11 +361,28 @@ export async function waitForCallback(
   return { done, close, port: bound };
 }
 
+async function connectDirect(config: Config, signal?: AbortSignal): Promise<SdkEventsSession> {
+  const provider = createProvider(config, () => undefined);
+  const client = createMcpClient();
+  const transport = transportFor(config, provider, signal);
+  try {
+    await client.connect(transport);
+    return new SdkEventsSession(asRpcClient(client));
+  } catch (error) {
+    await transport.close().catch(() => undefined);
+    await client.close().catch(() => undefined);
+    if (UnauthorizedError.isInstance(error)) throw new ReauthRequiredError(401);
+    throw mapSdkError(error);
+  }
+}
+
 export async function connectInteractive(
   config: Config,
   log: Logger,
   onRedirect: (authorizationUrl: URL) => void,
+  options?: { interactive?: boolean; signal?: AbortSignal },
 ): Promise<SdkEventsSession> {
+  if (options?.interactive === false) return connectDirect(config, options.signal);
   let active: FileOAuthClientProvider | undefined;
   const callback = await waitForCallback(config.oauthCallbackPort, config.oauthTimeoutMs, () =>
     active?.currentState(),
@@ -318,7 +391,7 @@ export async function connectInteractive(
   const open = (redirect: (url: URL) => void) => {
     const provider = createProvider(config, redirect);
     const client = createMcpClient();
-    const transport = transportFor(config, provider);
+    const transport = transportFor(config, provider, options?.signal);
     return { client, transport, provider };
   };
   const first = open((url) => {

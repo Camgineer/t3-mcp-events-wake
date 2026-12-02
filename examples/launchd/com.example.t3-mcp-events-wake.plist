@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.t3-mcp-events-wake</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/example/t3-mcp-events-wake</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/Users/example/t3-mcp-events-wake/bin/t3-mcp-events-wake.js</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>T3_MCP_URL</key>
+    <string>https://example.invalid/mcp</string>
+    <key>GROK_BOT_WEBHOOK_URL</key>
+    <string>https://example.invalid/hooks/routine</string>
+    <key>GROK_BOT_WEBHOOK_SECRET</key>
+    <string>replace-with-secret</string>
+    <key>ENVIRONMENT_ID</key>
+    <string>00000000-0000-4000-8000-000000000000</string>
+  </dict>
+  <!-- Exit status 2 means re-authorization is required. KeepAlive is false so that status does not restart in a loop. -->
+  <key>KeepAlive</key>
+  <false/>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>
