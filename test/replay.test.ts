@@ -57,6 +57,11 @@ function baseConfig(dir: string, overrides?: Partial<Config>): Config {
     webhookTargetByEnvironment: {},
     enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
     autoUnregister: false,
+    autoEnrollIntervalMs: 30_000,
+    outboxMaxAttempts: 5,
+    startupReconnectMaxAttempts: 5,
+    reauthAlertEnabled: false,
+    retentionDays: 30,
     ...overrides,
   };
 }

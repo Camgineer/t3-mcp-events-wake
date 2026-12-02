@@ -1,4 +1,5 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import type { Registration } from "./domain.ts";
@@ -57,8 +58,17 @@ export function registryDocument(registrations: readonly Registration[], updated
 
 export function writeRegistry(path: string, registrations: readonly Registration[], updatedAt: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.tmp`;
+  const temporary = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   const body = `${JSON.stringify(registryDocument(registrations, updatedAt), null, 2)}\n`;
-  writeFileSync(temporary, body, { mode: 0o644 });
-  renameSync(temporary, path);
+  try {
+    writeFileSync(temporary, body, { mode: 0o644 });
+    renameSync(temporary, path);
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch {
+      // The temp file was not created, or another writer already removed it.
+    }
+    throw error;
+  }
 }

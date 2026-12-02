@@ -62,17 +62,19 @@ export async function replayFailed(input: {
       url: delivery.url,
       secret: delivery.secret,
       body,
+      dedupKey: row.dedupKey,
       fetchImpl: input.fetchImpl,
       clock: input.clock,
       log: input.log,
       timeoutMs: input.config.webhookTimeoutMs,
     });
     const now = iso(input.clock);
+    const action = result.outcome;
     input.store.transaction(() => {
       input.store.recordSend(input.clock.now());
-      input.store.markOutbox(row.id, result, now, result === "accepted" ? null : "delivery failed");
+      input.store.markOutbox(row.id, action, now, action === "accepted" ? null : "delivery failed");
     });
-    items.push({ id: row.id, target, action: result });
+    items.push({ id: row.id, target, action });
   }
   return { items, stoppedForRateLimit: false };
 }

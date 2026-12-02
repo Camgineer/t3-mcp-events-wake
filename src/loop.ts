@@ -27,7 +27,7 @@ import {
   type EventsSession,
 } from "./session.ts";
 import { emptyRegistration, nextRegistration, runningRegistration, SEND_WINDOW_MS, type Store } from "./store.ts";
-import { postWake, type FetchLike } from "./webhook.ts";
+import { outboxDelayMs, postWake, type FetchLike } from "./webhook.ts";
 
 type LoopInput = {
   config: Config;
@@ -45,6 +45,13 @@ const MAX_TRANSIENT_ATTEMPTS = 5;
 const MAX_HAS_MORE = 20;
 const COOL_MAX_ENTRIES = 4_096;
 const RECONNECT_MAX_DELAY_MS = 30_000;
+const PRUNE_INTERVAL_MS = 3_600_000;
+const OUTBOX_LEASE_MS = 300_000;
+
+type CycleState = {
+  lastAutoEnrollAt?: number;
+  lastPruneAt?: number;
+};
 
 export type WakeCooldown = {
   has(key: string, now: number): boolean;
@@ -78,18 +85,22 @@ export function createWakeCooldown(ttlMs = HOUR_MS, maxEntries = COOL_MAX_ENTRIE
   };
 }
 
-function pollArguments(config: Config, registrations: readonly Registration[]): PollArguments {
+export function pollArguments(config: Config, registrations: readonly Registration[]): PollArguments {
   const threadIds = [...new Set(registrations.map((registration) => registration.threadId))];
-  const projectIds = [
-    ...new Set(
-      registrations
-        .map((registration) => registration.projectId)
-        .filter((projectId): projectId is string => projectId !== null),
-    ),
-  ];
+  const everyProject =
+    registrations.length > 0 && registrations.every((registration) => registration.projectId !== null);
+  const projectIds = everyProject
+    ? [
+        ...new Set(
+          registrations
+            .map((registration) => registration.projectId)
+            .filter((projectId): projectId is string => projectId !== null),
+        ),
+      ]
+    : undefined;
   return {
     threadIds,
-    projectIds,
+    ...(projectIds && projectIds.length > 0 ? { projectIds } : {}),
     workflowRunIds: config.workflowRunIds,
     includeSubagentChildren: config.includeSubagentChildren ? true : undefined,
   };
@@ -212,14 +223,21 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
   let watchMode = ready.watch;
   let notedListSkip = false;
   const cooled = createWakeCooldown();
+  const cycleState: CycleState = {};
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
     if (input.signal?.aborted) return;
-    await autoEnroll(input, session, () => {
+    await autoEnroll(input, session, cycleState, () => {
       if (notedListSkip) return;
       notedListSkip = true;
       log.log("auto-enroll skipped, t3_thread_list is unavailable");
     });
+    pruneIfDue(input, cycleState);
     if (input.signal?.aborted) return;
+    if (store.listRegistrations().length === 0) {
+      await drain(input, cooled);
+      await clock.sleep(config.pollIntervalMs, input.signal);
+      continue;
+    }
     const registrations = store.listRegistrations();
     if (!store.isBootstrapped()) {
       await compensate(input, registrations, true, cooled, session, watchMode);
@@ -277,7 +295,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
             if (!store.acceptWake(routed, now, targetFor(config, registration, routed.body.projectId))) continue;
             const next = nextRegistration(registration, item.wake);
             store.upsertRegistration(next);
-            retireIfDone(store, config, next, watchMode, log);
+            retireIfDone(store, config, next, watchMode, log, now);
             if (index >= 0) rows[index] = next;
             count += 1;
           }
@@ -371,15 +389,43 @@ function retireIfDone(
   registration: Registration,
   watch: PollSelection["watch"],
   log: Logger,
+  retiredAt: string,
 ): void {
   if (!shouldAutoUnregister({ enabled: config.autoUnregister, registration, watch })) return;
   store.removeRegistration(registration.environmentId, registration.threadId, registration.runId);
+  store.recordRetiredThread(
+    registration.environmentId,
+    registration.threadId,
+    registration.settledRunId,
+    retiredAt,
+  );
   log.log(`auto-unregister thread=${registration.threadId}`);
 }
 
-async function autoEnroll(input: LoopInput, session: EventsSession, noteSkip: () => void): Promise<void> {
+function pruneIfDue(input: LoopInput, state: CycleState): void {
+  const now = input.clock.now();
+  if (state.lastPruneAt !== undefined && now - state.lastPruneAt < PRUNE_INTERVAL_MS) return;
+  state.lastPruneAt = now;
+  const before = new Date(now - input.config.retentionDays * 86_400_000).toISOString();
+  input.store.pruneHistory(before);
+}
+
+async function autoEnroll(
+  input: LoopInput,
+  session: EventsSession,
+  state: CycleState,
+  noteSkip: () => void,
+): Promise<void> {
   const rules = input.config.enrollment;
   if (!enrollmentConfigured(rules)) return;
+  const nowMs = input.clock.now();
+  if (
+    state.lastAutoEnrollAt !== undefined &&
+    nowMs - state.lastAutoEnrollAt < input.config.autoEnrollIntervalMs
+  ) {
+    return;
+  }
+  state.lastAutoEnrollAt = nowMs;
   let listed;
   try {
     listed = await session.listThreads({
@@ -409,6 +455,15 @@ async function autoEnroll(input: LoopInput, session: EventsSession, noteSkip: ()
         (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
       );
       if (already) continue;
+      const retired = input.store.getRetiredThread(environmentId, candidate.threadId);
+      if (retired) {
+        const latest = candidate.latestRunId;
+        if (latest && latest !== retired.retiredRunId) {
+          input.store.clearRetiredThread(environmentId, candidate.threadId);
+        } else {
+          continue;
+        }
+      }
       input.store.upsertRegistration(
         emptyRegistration({
           environmentId,
@@ -472,7 +527,7 @@ async function compensate(
     for (const item of queued) input.store.acceptWake(item.wake, now, item.target);
     for (const registration of updates) {
       input.store.upsertRegistration(registration);
-      retireIfDone(input.store, input.config, registration, watch, input.log);
+      retireIfDone(input.store, input.config, registration, watch, input.log, now);
     }
   });
   publish(input.config, input.store, now);
@@ -483,16 +538,28 @@ function publish(config: Config, store: Store, now: string): void {
   writeRegistry(config.registryPath, store.listRegistrations(), now);
 }
 
+function releaseClaimed(store: Store, rows: ReadonlyArray<{ id: number }>): void {
+  for (const row of rows) store.releaseOutbox(row.id);
+}
+
 async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
-  const pending = input.store.pendingOutbox(100);
-  for (const row of pending) {
-    if (input.signal?.aborted) return;
-    if (cooled.has(row.dedupKey, input.clock.now())) continue;
-    if (!input.store.canSend(input.config.maxSendsPerHour, input.clock.now(), HOUR_MS)) {
-      input.log.log("rate limit reached, outbox left pending");
+  const claimed = input.store.claimPendingOutbox(100, iso(input.clock), OUTBOX_LEASE_MS);
+  for (let index = 0; index < claimed.length; index += 1) {
+    const row = claimed[index];
+    if (!row) continue;
+    if (input.signal?.aborted) {
+      releaseClaimed(input.store, claimed.slice(index));
       return;
     }
-    cooled.add(row.dedupKey, input.clock.now());
+    if (cooled.has(row.dedupKey, input.clock.now())) {
+      input.store.releaseOutbox(row.id);
+      continue;
+    }
+    if (!input.store.canSend(input.config.maxSendsPerHour, input.clock.now(), HOUR_MS)) {
+      input.log.log("rate limit reached, outbox left pending");
+      releaseClaimed(input.store, claimed.slice(index));
+      return;
+    }
     let body;
     try {
       body = JSON.parse(row.bodyJson) as Wake["body"];
@@ -506,20 +573,42 @@ async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
       input.store.markOutbox(row.id, "failed", iso(input.clock), `webhook target unresolved: ${label}`);
       continue;
     }
-    const result = await postWake({
-      url: delivery.url,
-      secret: delivery.secret,
-      body,
-      fetchImpl: input.fetchImpl,
-      clock: input.clock,
-      log: input.log,
-      timeoutMs: input.config.webhookTimeoutMs,
-      signal: input.signal,
-    });
+    let result;
+    try {
+      result = await postWake({
+        url: delivery.url,
+        secret: delivery.secret,
+        body,
+        dedupKey: row.dedupKey,
+        fetchImpl: input.fetchImpl,
+        clock: input.clock,
+        log: input.log,
+        timeoutMs: input.config.webhookTimeoutMs,
+        signal: input.signal,
+      });
+    } catch (error) {
+      releaseClaimed(input.store, claimed.slice(index));
+      throw error;
+    }
     const now = iso(input.clock);
+    const retrying =
+      result.outcome === "failed" &&
+      result.retryable &&
+      row.attempts + 1 < input.config.outboxMaxAttempts;
+    if (!retrying) cooled.add(row.dedupKey, input.clock.now());
     input.store.transaction(() => {
       input.store.recordSend(input.clock.now());
-      input.store.markOutbox(row.id, result, now, result === "accepted" ? null : "delivery failed");
+      if (result.outcome === "accepted") {
+        input.store.markOutbox(row.id, "accepted", now, null);
+        return;
+      }
+      if (retrying) {
+        const delay = outboxDelayMs(row.attempts, result.retryAfterMs);
+        const nextAttemptAt = new Date(input.clock.now() + delay).toISOString();
+        input.store.rescheduleOutbox(row.id, now, nextAttemptAt, result.error);
+        return;
+      }
+      input.store.markOutbox(row.id, "failed", now, result.error);
     });
   }
 }

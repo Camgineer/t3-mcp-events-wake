@@ -32,5 +32,10 @@
   "autoEnrollProjectIds": [],
   "autoEnrollTitlePrefixes": [],
   "autoEnrollEnvironmentIds": [],
-  "autoUnregister": false
+  "autoUnregister": false,
+  "autoEnrollIntervalMs": 30000,
+  "outboxMaxAttempts": 5,
+  "startupReconnectMaxAttempts": 5,
+  "reauthAlertEnabled": false,
+  "retentionDays": 30
 }

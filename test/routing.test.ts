@@ -64,6 +64,11 @@ function baseConfig(dir: string, overrides?: Partial<Config>): Config {
     webhookTargetByEnvironment: {},
     enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
     autoUnregister: false,
+    autoEnrollIntervalMs: 30_000,
+    outboxMaxAttempts: 5,
+    startupReconnectMaxAttempts: 5,
+    reauthAlertEnabled: false,
+    retentionDays: 30,
     ...overrides,
   };
 }
@@ -149,6 +154,8 @@ test("routing metadata is omitted from the wake when unset", () => {
   assert.equal("conversationId" in routed.body, false);
   assert.equal("sessionId" in routed.body, false);
   assert.equal("replyTo" in routed.body, false);
+  assert.equal("title" in routed.body, false);
+  assert.equal("link" in routed.body, false);
 });
 
 test("register persists routing metadata and a legacy database gains the columns", async () => {
@@ -450,6 +457,7 @@ test("parseThreadList reads a threads array and falls back to the operator envir
       projectId: PROJECT_ID,
       title: "Alpha",
       link: null,
+      latestRunId: null,
     },
   ]);
 });

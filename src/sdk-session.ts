@@ -180,9 +180,15 @@ export function mapSdkError(error: unknown): Error {
 
 export class SdkEventsSession implements EventsSession {
   private readonly client: RpcClient;
+  private toolsCache: { tools?: Array<{ name?: string; inputSchema?: unknown }> } | undefined;
 
   constructor(client: RpcClient) {
     this.client = client;
+  }
+
+  private async tools(): Promise<{ tools?: Array<{ name?: string; inputSchema?: unknown }> }> {
+    if (!this.toolsCache) this.toolsCache = await this.client.listTools();
+    return this.toolsCache;
   }
 
   async assertReady(): Promise<PollSelection> {
@@ -207,7 +213,7 @@ export class SdkEventsSession implements EventsSession {
 
   async readThread(input: { environmentId: string; threadId: string }): Promise<ThreadReadResult> {
     try {
-      const listed = await this.client.listTools();
+      const listed = await this.tools();
       const present = listed.tools?.some((tool) => tool.name === THREAD_READ_TOOL) === true;
       if (!present) return { available: false };
       const result = await this.client.callTool({
@@ -232,7 +238,7 @@ export class SdkEventsSession implements EventsSession {
     projectIds: readonly string[];
   }): Promise<ThreadListResult> {
     try {
-      const listed = await this.client.listTools();
+      const listed = await this.tools();
       const tool = listed.tools?.find((item) => item.name === THREAD_LIST_TOOL);
       if (!tool) return { available: false };
       const result = await this.client.callTool({

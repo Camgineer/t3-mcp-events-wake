@@ -36,6 +36,8 @@ export function withRouting(wake: Wake, registration: Registration): Wake {
   if (registration.conversationId) body.conversationId = registration.conversationId;
   if (registration.sessionId) body.sessionId = registration.sessionId;
   if (registration.replyTo) body.replyTo = registration.replyTo;
+  if (registration.title) body.title = registration.title;
+  if (registration.link) body.link = registration.link;
   return { dedupKey: wake.dedupKey, body };
 }
 

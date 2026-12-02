@@ -9,14 +9,38 @@ const child = spawn(process.execPath, ["--experimental-strip-types", cli, ...pro
   stdio: "inherit",
 });
 
+let forwarded = false;
+
+function forward(signal) {
+  if (forwarded) return;
+  forwarded = true;
+  try {
+    child.kill(signal);
+  } catch {
+    // The child has already exited. The exit handler reports its code.
+  }
+}
+
+process.on("SIGINT", () => {
+  forward("SIGINT");
+});
+
+process.on("SIGTERM", () => {
+  forward("SIGTERM");
+});
+
 child.on("error", () => {
   process.exit(1);
 });
 
 child.on("exit", (code, signal) => {
-  if (signal) {
-    process.exit(1);
+  if (typeof code === "number") {
+    process.exit(code);
     return;
   }
-  process.exit(code ?? 1);
+  if (signal === "SIGINT" || signal === "SIGTERM") {
+    process.exit(0);
+    return;
+  }
+  process.exit(1);
 });

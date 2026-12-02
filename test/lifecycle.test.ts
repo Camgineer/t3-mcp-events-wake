@@ -60,6 +60,11 @@ function baseConfig(dir: string, overrides?: Partial<Config>): Config {
     webhookTargetByEnvironment: {},
     enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
     autoUnregister: false,
+    autoEnrollIntervalMs: 30_000,
+    outboxMaxAttempts: 5,
+    startupReconnectMaxAttempts: 5,
+    reauthAlertEnabled: false,
+    retentionDays: 30,
     ...overrides,
   };
 }
@@ -70,6 +75,7 @@ function thread(partial: Partial<ThreadListItem> & { threadId: string }): Thread
     projectId: PROJECT_ID,
     title: "Alpha work",
     link: null,
+    latestRunId: null,
     ...partial,
   };
 }
