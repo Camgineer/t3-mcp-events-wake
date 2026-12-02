@@ -36,6 +36,7 @@ Idempotency-Key: settled:00000000-0000-4000-8000-000000000010:00000000-0000-4000
 | `snapshot-input:<threadId>:<runId>` | snapshot catch-up while the thread is waiting. `runId` may be empty |
 | `watch:<eventId>` | `pr.watch_wake` |
 | `reauth:<environmentId>` | `daemon.reauth_required` |
+| `ping:<epochMs>` | `daemon.ping` from `doctor --ping` only. `epochMs` is the daemon clock in milliseconds. Each invocation uses a new key |
 
 Store the key when you return 2xx. A second POST with the same key is a retry. Acknowledge it again and do not repeat the side effect.
 
@@ -144,9 +145,26 @@ Optional routing fields are added only when the registration stored them: `title
 
 `outcome` on a watch is always null. `watchOutcome` is `completed`, `failed`, `cancelled`, `updated`, or `unknown`. `summary` is untrusted text. `notice.class` is `ci_succeeded`, `ci_failed`, `approval_reminder`, or `watch_noted`. `prUrl` is a string or null, except `approval_reminder` from a watch, which is `{ "class": "approval_reminder", "requestId": null }`. `checks passed` together with `checks failed` or `checks finished` is `watch_noted`. CI classes do not change the registration activity.
 
+## daemon.ping
+
+Sent only by `npm start -- doctor --ping`, and only to the default webhook. `run` does not send it. The Cloudflare Worker does not send it. It is not an outbox row. The idempotency key is `ping:<epochMs>` with the daemon clock in milliseconds, so a later ping is a new key. The two HTTP tries inside that one POST reuse the key.
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "daemon",
+  "eventType": "daemon.ping",
+  "occurredAt": "2026-01-01T00:00:00.000Z",
+  "environmentId": "00000000-0000-4000-8000-000000000000",
+  "untrusted": true
+}
+```
+
+There is no `title`, `link`, thread id, or `httpStatus`. A 2xx check is `webhook_ping ok`. Any other result fails `doctor`.
+
 ## daemon.reauth_required
 
-Sent only when `REAUTH_ALERT_ENABLED` is true, only from the `run` command, and only to the default webhook. One accepted alert is stored for 24 hours. A failed POST does not start that window. There is no `title`, `link`, or thread id.
+Sent only when `REAUTH_ALERT_ENABLED` is true, and only to the default webhook. The Node `run` command sends it, then exits 2. The Cloudflare Workers runtime sends it from a sync tick and keeps serving. `doctor` does not send it. One accepted alert is stored for 24 hours. A failed POST does not start that window. There is no `title`, `link`, or thread id.
 
 ```json
 {
@@ -161,7 +179,25 @@ Sent only when `REAUTH_ALERT_ENABLED` is true, only from the `run` command, and 
 }
 ```
 
-`httpStatus` is 401 or 403. The process then exits 2. The receiver should page a person. It cannot refresh the daemon's OAuth tokens.
+`httpStatus` is 401 or 403. `hint` is `run npm start -- auth` on both runtimes. The receiver should page a person. It cannot refresh OAuth tokens by itself.
+
+The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is `https://` and `ADMIN_SECRET` is set. The Node runtime never adds it. The field is omitted when those settings are absent.
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "daemon",
+  "eventType": "daemon.reauth_required",
+  "occurredAt": "2026-01-01T00:00:00.000Z",
+  "environmentId": "00000000-0000-4000-8000-000000000000",
+  "httpStatus": 401,
+  "hint": "run npm start -- auth",
+  "untrusted": true,
+  "reauthUrl": "https://wake.example.invalid/oauth/start?token=<payload>.<signature>"
+}
+```
+
+`reauthUrl` is `GET /oauth/start` on the Worker. The query token lasts 15 minutes. `<payload>` is base64url JSON `{"purpose":"reauth","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload, keyed with the UTF-8 bytes of `ADMIN_SECRET`. `ADMIN_SECRET` does not appear in the URL. Opening the link starts the same OAuth flow as `Authorization: Bearer <ADMIN_SECRET>` on `/oauth/start`. A person still has to approve access. Details are in [deploy/cloudflare.md](../deploy/cloudflare.md).
 
 ## Minimal receiver
 

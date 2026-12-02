@@ -1,0 +1,1031 @@
+import { UnauthorizedError, type OAuthClientMetadata, type OAuthClientProvider } from "@modelcontextprotocol/client";
+
+import { REAUTH_HINT } from "../auth-state.ts";
+import { iso, type Clock } from "../clock.ts";
+import {
+  allows,
+  ingestEvent,
+  isPollEventType,
+  wakesFromSnapshot,
+  type PollEvent,
+  type PollEventType,
+  type PollPage,
+  type Registration,
+  type ReauthAlertBody,
+  type Wake,
+  type Whitelist,
+} from "../domain.ts";
+import {
+  enrollmentConfigured,
+  enrollmentMatches,
+  enrollmentVisible,
+  selectWebhookTargetName,
+  shouldAutoUnregister,
+  withRouting,
+} from "../policy.ts";
+import {
+  selectPollTypes,
+  type ListedEventType,
+  type PollArguments,
+  type PollSelection,
+} from "../protocol.ts";
+import { redact, type Logger } from "../redact.ts";
+import { emptyRegistration, nextRegistration, runningRegistration } from "../registration-state.ts";
+import { ReauthRequiredError, StaleCursorError } from "../session.ts";
+import {
+  parseSubscribeResult,
+  parseWebhookDelivery,
+  selectWebhookTypes,
+  subscribeParams,
+  type WebhookSelection,
+} from "../subscribe.ts";
+import {
+  constantTimeEqual,
+  generateWebhookSecret,
+  REAUTH_LINK_PURPOSE,
+  REAUTH_LINK_TTL_SEC,
+  signedLinkToken,
+  verifySignedLinkToken,
+  verifyStandardWebhook,
+} from "../standard-webhooks.ts";
+import { outboxDelayMs, postWake, type FetchLike } from "../webhook.ts";
+import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
+import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
+import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
+import { SEND_WINDOW_MS, SqlStore, type SubscriptionRow } from "./sql-store.ts";
+
+const REAUTH_ALERT_WINDOW_MS = 86_400_000;
+const OUTBOX_LEASE_MS = 300_000;
+const PRUNE_INTERVAL_MS = 3_600_000;
+const AUTO_ENROLL_INTERVAL_MS = 30_000;
+const MAX_WEBHOOK_BYTES = 256 * 1024;
+const MAX_CHALLENGE_BYTES = 8 * 1024;
+
+export type BridgeSession = {
+  listEvents(): Promise<ListedEventType[]>;
+  subscribe(params: Record<string, unknown>): Promise<unknown>;
+  poll(request: {
+    name: PollSelection["pollTypes"][number];
+    arguments: PollArguments;
+    cursor: string | null;
+    maxEvents?: number;
+  }): Promise<PollPage>;
+  readThread(input: { environmentId: string; threadId: string }): Promise<
+    { available: false } | { available: true; view: Parameters<typeof wakesFromSnapshot>[1] }
+  >;
+  listThreads(input: {
+    environmentId: string;
+    projectIds: readonly string[];
+  }): Promise<
+    { available: false } | { available: true; threads: Parameters<typeof enrollmentMatches>[1][] }
+  >;
+  close(): Promise<void>;
+};
+
+export type SessionFactory = (provider: OAuthClientProvider) => Promise<BridgeSession>;
+
+export type FinishAuth = (provider: OAuthClientProvider, params: URLSearchParams) => Promise<void>;
+
+export type SyncResult = {
+  ingress: "webhook" | "poll" | "skipped";
+  auth: "ok" | "reauth_required";
+};
+
+export type RuntimeOptions = {
+  sql: CfSqlStorage;
+  config?: CfConfig;
+  env?: CfEnv;
+  fetchImpl: FetchLike;
+  clock: Clock;
+  sessionFactory: SessionFactory;
+  finishAuth?: FinishAuth;
+  scheduleAlarm?: (epochMs: number) => void | Promise<void>;
+  log?: Logger;
+};
+
+type ReplayItem = {
+  id: number;
+  target: string;
+  action: "dry-run" | "accepted" | "failed" | "unresolved";
+};
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function html(message: string, status = 200): Response {
+  return new Response(`<!doctype html><title>Sign-in</title><p>${message}</p>`, {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
+async function secretEqual(left: string, right: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const digest = async (value: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+  const [a, b] = await Promise.all([digest(left), digest(right)]);
+  return constantTimeEqual(a, b);
+}
+
+function bearerToken(request: Request): string | undefined {
+  const header = request.headers.get("authorization");
+  if (!header) return undefined;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match?.[1];
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  return undefined;
+}
+
+function stringField(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function nullableString(record: Record<string, unknown>, key: string): string | null | undefined {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+  const value = record[key];
+  if (value === null) return null;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | undefined> {
+  const raw = await request.text();
+  if (raw.length > 65_536) return undefined;
+  try {
+    return asRecord(JSON.parse(raw) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+function sameRegistration(left: Registration, right: Registration): boolean {
+  return left.environmentId === right.environmentId && left.threadId === right.threadId && left.runId === right.runId;
+}
+
+function allowsSnapshot(whitelist: Whitelist, registration: Registration): boolean {
+  const environmentAndThread = allows({ ...whitelist, runIds: [] }, registration, registration.runId);
+  if (!environmentAndThread) return false;
+  if (registration.runId === null) return true;
+  return allows(whitelist, registration, registration.runId);
+}
+
+function subscriptionArguments(config: CfConfig, registrations: readonly Registration[]): PollArguments {
+  const threadIds = [...new Set(registrations.map((registration) => registration.threadId))];
+  const everyProject = registrations.length > 0 && registrations.every((registration) => registration.projectId !== null);
+  const projectIds = everyProject
+    ? [
+        ...new Set(
+          registrations
+            .map((registration) => registration.projectId)
+            .filter((projectId): projectId is string => projectId !== null),
+        ),
+      ]
+    : undefined;
+  return {
+    threadIds,
+    ...(projectIds && projectIds.length > 0 ? { projectIds } : {}),
+    workflowRunIds: config.workflowRunIds,
+    includeSubagentChildren: config.includeSubagentChildren ? true : undefined,
+  };
+}
+
+function watchFromWebhook(selection: WebhookSelection): PollSelection["watch"] {
+  if (selection.watch === "webhook") return "polling";
+  if (selection.watch === "not_webhook") return "not_pollable";
+  return "absent";
+}
+
+function subscriptionLive(row: SubscriptionRow, nowMs: number): boolean {
+  if (!row.expiresAt) return true;
+  const expires = Date.parse(row.expiresAt);
+  if (Number.isNaN(expires)) return true;
+  return expires > nowMs;
+}
+
+function targetLabel(name: string | null): string {
+  return name && name.length > 0 ? name : "default";
+}
+
+function publicRegistration(row: Registration) {
+  return {
+    environmentId: row.environmentId,
+    threadId: row.threadId,
+    runId: row.runId,
+    projectId: row.projectId,
+    title: row.title,
+    link: row.link,
+    chatId: row.chatId,
+    conversationId: row.conversationId,
+    sessionId: row.sessionId,
+    replyTo: row.replyTo,
+    webhookTarget: row.webhookTarget,
+    registeredAt: row.registeredAt,
+    lastEventType: row.lastEventType,
+    lastKnownStatus: row.lastKnownStatus,
+    lastOutcome: row.lastOutcome,
+    lastNoticeClass: row.lastNoticeClass,
+  };
+}
+
+export class WakeBridgeRuntime {
+  readonly store: SqlStore;
+  readonly config: CfConfig;
+  private readonly fetchImpl: FetchLike;
+  private readonly clock: Clock;
+  private readonly sessionFactory: SessionFactory;
+  private readonly finishAuth: FinishAuth | undefined;
+  private readonly scheduleAlarm: RuntimeOptions["scheduleAlarm"];
+  private readonly sink: Logger;
+  private readonly redactions: string[];
+  private notedListSkip = false;
+  private lastAutoEnrollAt: number | undefined;
+  private lastPruneAt: number | undefined;
+
+  constructor(options: RuntimeOptions) {
+    if (!options.config && !options.env) throw new Error("WakeBridgeRuntime requires config or env");
+    this.config = options.config ?? parseCfConfig(options.env as CfEnv);
+    this.store = new SqlStore(options.sql);
+    this.fetchImpl = options.fetchImpl;
+    this.clock = options.clock;
+    this.sessionFactory = options.sessionFactory;
+    this.finishAuth = options.finishAuth;
+    this.scheduleAlarm = options.scheduleAlarm;
+    this.sink = options.log ?? { log: () => undefined };
+    this.redactions = cfRedactionSecrets(this.config);
+  }
+
+  private logLine(line: string): void {
+    const signing = this.store.getSigningSecret();
+    const secrets = signing ? [...this.redactions, signing] : this.redactions;
+    this.sink.log(redact(line, secrets));
+  }
+
+  private logger(): Logger {
+    return { log: (line: string) => this.logLine(line) };
+  }
+
+  private targetFor(registration: Registration, projectId: string | null): string | null {
+    return selectWebhookTargetName({
+      registrationTarget: registration.webhookTarget,
+      projectId: projectId ?? registration.projectId,
+      environmentId: registration.environmentId,
+      byProject: this.config.webhookTargetByProject,
+      byEnvironment: this.config.webhookTargetByEnvironment,
+    });
+  }
+
+  private retireIfDone(registration: Registration, watch: PollSelection["watch"], retiredAt: string): void {
+    if (!shouldAutoUnregister({ enabled: this.config.autoUnregister, registration, watch })) return;
+    this.store.removeRegistration(registration.environmentId, registration.threadId, registration.runId);
+    this.store.recordRetiredThread(
+      registration.environmentId,
+      registration.threadId,
+      registration.settledRunId,
+      retiredAt,
+    );
+    this.logLine(`auto-unregister thread=${registration.threadId}`);
+  }
+
+  private storedWatch(): PollSelection["watch"] {
+    const row = this.store.getSubscription("pr.watch_wake");
+    if (!row || !subscriptionLive(row, this.clock.now())) return "absent";
+    return "polling";
+  }
+
+  private subscriptionAllowed(name: string, header: string): boolean {
+    const active = this.store
+      .listSubscriptions()
+      .filter((row) => row.eventType === name && subscriptionLive(row, this.clock.now()));
+    if (active.length === 0) return true;
+    return active.some((row) => row.subscriptionId.length > 0 && row.subscriptionId === header);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      if (request.method === "POST" && url.pathname === "/webhook") return await this.webhook(request);
+      if (request.method === "GET" && url.pathname === "/admin/status") return await this.adminStatus(request);
+      if (request.method === "POST" && url.pathname === "/admin/register") return await this.adminRegister(request);
+      if (request.method === "POST" && url.pathname === "/admin/unregister") return await this.adminUnregister(request);
+      if (request.method === "POST" && url.pathname === "/admin/replay") return await this.adminReplay(request);
+      if (request.method === "POST" && url.pathname === "/admin/sync") return await this.adminSync(request);
+      if (request.method === "GET" && url.pathname === "/oauth/start") return await this.oauthStart(request, url);
+      if (request.method === "GET" && url.pathname === "/oauth/callback") return await this.oauthCallback(url);
+      return json({ error: "not found" }, 404);
+    } catch (error) {
+      if (error instanceof ReauthRequiredError) {
+        await this.noteReauth(error.status);
+        return json({ ok: true, auth: "reauth_required" });
+      }
+      this.logLine("request failed");
+      return json({ error: "internal error" }, 500);
+    }
+  }
+
+  private async requireAdmin(request: Request): Promise<boolean> {
+    if (this.config.adminSecret.length === 0) return false;
+    const token = bearerToken(request);
+    if (!token) return false;
+    return secretEqual(token, this.config.adminSecret);
+  }
+
+  private async webhook(request: Request): Promise<Response> {
+    const raw = await request.text();
+    if (raw.length > MAX_WEBHOOK_BYTES) return json({ error: "payload too large" }, 413);
+    const secret = this.store.getSigningSecret();
+    if (!secret) return json({ error: "unauthorized" }, 401);
+    const verified = await verifyStandardWebhook({
+      secret,
+      headers: request.headers,
+      rawBody: raw,
+      nowSec: Math.floor(this.clock.now() / 1000),
+    });
+    if (!verified) return json({ error: "unauthorized" }, 401);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return json({ error: "invalid json" }, 400);
+    }
+    const delivery = parseWebhookDelivery(parsed);
+    if (delivery.kind === "verification") {
+      const body = JSON.stringify({ challenge: delivery.challenge });
+      if (body.length > MAX_CHALLENGE_BYTES) return json({ error: "challenge too large" }, 400);
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    if (delivery.kind !== "event") return json({ ok: true });
+    if (!isPollEventType(delivery.name)) {
+      this.logLine(`unknown event type=${delivery.name} not forwarded`);
+      return json({ ok: true });
+    }
+    const subscriptionId = request.headers.get("x-mcp-subscription-id") ?? "";
+    if (!this.subscriptionAllowed(delivery.name, subscriptionId)) return json({ error: "unauthorized" }, 401);
+    await this.ingestDelivery(delivery.name, delivery.event);
+    return json({ ok: true });
+  }
+
+  private async ingestDelivery(name: PollEventType, event: PollEvent): Promise<void> {
+    await this.ingestClaimed(name, event, this.storedWatch());
+  }
+
+  private async ingestClaimed(
+    name: Parameters<typeof ingestEvent>[0]["claimedType"],
+    event: PollEvent,
+    watch: PollSelection["watch"],
+  ): Promise<void> {
+    const ingress = ingestEvent({
+      claimedType: name,
+      event,
+      registrations: this.store.listRegistrations(),
+      whitelist: this.config.whitelist,
+      includeSubagentChildren: this.config.includeSubagentChildren,
+    });
+    if (ingress.disposition === "unknown") {
+      this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
+      return;
+    }
+    if (ingress.disposition !== "wake") return;
+    const now = iso(this.clock);
+    this.store.transaction(() => {
+      const registration =
+        this.store.listRegistrations().find((row) => sameRegistration(row, ingress.registration)) ??
+        ingress.registration;
+      const routed = withRouting(ingress.wake, registration);
+      if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId))) return;
+      const next = nextRegistration(registration, ingress.wake);
+      this.store.upsertRegistration(next);
+      this.retireIfDone(next, watch, now);
+    });
+    await this.drain();
+  }
+
+  private async adminStatus(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const now = this.clock.now();
+    return json({
+      schemaVersion: 1,
+      ingressMode: this.config.ingressMode,
+      activeIngress: this.store.getMeta("active_ingress") ?? "idle",
+      cursors: this.store.cursorViews().map((view) => ({
+        eventType: view.eventType,
+        present: view.cursor !== null && view.cursor.length > 0,
+        ageMs:
+          view.updatedAt && !Number.isNaN(Date.parse(view.updatedAt))
+            ? Math.max(0, now - Date.parse(view.updatedAt))
+            : null,
+      })),
+      outbox: this.store.counts(),
+      registrations: this.store.listRegistrations().map(publicRegistration),
+      auth: this.store.authView(),
+      subscriptions: this.store.listSubscriptions().map((row) => ({
+        eventType: row.eventType,
+        id: row.subscriptionId,
+        expiresAt: row.expiresAt,
+        updatedAt: row.updatedAt,
+      })),
+    });
+  }
+
+  private async adminRegister(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const threadId = stringField(body, "threadId");
+    const environmentId = stringField(body, "environmentId") ?? this.config.environmentId;
+    if (!threadId || !environmentId) return json({ error: "threadId and environmentId are required" }, 400);
+    const runId = nullableString(body, "runId") ?? null;
+    const now = iso(this.clock);
+    const existing = this.store
+      .listRegistrations()
+      .find((row) => row.environmentId === environmentId && row.threadId === threadId && (row.runId ?? null) === runId);
+    const base =
+      existing ??
+      emptyRegistration({
+        environmentId,
+        threadId,
+        runId,
+        projectId: nullableString(body, "projectId") ?? null,
+        title: nullableString(body, "title") ?? null,
+        link: nullableString(body, "link") ?? null,
+        registeredAt: now,
+      });
+    const overlay = (key: "projectId" | "title" | "link" | "chatId" | "conversationId" | "sessionId" | "replyTo" | "webhookTarget") =>
+      nullableString(body, key) === undefined ? base[key] : nullableString(body, key) ?? null;
+    const next: Registration = {
+      ...base,
+      projectId: overlay("projectId"),
+      title: overlay("title"),
+      link: overlay("link"),
+      chatId: overlay("chatId"),
+      conversationId: overlay("conversationId"),
+      sessionId: overlay("sessionId"),
+      replyTo: overlay("replyTo"),
+      webhookTarget: overlay("webhookTarget"),
+    };
+    this.store.transaction(() => {
+      this.store.upsertRegistration(next);
+      this.store.clearRetiredThread(environmentId, threadId);
+    });
+    return json({ ok: true });
+  }
+
+  private async adminUnregister(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const threadId = stringField(body, "threadId");
+    const environmentId = stringField(body, "environmentId") ?? this.config.environmentId;
+    if (!threadId || !environmentId) return json({ error: "threadId and environmentId are required" }, 400);
+    const runId = nullableString(body, "runId") ?? null;
+    const removed = this.store.removeRegistration(environmentId, threadId, runId);
+    if (!removed) return json({ error: "registration not found" }, 404);
+    return json({ ok: true });
+  }
+
+  private async adminReplay(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const limit = body.limit === undefined ? 20 : body.limit;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return json({ error: "limit must be an integer from 1 to 100" }, 400);
+    }
+    const id = body.id === undefined ? undefined : body.id;
+    if (id !== undefined && (typeof id !== "number" || !Number.isInteger(id) || id < 1)) {
+      return json({ error: "id must be a positive integer" }, 400);
+    }
+    const dryRun = body.dryRun === true;
+    const rows = this.store.failedOutbox(limit, id);
+    const items: ReplayItem[] = [];
+    for (const row of rows) {
+      const target = targetLabel(row.webhookTarget);
+      if (dryRun) {
+        items.push({ id: row.id, target, action: "dry-run" });
+        continue;
+      }
+      if (!this.store.canSend(this.config.maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
+        this.logLine("rate limit reached, replay left failed");
+        return json({ items, stoppedForRateLimit: true });
+      }
+      const delivery = resolveCfWebhook(this.config, row.webhookTarget);
+      if (!delivery) {
+        this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+        items.push({ id: row.id, target, action: "unresolved" });
+        continue;
+      }
+      let wakeBody: Wake["body"];
+      try {
+        wakeBody = JSON.parse(row.bodyJson) as Wake["body"];
+      } catch {
+        this.store.markOutbox(row.id, "failed", iso(this.clock), "bad outbox json");
+        items.push({ id: row.id, target, action: "failed" });
+        continue;
+      }
+      const result = await postWake({
+        url: delivery.url,
+        secret: delivery.secret,
+        body: wakeBody,
+        dedupKey: row.dedupKey,
+        fetchImpl: this.fetchImpl,
+        clock: this.clock,
+        log: this.logger(),
+        timeoutMs: this.config.webhookTimeoutMs,
+      });
+      const now = iso(this.clock);
+      this.store.transaction(() => {
+        this.store.recordSend(this.clock.now());
+        this.store.markOutbox(row.id, result.outcome === "accepted" ? "accepted" : "failed", now, result.outcome === "accepted" ? null : "delivery failed");
+      });
+      items.push({ id: row.id, target, action: result.outcome === "accepted" ? "accepted" : "failed" });
+    }
+    return json({ items, stoppedForRateLimit: false });
+  }
+
+  private async adminSync(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const result = await this.syncTick();
+    return json({ ok: true, ingress: result.ingress, auth: result.auth });
+  }
+
+  private oauthMetadata(): OAuthClientMetadata {
+    const base = this.config.publicBaseUrl.startsWith("https://")
+      ? this.config.publicBaseUrl
+      : "https://wake-bridge.invalid";
+    return {
+      client_name: "t3-mcp-events-wake",
+      redirect_uris: [`${base}/oauth/callback`],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    };
+  }
+
+  private provider(onRedirect: (url: URL) => void): SqlOAuthClientProvider {
+    return new SqlOAuthClientProvider(this.store, this.oauthMetadata(), onRedirect);
+  }
+
+  private async authorizedStart(request: Request, url: URL): Promise<boolean> {
+    if (this.config.adminSecret.length === 0) return false;
+    const token = bearerToken(request);
+    if (token && (await secretEqual(token, this.config.adminSecret))) return true;
+    const link = url.searchParams.get("token");
+    if (!link) return false;
+    return verifySignedLinkToken({
+      secret: this.config.adminSecret,
+      token: link,
+      purpose: REAUTH_LINK_PURPOSE,
+      nowSec: Math.floor(this.clock.now() / 1000),
+    });
+  }
+
+  private async oauthStart(request: Request, url: URL): Promise<Response> {
+    if (!(await this.authorizedStart(request, url))) return json({ error: "unauthorized" }, 401);
+    if (!this.config.publicBaseUrl.startsWith("https://")) return json({ error: "PUBLIC_BASE_URL must be https" }, 400);
+    let captured: URL | undefined;
+    const provider = this.provider((target) => {
+      captured = target;
+    });
+    try {
+      const session = await this.sessionFactory(provider);
+      await session.close().catch(() => undefined);
+    } catch (error) {
+      if (!captured) {
+        if (error instanceof ReauthRequiredError || UnauthorizedError.isInstance(error)) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        throw error;
+      }
+    }
+    if (!captured) return html("Already signed in. You can close this tab.");
+    const wantsJson = request.headers.get("accept")?.includes("application/json") === true;
+    if (wantsJson) return json({ authorizationUrl: captured.toString() });
+    return new Response(null, { status: 302, headers: { location: captured.toString() } });
+  }
+
+  private async oauthCallback(url: URL): Promise<Response> {
+    const provider = this.provider(() => undefined);
+    try {
+      assertCallbackState(url.searchParams, provider.currentState());
+    } catch {
+      return html("The sign-in request was rejected.", 400);
+    }
+    if (!this.finishAuth) return json({ error: "oauth unavailable" }, 501);
+    try {
+      await this.finishAuth(provider, url.searchParams);
+    } catch {
+      return html("The sign-in request was rejected.", 400);
+    }
+    this.store.clearAuthStatus();
+    await this.syncTick();
+    return html("Signed in. You can close this tab.");
+  }
+
+  async syncTick(): Promise<SyncResult> {
+    let session: BridgeSession | undefined;
+    try {
+      this.pruneIfDue();
+      await this.drain();
+      session = await this.sessionFactory(this.provider(() => undefined));
+      await this.autoEnroll(session);
+      const listed = await session.listEvents();
+      if (this.webhookReady(listed)) {
+        await this.subscribeAll(session, listed);
+        this.store.setMeta("active_ingress", "webhook");
+        return { ingress: "webhook", auth: "ok" };
+      }
+      await this.pollPass(session, listed);
+      this.store.setMeta("active_ingress", "poll");
+      if (this.store.listRegistrations().length > 0) await this.armPoll();
+      return { ingress: "poll", auth: "ok" };
+    } catch (error) {
+      if (error instanceof ReauthRequiredError) {
+        await this.noteReauth(error.status);
+        return { ingress: "skipped", auth: "reauth_required" };
+      }
+      if (UnauthorizedError.isInstance(error)) {
+        await this.noteReauth(401);
+        return { ingress: "skipped", auth: "reauth_required" };
+      }
+      throw error;
+    } finally {
+      await session?.close().catch(() => undefined);
+    }
+  }
+
+  private webhookReady(listed: readonly ListedEventType[]): boolean {
+    if (this.config.ingressMode === "poll") return false;
+    if (!this.config.publicBaseUrl.startsWith("https://")) return false;
+    return selectWebhookTypes(listed).requiredReady;
+  }
+
+  private ensureSigningSecret(): string {
+    const existing = this.store.getSigningSecret();
+    if (existing && existing.startsWith("whsec_")) return existing;
+    const next = generateWebhookSecret();
+    this.store.setSigningSecret(next);
+    return next;
+  }
+
+  private async subscribeAll(session: BridgeSession, listed: readonly ListedEventType[]): Promise<void> {
+    const selection = selectWebhookTypes(listed);
+    const secret = this.ensureSigningSecret();
+    const args = subscriptionArguments(this.config, this.store.listRegistrations());
+    const now = iso(this.clock);
+    let truncated = false;
+    for (const name of selection.webhookTypes) {
+      const result = parseSubscribeResult(
+        await session.subscribe(
+          subscribeParams({
+            name,
+            url: `${this.config.publicBaseUrl}/webhook`,
+            secret,
+            cursor: this.store.getCursor(name),
+            ttlMs: this.config.subscriptionTtlMs,
+            arguments: args,
+          }),
+        ),
+      );
+      this.store.saveSubscription({
+        eventType: name,
+        subscriptionId: result.id,
+        secret,
+        expiresAt: result.expiresAt,
+        updatedAt: now,
+      });
+      this.store.saveCursor(name, result.cursor, now);
+      if (result.truncated) truncated = true;
+      this.logLine(`subscribe type=${name} truncated=${result.truncated}`);
+    }
+    if (truncated) {
+      await this.compensate(session, watchFromWebhook(selection));
+    } else if (this.store.listRegistrations().some((registration) => !registration.snapshotted)) {
+      await this.compensate(session, watchFromWebhook(selection), true);
+    }
+  }
+
+  private async pollPass(session: BridgeSession, listed: readonly ListedEventType[]): Promise<void> {
+    let selection: PollSelection;
+    try {
+      selection = selectPollTypes(listed);
+    } catch {
+      this.logLine("poll skipped, required event types are not pollable");
+      return;
+    }
+    if (this.store.listRegistrations().length === 0) return;
+    const args = subscriptionArguments(this.config, this.store.listRegistrations());
+    for (const name of selection.pollTypes) {
+      let cursor = this.store.getCursor(name);
+      let page: PollPage;
+      try {
+        page = await session.poll({
+          name,
+          arguments: args,
+          cursor,
+          maxEvents: this.config.pollMaxEvents,
+        });
+      } catch (error) {
+        if (!(error instanceof StaleCursorError)) throw error;
+        this.logLine(`stale cursor type=${name}`);
+        cursor = null;
+        page = await session.poll({
+          name,
+          arguments: args,
+          cursor,
+          maxEvents: this.config.pollMaxEvents,
+        });
+      }
+      if (page.truncated) {
+        this.logLine(`truncated type=${name}`);
+        await this.compensate(session, selection.watch);
+      }
+      const accepted = this.acceptPage(name, page, selection.watch);
+      this.logLine(`poll type=${name} events=${page.events.length} accepted=${accepted} truncated=${page.truncated}`);
+      await this.drain();
+    }
+  }
+
+  private acceptPage(name: PollSelection["pollTypes"][number], page: PollPage, watch: PollSelection["watch"]): number {
+    const now = iso(this.clock);
+    const current = this.store.listRegistrations();
+    const found: Array<{ wake: Wake; registration: Registration }> = [];
+    for (const event of page.events) {
+      const ingress = ingestEvent({
+        claimedType: name,
+        event,
+        registrations: current,
+        whitelist: this.config.whitelist,
+        includeSubagentChildren: this.config.includeSubagentChildren,
+      });
+      if (ingress.disposition === "unknown") {
+        this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
+        continue;
+      }
+      if (ingress.disposition === "wake") found.push({ wake: ingress.wake, registration: ingress.registration });
+    }
+    return this.store.transaction(() => {
+      const rows = this.store.listRegistrations();
+      let count = 0;
+      for (const item of found) {
+        const index = rows.findIndex((row) => sameRegistration(row, item.registration));
+        const registration = index >= 0 ? rows[index] : item.registration;
+        if (!registration) continue;
+        const routed = withRouting(item.wake, registration);
+        if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId))) continue;
+        const next = nextRegistration(registration, item.wake);
+        this.store.upsertRegistration(next);
+        this.retireIfDone(next, watch, now);
+        if (index >= 0) rows[index] = next;
+        count += 1;
+      }
+      this.store.saveCursor(name, page.cursor, now);
+      return count;
+    });
+  }
+
+  private async compensate(
+    session: BridgeSession,
+    watch: PollSelection["watch"],
+    onlyUnsnapshotted = false,
+  ): Promise<void> {
+    const now = iso(this.clock);
+    const queued: Array<{ wake: Wake; target: string | null }> = [];
+    const updates: Registration[] = [];
+    for (const registration of this.store.listRegistrations()) {
+      if (onlyUnsnapshotted && registration.snapshotted) continue;
+      if (!allowsSnapshot(this.config.whitelist, registration)) continue;
+      const read = await session.readThread({
+        environmentId: registration.environmentId,
+        threadId: registration.threadId,
+      });
+      if (!read.available) {
+        this.logLine("thread snapshot skipped, t3_thread_read is unavailable");
+        continue;
+      }
+      const found = wakesFromSnapshot(registration, read.view, now);
+      const visible = found.filter((wake) => allows(this.config.whitelist, registration, wake.body.runId));
+      if (visible.length === 0) {
+        if (found.length === 0) updates.push(runningRegistration(registration, read.view));
+        continue;
+      }
+      let next = registration;
+      for (const wake of visible) {
+        const routed = withRouting(wake, registration);
+        queued.push({ wake: routed, target: this.targetFor(registration, routed.body.projectId) });
+        next = nextRegistration(next, wake, read.view);
+      }
+      updates.push(next);
+    }
+    this.store.transaction(() => {
+      for (const item of queued) this.store.acceptWake(item.wake, now, item.target);
+      for (const registration of updates) {
+        this.store.upsertRegistration(registration);
+        this.retireIfDone(registration, watch, now);
+      }
+    });
+    await this.drain();
+  }
+
+  private async armPoll(): Promise<void> {
+    if (!this.scheduleAlarm) return;
+    const delay = this.config.pollIntervalMs > 0 ? this.config.pollIntervalMs : 1000;
+    await this.scheduleAlarm(this.clock.now() + delay);
+  }
+
+  private pruneIfDue(): void {
+    const now = this.clock.now();
+    if (this.lastPruneAt !== undefined && now - this.lastPruneAt < PRUNE_INTERVAL_MS) return;
+    this.lastPruneAt = now;
+    const before = new Date(now - this.config.retentionDays * 86_400_000).toISOString();
+    this.store.pruneHistory(before);
+  }
+
+  private async autoEnroll(session: BridgeSession): Promise<void> {
+    const rules = this.config.enrollment;
+    if (!enrollmentConfigured(rules)) return;
+    const nowMs = this.clock.now();
+    if (this.lastAutoEnrollAt !== undefined && nowMs - this.lastAutoEnrollAt < AUTO_ENROLL_INTERVAL_MS) return;
+    this.lastAutoEnrollAt = nowMs;
+    try {
+      const listed = await session.listThreads({
+        environmentId: this.config.environmentId,
+        projectIds: rules.projectIds,
+      });
+      if (!listed.available) {
+        this.noteListSkip();
+        return;
+      }
+      const existing = this.store.listRegistrations();
+      const now = iso(this.clock);
+      let added = 0;
+      this.store.transaction(() => {
+        for (const thread of listed.threads) {
+          const environmentId = thread.environmentId || this.config.environmentId;
+          const candidate = { ...thread, environmentId };
+          if (!environmentId || !candidate.threadId) continue;
+          if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(this.config.whitelist, candidate)) continue;
+          const already = existing.some(
+            (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
+          );
+          if (already) continue;
+          const retired = this.store.getRetiredThread(environmentId, candidate.threadId);
+          if (retired) {
+            if (candidate.latestRunId && candidate.latestRunId !== retired.retiredRunId) {
+              this.store.clearRetiredThread(environmentId, candidate.threadId);
+            } else {
+              continue;
+            }
+          }
+          this.store.upsertRegistration(
+            emptyRegistration({
+              environmentId,
+              threadId: candidate.threadId,
+              runId: null,
+              projectId: candidate.projectId,
+              title: candidate.title,
+              link: candidate.link,
+              registeredAt: now,
+            }),
+          );
+          added += 1;
+        }
+      });
+      if (added > 0) this.logLine(`auto-enroll added=${added}`);
+    } catch (error) {
+      if (error instanceof ReauthRequiredError || UnauthorizedError.isInstance(error)) throw error;
+      this.noteListSkip();
+    }
+  }
+
+  private noteListSkip(): void {
+    if (this.notedListSkip) return;
+    this.notedListSkip = true;
+    this.logLine("auto-enroll skipped, t3_thread_list is unavailable");
+  }
+
+  private async noteReauth(status: 401 | 403): Promise<void> {
+    const at = iso(this.clock);
+    this.store.setAuthFailure(status, at);
+    this.logLine(`auth_status=reauth_required auth_error_status=${status}`);
+    if (!this.config.reauthAlertEnabled) return;
+    const previous = this.store.reauthAlertSentAt();
+    if (previous !== null) {
+      const then = Date.parse(previous);
+      if (!Number.isNaN(then) && Date.parse(at) - then < REAUTH_ALERT_WINDOW_MS) {
+        this.logLine("reauth alert suppressed");
+        return;
+      }
+    }
+    if (!this.config.webhookUrl || !this.config.webhookSecret) return;
+    let reauthUrl: string | undefined;
+    if (this.config.publicBaseUrl.startsWith("https://") && this.config.adminSecret.length > 0) {
+      const token = await signedLinkToken({
+        secret: this.config.adminSecret,
+        purpose: REAUTH_LINK_PURPOSE,
+        expSec: Math.floor(this.clock.now() / 1000) + REAUTH_LINK_TTL_SEC,
+      });
+      const url = new URL(`${this.config.publicBaseUrl}/oauth/start`);
+      url.searchParams.set("token", token);
+      reauthUrl = url.toString();
+    }
+    const body: ReauthAlertBody = {
+      schemaVersion: 1,
+      source: "daemon",
+      eventType: "daemon.reauth_required",
+      occurredAt: at,
+      environmentId: this.config.environmentId,
+      httpStatus: status,
+      hint: REAUTH_HINT,
+      untrusted: true,
+      ...(reauthUrl ? { reauthUrl } : {}),
+    };
+    try {
+      const result = await postWake({
+        url: this.config.webhookUrl,
+        secret: this.config.webhookSecret,
+        body,
+        dedupKey: `reauth:${this.config.environmentId}`,
+        fetchImpl: this.fetchImpl,
+        clock: this.clock,
+        log: this.logger(),
+        timeoutMs: this.config.webhookTimeoutMs,
+      });
+      if (result.outcome === "accepted") this.store.markReauthAlertSent(at);
+      else this.logLine("reauth alert failed");
+    } catch {
+      this.logLine("reauth alert failed");
+    }
+  }
+
+  private async drain(): Promise<void> {
+    const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
+    let earliestRetryAt: number | undefined;
+    for (let index = 0; index < claimed.length; index += 1) {
+      const row = claimed[index];
+      if (!row) continue;
+      if (!this.store.canSend(this.config.maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
+        this.logLine("rate limit reached, outbox left pending");
+        for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
+        break;
+      }
+      let body: Wake["body"];
+      try {
+        body = JSON.parse(row.bodyJson) as Wake["body"];
+      } catch {
+        this.store.markOutbox(row.id, "failed", iso(this.clock), "bad outbox json");
+        continue;
+      }
+      const delivery = resolveCfWebhook(this.config, row.webhookTarget);
+      if (!delivery) {
+        const label = targetLabel(row.webhookTarget);
+        this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${label}`);
+        continue;
+      }
+      let result;
+      try {
+        result = await postWake({
+          url: delivery.url,
+          secret: delivery.secret,
+          body,
+          dedupKey: row.dedupKey,
+          fetchImpl: this.fetchImpl,
+          clock: this.clock,
+          log: this.logger(),
+          timeoutMs: this.config.webhookTimeoutMs,
+        });
+      } catch (error) {
+        for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
+        throw error;
+      }
+      const now = iso(this.clock);
+      const retrying =
+        result.outcome === "failed" && result.retryable && row.attempts + 1 < this.config.outboxMaxAttempts;
+      this.store.transaction(() => {
+        this.store.recordSend(this.clock.now());
+        if (result.outcome === "accepted") {
+          this.store.markOutbox(row.id, "accepted", now, null);
+          return;
+        }
+        if (retrying) {
+          const delay = outboxDelayMs(row.attempts, result.retryAfterMs);
+          const nextAtMs = this.clock.now() + delay;
+          if (earliestRetryAt === undefined || nextAtMs < earliestRetryAt) earliestRetryAt = nextAtMs;
+          this.store.rescheduleOutbox(row.id, now, new Date(nextAtMs).toISOString(), result.error);
+          return;
+        }
+        this.store.markOutbox(row.id, "failed", now, result.error);
+      });
+    }
+    if (earliestRetryAt !== undefined && this.scheduleAlarm) {
+      await this.scheduleAlarm(earliestRetryAt);
+    }
+  }
+}

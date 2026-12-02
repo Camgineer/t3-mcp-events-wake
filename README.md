@@ -2,7 +2,7 @@
 
 # t3-mcp-events-wake
 
-Read-only poller that turns T3 Code MCP Events into a Bearer JSON wake.
+Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery.
 
 The repository is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install from the `repository` URL in `package.json`.
 
@@ -11,7 +11,7 @@ Two layers work together:
 | Layer | Where it runs | What it does |
 | --- | --- | --- |
 | Control plane | Grok Bot, connected to T3 Code MCP | Drives an agent with `t3_thread_launch`, `t3_thread_send`, `t3_thread_wait`, and `t3_thread_read` |
-| Async wake bridge (this repo) | A small Node process beside your config | Polls MCP Events revision `2026-07-28` (`io.modelcontextprotocol/events`) and POSTs a wake to a Grok Bot webhook routine, or to any generic Bearer JSON receiver |
+| Async wake bridge (this repo) | Node on a host, Docker, or Cloudflare Workers. See [Deployment](#deployment) | Reads MCP Events revision `2026-07-28` (`io.modelcontextprotocol/events`) and POSTs a wake to a Grok Bot webhook routine, or to any generic Bearer JSON receiver |
 
 Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon is the bridge. A wake is a signal to the routine you configured.
 
@@ -20,7 +20,7 @@ Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon
 - The daemon does not replace `t3_thread_wait`. A caller that can block on the launching turn should keep waiting on that tool.
 - The POST wakes the webhook routine. It does not, by itself, inject the event into the chat that launched the thread. Routing fields (`chatId`, `conversationId`, `sessionId`, `replyTo`, `title`, `link`) are carried through for the routine. This repo does not call a Grok Bot API.
 - The daemon does not merge, approve, deploy, or write to the T3 environment it watches. Optional approval and pull-request merge exist only in the opt-in routine recipes under [`recipes/`](recipes/). The autopilot recipe is off unless you paste it into a Grok Bot routine and grant that connector the write tools.
-- `events/subscribe` and `events/stream` are not called. Poll-only is the whole client.
+- The Node runtime does not call `events/subscribe` or `events/stream`. It polls with `events/poll`. The optional Cloudflare Workers runtime calls `events/subscribe` (SEP-3415 webhook delivery, Standard Webhooks) and uses `events/poll` when the server advertises poll only. Neither runtime calls `events/stream`. Grok Bot MCP still does not expose native MCP Events.
 
 ## Requirements
 
@@ -103,7 +103,94 @@ After connect, the client calls `events/list` and requires `thread.run_settled` 
 
 HTTP 401 or 403 exits with status 2. The process does not retry those statuses. It stores `auth_status=reauth_required`, `auth_error_status`, and `auth_error_at` in the SQLite `meta` table. `npm start -- status` prints that state and the hint `run npm start -- auth`. The same hint is written to stderr. No token is printed. A successful `auth`, or a successful `run` connect that finishes `events/list`, sets `auth_status` to `ok` and clears the error fields. When stdin is a terminal, the initial `auth` or `run` connect prints an authorization URL and waits up to `OAUTH_TIMEOUT_MS`. If that wait ends without a callback, the process exits with status 1. After the poll loop has started, 401 or 403 stops the process with status 2 and does not open a browser.
 
-When `REAUTH_ALERT_ENABLED` is true, `run` POSTs one `daemon.reauth_required` body to the default webhook before exiting 2. An accepted POST suppresses the next alert for 24 hours. A failed POST does not. The `auth` command does not send this alert. Details are in [recipes/generic-webhook.md](recipes/generic-webhook.md).
+When `REAUTH_ALERT_ENABLED` is true, `run` POSTs one `daemon.reauth_required` body to the default webhook before exiting 2. An accepted POST suppresses the next alert for 24 hours. A failed POST does not. The `auth` command does not send this alert. The Node body has no `reauthUrl`. Details are in [recipes/generic-webhook.md](recipes/generic-webhook.md).
+
+## Init, doctor, and service
+
+`init`, `doctor`, and `service` are local operator commands. They do not run inside the Cloudflare Worker. `npm start -- help` prints the same flags.
+
+### init
+
+`init` writes an env file, mode 0600, and prints the routine prompt for one preset. The file contains `T3_MCP_URL`, `GROK_BOT_WEBHOOK_URL`, `GROK_BOT_WEBHOOK_SECRET`, and `ENVIRONMENT_ID`. A non-empty auto-enroll prefix or project id is written too. The command refuses to overwrite an existing file unless `--force` is set.
+
+When stdin is a terminal and a flag is omitted, `init` prompts for it. When stdin is not a terminal, the required flags must be present and auth is skipped. Auth also runs when stdin is a terminal, unless `--skip-auth` is set. A re-authorization failure exits 2. Any other auth failure exits 1. The preset prompt is printed either way. The closing lines are `next: npm start -- doctor`, `next: npm start -- service install`, and `next: npm start -- run`.
+
+`--t3-mcp-url` and `--webhook-url` must be `https://`, or `http://localhost`, or `http://127.0.0.1`. `--environment-id` must be a UUID. `--preset` is `notify-only` (the default), `assist`, or `autopilot`. The prompt is the `text` block from `recipes/grok-bot-<preset>.md`, with the environment id filled in. `--auto-enroll-project-id` also fills the project id placeholder.
+
+```sh
+npm start -- init \
+  --t3-mcp-url https://mcp.example.invalid/t3 \
+  --webhook-url https://hooks.example.invalid/routine \
+  --webhook-secret replace-with-secret \
+  --environment-id 00000000-0000-4000-8000-000000000000 \
+  --preset notify-only \
+  --skip-auth
+```
+
+| Flag | Role |
+| --- | --- |
+| `--t3-mcp-url` | T3 MCP URL |
+| `--webhook-url` | Wake URL, stored as `GROK_BOT_WEBHOOK_URL` |
+| `--webhook-secret` | Bearer secret, stored as `GROK_BOT_WEBHOOK_SECRET` |
+| `--environment-id` | Environment UUID |
+| `--auto-enroll-prefix` | Optional `AUTO_ENROLL_TITLE_PREFIXES` |
+| `--auto-enroll-project-id` | Optional project UUID |
+| `--preset` | `notify-only`, `assist`, or `autopilot`. Default `notify-only` |
+| `--out` | Env file path. Default `.env` in the working directory |
+| `--force` | Overwrite an existing env file |
+| `--skip-auth` | Do not run OAuth after writing the file |
+
+### doctor
+
+`doctor` checks config, the OAuth token file, the instance lock, the SQLite store, and MCP readiness. It prints one line per check, `name status detail`, and exits 0 when every check is `ok` or `warn`. A `fail` exits 1. MCP HTTP 401 or 403 exits 2 even when another check also failed.
+
+```sh
+npm start -- doctor
+npm start -- doctor --offline
+npm start -- doctor --json
+npm start -- doctor --ping
+```
+
+| Flag | Role |
+| --- | --- |
+| `--json` | Print one JSON object: `ok`, `exitCode`, and `checks` |
+| `--offline` | Skip the MCP network probe. That check is `ok` with detail `skipped (offline)` |
+| `--ping` | POST `daemon.ping` to the default webhook. The check name is `webhook_ping` |
+
+The checks are `config`, `oauth_token_file`, `instance_lock`, `store`, `t3_mcp`, and, with `--ping`, `webhook_ping`. `config` fails when the resolved T3 URL, webhook URL, webhook secret, or `ENVIRONMENT_ID` is missing or invalid. The detail names `T3_MCP_URL`, `GROK_BOT_WEBHOOK_URL`, `GROK_BOT_WEBHOOK_SECRET`, and `ENVIRONMENT_ID`. A token file that is missing, unreadable, or looser than mode 0600 is `warn` (`ok` on Windows when the file is present). A live lock is `ok`. A stale lock is `warn`. `store` is `fail` when `auth_status` is `reauth_required`. `t3_mcp` reports `pollTypes`, whether `pr.watch_wake` is selected, and `webhookDelivery` of `advertised`, `partial`, or `absent`. `--ping` is the only command that sends `daemon.ping`. Its idempotency key is `ping:<epochMs>`. The body is in [recipes/generic-webhook.md](recipes/generic-webhook.md). Doctor output is redacted.
+
+### service
+
+`service` renders a user service unit for this working directory. `--platform` is `linux` or `darwin`. The default is the operating system running the command. Any other value exits with `unsupported platform`.
+
+```sh
+npm start -- service print
+npm start -- service print --platform linux --env-file .env
+npm start -- service install --dry-run
+npm start -- service install --apply
+npm start -- service uninstall
+npm start -- service uninstall --apply --dir /tmp/example-units
+```
+
+| Flag | Role |
+| --- | --- |
+| `--platform` | `linux` or `darwin`. Default is this operating system |
+| `--env-file` | Env file path baked into the unit. Default `.env` in the working directory |
+| `--dir` | Directory that receives the unit. Tests and previews should pass a temporary directory |
+| `--dry-run` | Print the target path, the unit (on install), and the activation commands. Write nothing and run nothing |
+| `--apply` | Run `systemctl --user` or `launchctl`. Without it, install and uninstall print those commands |
+
+`print` writes the unit to stdout and does not touch the filesystem.
+
+`install` writes the unit with mode 0644, prints `installed <path>`, and prints the activation commands. `--apply` runs them. `--dry-run` returns before that write. If both flags are set, `--dry-run` wins.
+
+`uninstall` deletes the unit when it exists (`removed <path>`, or `absent <path>`). `--apply` on Linux runs `systemctl --user disable --now` before the delete and `systemctl --user daemon-reload` after it. On macOS, `--apply` runs `launchctl bootout`. Without `--apply`, the file is still deleted and the commands are only printed.
+
+The Linux file is `t3-mcp-events-wake.service`. The default directory is `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user` when `XDG_CONFIG_HOME` is unset. `HOME` or `XDG_CONFIG_HOME` is required. The unit sets `Restart=on-failure` and `RestartPreventExitStatus=2`. `--apply` runs `systemctl --user daemon-reload` and `systemctl --user enable --now t3-mcp-events-wake.service`. This user unit is separate from the system example in [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service).
+
+The macOS file is `com.t3-mcp-events-wake.plist` (`Label` `com.t3-mcp-events-wake`) in `~/Library/LaunchAgents`. `HOME` is required to locate that directory. `KeepAlive` and `RunAtLoad` are false. `--apply` runs `launchctl bootstrap gui/<uid> <path>`. The generated label differs from the example plist [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist).
+
+The Linux `ExecStart` is the Node binary plus `bin/t3-mcp-events-wake.js run`, with `EnvironmentFile` set to the env file. The macOS program arguments are Node, `--env-file=<env file>`, `--experimental-strip-types`, `src/cli.ts`, and `run`.
 
 When stdin is a terminal, a timeout, a network error, or HTTP 408, 429, or 5xx on the initial connect exits with status 1. When stdin is not a terminal, those transient failures retry `STARTUP_RECONNECT_MAX_ATTEMPTS` times (default 5). The wait starts at 1000 milliseconds and doubles, and it never exceeds 30 seconds. `0` disables the extra attempts. After they are exhausted, the process exits with status 1.
 
@@ -154,9 +241,9 @@ Each registration in that array carries `environmentId`, `threadId`, `runId`, `p
 
 `npm start` and `npm start -- run` are the poll loop. SIGINT or SIGTERM exits with status 0 after the MCP session, the SQLite store, and the lock close. HTTP 401 or 403 during polling exits with status 2.
 
-The client polls `thread.run_settled` and `thread.needs_input` through `events/poll`. When `events/list` includes `pr.watch_wake` and its delivery is empty or includes `poll`, the client polls that name too. If `pr.watch_wake` is absent, startup still succeeds. The client does not call `events/subscribe` or `events/stream`, and it does not register a T3 Events webhook pointed at the wake URL.
+The Node client polls `thread.run_settled` and `thread.needs_input` through `events/poll`. When `events/list` includes `pr.watch_wake` and its delivery is empty or includes `poll`, the client polls that name too. If `pr.watch_wake` is absent, startup still succeeds. The Node client does not call `events/subscribe` or `events/stream`, and it does not register a T3 Events webhook pointed at the wake URL. Webhook delivery is the Cloudflare Workers runtime in [deploy/cloudflare.md](deploy/cloudflare.md).
 
-`events/stream` and `events/subscribe` are not implemented. Installed `@modelcontextprotocol/client@2.4.0` and `@modelcontextprotocol/core@2.4.0` do not define either method. A delivery list of only `stream` is refused for the required types. A header helper recognizes the method name `events/stream` if a request body already uses it. The client never sends that method.
+Installed `@modelcontextprotocol/client@2.4.0` and `@modelcontextprotocol/core@2.4.0` do not define `events/subscribe` or `events/stream`. The Node client never sends either method. The Workers runtime sends `events/subscribe` as a JSON-RPC request on the same SDK transport. A delivery list of only `stream` is refused for the required types on the Node poll path. A header helper recognizes the method name `events/stream` if a request body already uses it. Neither runtime sends `events/stream`.
 
 `thread.run_settled` means the turn ended. It carries `runId` and a run `outcome` of `completed`, `failed`, `interrupted`, or `cancelled`. That outcome is not CI. The registry activity becomes `turn_ended`. The notice is `coding_round_finished` only when a pull request URL was parsed from the event or from the registration link. Otherwise the notice is `coding_round_incomplete`.
 
@@ -211,7 +298,7 @@ The POST aborts after `WEBHOOK_TIMEOUT_MS` milliseconds. The default is 15000. T
 
 Named targets are optional. `webhookTargets` in `config.json`, or `WEBHOOK_TARGETS` in the environment, maps a name to a URL and a secret. The URL comes from `urlEnv` when that variable is non-empty, otherwise from `url`. The secret comes from `secretEnv` or `secretFile`. An inline `secret` field on a named target is ignored. A target name matches `^[A-Za-z0-9_-]{1,64}$`. `WEBHOOK_TARGET_BY_PROJECT` and `WEBHOOK_TARGET_BY_ENVIRONMENT` map an id to a target name. A registration `--webhook-target` wins, then the project id, then the environment id, then the default URL and secret. The outbox stores the target name. It does not store the URL or the secret. Logs and `registry.json` do not store them either. Every resolved secret and URL is passed to the logger redaction list.
 
-`daemon.reauth_required` uses the default webhook only. It is not an outbox row. The body is `schemaVersion` 1, `source` `daemon`, `eventType` `daemon.reauth_required`, `occurredAt`, `environmentId`, `httpStatus` 401 or 403, `hint` `run npm start -- auth`, and `untrusted` true. Its `Idempotency-Key` is `reauth:<environmentId>`.
+`daemon.reauth_required` uses the default webhook only. It is not an outbox row. The body is `schemaVersion` 1, `source` `daemon`, `eventType` `daemon.reauth_required`, `occurredAt`, `environmentId`, `httpStatus` 401 or 403, `hint` `run npm start -- auth`, and `untrusted` true. Its `Idempotency-Key` is `reauth:<environmentId>`. The Node `run` command stops there. The Cloudflare Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is HTTPS and `ADMIN_SECRET` is set. See [recipes/generic-webhook.md](recipes/generic-webhook.md).
 
 The full field list, the idempotency keys, and the receiver contract are in [recipes/generic-webhook.md](recipes/generic-webhook.md).
 
@@ -254,15 +341,26 @@ The daemon only POSTs. What a bot does with the wake is the routine prompt.
 
 ## Deployment
 
-Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
+v0.3 implements four optional runtimes. Pick one. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
 
-**Linux host, systemd.** [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) is the unit to use when the daemon sits on the same Linux machine as T3 Code. A co-located process can read `REGISTRY_PATH`. The unit sets `Restart=on-failure` and `RestartPreventExitStatus=2`, so an exit 2 re-authorization does not restart in a loop.
+| Runtime | Where it is defined | Ingress |
+| --- | --- | --- |
+| Node CLI / T3 Linux host (systemd) | [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) and `npm start -- service install` | `events/poll` only |
+| macOS (launchd) | [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist) and `npm start -- service install` | `events/poll` only |
+| Docker / PaaS | [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml) | `events/poll` only |
+| Cloudflare Workers + Durable Object SQLite | [`wrangler.toml`](wrangler.toml) and [deploy/cloudflare.md](deploy/cloudflare.md) | SEP-3415 `events/subscribe`, Standard Webhooks, 40-minute cron lease renewal, and `events/poll` when the server advertises poll only |
 
-**macOS, launchd.** [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist) is the macOS agent. `KeepAlive` is false for the same exit 2 reason. `RunAtLoad` is false so the operator starts it after `auth`. Prefer the systemd unit when the daemon can run on the T3 Linux host.
+The Node, launchd, and Docker processes are the same poll loop. The Workers runtime is the one that calls `events/subscribe`. Grok Bot MCP still does not expose native MCP Events, so a wake is still a signal to the routine you configured.
+
+**Linux host, systemd.** [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) is the unit to use when the daemon sits on the same Linux machine as T3 Code. A co-located process can read `REGISTRY_PATH`. The unit sets `Restart=on-failure` and `RestartPreventExitStatus=2`, so an exit 2 re-authorization does not restart in a loop. `npm start -- service install --apply` writes a user unit under `~/.config/systemd/user` instead of that system example.
+
+**macOS, launchd.** [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist) is the macOS agent. `KeepAlive` is false for the same exit 2 reason. `RunAtLoad` is false so the operator starts it after `auth`. Prefer the systemd unit when the daemon can run on the T3 Linux host. `npm start -- service install --apply` writes `~/Library/LaunchAgents/com.t3-mcp-events-wake.plist`.
 
 **Docker and PaaS.** [`Dockerfile`](Dockerfile) is `node:22-slim`. It installs production dependencies, copies `bin/` and `src/`, creates `/app/data` owned by `node` with mode 0700, and runs as `node`. The entrypoint is `node /app/bin/t3-mcp-events-wake.js` and the default command is `run`. [`docker-compose.yml`](docker-compose.yml) mounts `./data:/app/data`, reads `env_file: .env`, and sets `restart: "no"` so exit 2 does not loop. One-off `auth`, `status`, and `register` commands are `docker compose run --rm`. The `auth` callback listens on `127.0.0.1` inside the container. On a Linux Docker engine, `docker compose run --rm --network host -it wake auth` can receive it. Otherwise run `npm start -- auth` on the host against the same `./data` directory.
 
-**Roadmap.** These are not in v0.1. v0.2 is an interactive `init` and `doctor`. v0.3 is an optional Cloudflare Workers runtime that uses `events/subscribe` and renews a cron lease. The v0.1 process remains a long-lived poller and does not call `events/subscribe`.
+**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe.
+
+**Current status.** v0.2 `init`, `doctor`, and `service` and the v0.3 Workers runtime are in this tree. The Node runtime remains a long-lived poller. End-to-end deployment onto a live Cloudflare account, and a live T3 outbound webhook handshake, are not covered by CI or by the unit tests. Verify both on your account after `wrangler deploy`.
 
 ## Tests
 
@@ -271,7 +369,7 @@ npm test
 npm run typecheck
 ```
 
-`npm test` runs unit tests against a mock MCP Events poll endpoint and a mock webhook. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3.
+`npm test` runs unit tests against a mock MCP Events endpoint and a mock webhook. The Workers tests use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
 
 ## Security
 

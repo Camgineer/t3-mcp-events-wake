@@ -100,6 +100,7 @@ export type ReauthAlertBody = {
   httpStatus: 401 | 403;
   hint: string;
   untrusted: true;
+  reauthUrl?: string;
 };
 
 export type DaemonPingBody = {
