@@ -34,6 +34,9 @@ export type CfConfig = {
   outboxMaxAttempts: number;
   reauthAlertEnabled: boolean;
   retentionDays: number;
+  enableMcpProxy: boolean;
+  mcpProxySecret: string;
+  mcpProxyDenyTools: string[];
 };
 
 const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -188,6 +191,9 @@ export function parseCfConfig(env: CfEnv): CfConfig {
     outboxMaxAttempts: positive(envString(env, "OUTBOX_MAX_ATTEMPTS"), 5, "OUTBOX_MAX_ATTEMPTS"),
     reauthAlertEnabled: flag(envString(env, "REAUTH_ALERT_ENABLED")),
     retentionDays: nonNegative(envString(env, "RETENTION_DAYS"), 30, "RETENTION_DAYS"),
+    enableMcpProxy: flag(envString(env, "ENABLE_MCP_PROXY")),
+    mcpProxySecret: pickString([envString(env, "MCP_PROXY_SECRET"), envString(env, "ADMIN_SECRET")], ""),
+    mcpProxyDenyTools: list(envString(env, "MCP_PROXY_DENY_TOOLS")),
   };
 }
 
@@ -205,7 +211,13 @@ export function resolveCfWebhook(
 }
 
 export function cfRedactionSecrets(config: CfConfig): string[] {
-  const values = [config.adminSecret, config.webhookSecret, config.webhookUrl, config.publicBaseUrl];
+  const values = [
+    config.adminSecret,
+    config.mcpProxySecret,
+    config.webhookSecret,
+    config.webhookUrl,
+    config.publicBaseUrl,
+  ];
   for (const target of Object.values(config.webhookTargets)) values.push(target.secret, target.url);
   return values.filter((value) => value.length >= 4);
 }

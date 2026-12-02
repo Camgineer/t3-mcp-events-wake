@@ -154,6 +154,9 @@ function baseConfig(overrides: Partial<CfConfig> = {}): CfConfig {
     outboxMaxAttempts: 5,
     reauthAlertEnabled: false,
     retentionDays: 30,
+    enableMcpProxy: false,
+    mcpProxySecret: "",
+    mcpProxyDenyTools: [],
     ...overrides,
   };
 }

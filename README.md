@@ -2,7 +2,7 @@
 
 # t3-mcp-events-wake
 
-Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery.
+Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only.
 
 The repository is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install from the `repository` URL in `package.json`.
 
@@ -20,6 +20,7 @@ Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon
 - The daemon does not replace `t3_thread_wait`. A caller that can block on the launching turn should keep waiting on that tool.
 - The POST wakes the webhook routine. It does not, by itself, inject the event into the chat that launched the thread. Routing fields (`chatId`, `conversationId`, `sessionId`, `replyTo`, `title`, `link`) are carried through for the routine. This repo does not call a Grok Bot API.
 - The daemon does not merge, approve, deploy, or write to the T3 environment it watches. Optional approval and pull-request merge exist only in the opt-in routine recipes under [`recipes/`](recipes/). The autopilot recipe is off unless you paste it into a Grok Bot routine and grant that connector the write tools.
+- The optional Cloudflare MCP proxy (`/mcp` and `/mcp/:target`) forwards tool calls when `ENABLE_MCP_PROXY=true`. It is off by default. A dedicated `MCP_PROXY_SECRET` and `MCP_PROXY_DENY_TOOLS` are how you keep write and merge tools off that path. Setup is in [deploy/cloudflare.md](deploy/cloudflare.md).
 - The Node runtime does not call `events/subscribe` or `events/stream`. It polls with `events/poll`. The optional Cloudflare Workers runtime calls `events/subscribe` (SEP-3415 webhook delivery, Standard Webhooks) and uses `events/poll` when the server advertises poll only. Neither runtime calls `events/stream`. Grok Bot MCP still does not expose native MCP Events.
 
 ## Requirements
@@ -341,16 +342,25 @@ The daemon only POSTs. What a bot does with the wake is the routine prompt.
 
 ## Deployment
 
-v0.3 implements four optional runtimes. Pick one. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
+Four optional runtimes. Pick one. v0.4 adds an optional MCP proxy on the Workers runtime and does not add a fifth process. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
 
 | Runtime | Where it is defined | Ingress |
 | --- | --- | --- |
 | Node CLI / T3 Linux host (systemd) | [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) and `npm start -- service install` | `events/poll` only |
 | macOS (launchd) | [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist) and `npm start -- service install` | `events/poll` only |
 | Docker / PaaS | [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml) | `events/poll` only |
-| Cloudflare Workers + Durable Object SQLite | [`wrangler.toml`](wrangler.toml) and [deploy/cloudflare.md](deploy/cloudflare.md) | SEP-3415 `events/subscribe`, Standard Webhooks, 40-minute cron lease renewal, and `events/poll` when the server advertises poll only |
+| Cloudflare Workers + Durable Object SQLite | [`wrangler.toml`](wrangler.toml) and [deploy/cloudflare.md](deploy/cloudflare.md) | SEP-3415 `events/subscribe`, Standard Webhooks, 40-minute cron lease renewal, and `events/poll` when the server advertises poll only. Optional `/mcp` proxy is off unless `ENABLE_MCP_PROXY=true` |
 
 The Node, launchd, and Docker processes are the same poll loop. The Workers runtime is the one that calls `events/subscribe`. Grok Bot MCP still does not expose native MCP Events, so a wake is still a signal to the routine you configured.
+
+### Default read-only wake sidecar and optional MCP proxy
+
+| Mode | Where | What the caller does |
+| --- | --- | --- |
+| Default read-only wake sidecar | Node CLI, systemd, launchd, Docker, or the Worker ingress above | Keeps its own T3 MCP session for `t3_thread_launch`, `t3_thread_send`, `t3_thread_wait`, and `t3_thread_read`. This repo reads MCP Events and POSTs a Bearer JSON wake |
+| Optional unified MCP proxy | `https://<worker>/mcp` and `https://<worker>/mcp/:target` on the Worker only | Sends MCP to the Worker. The Worker forwards to T3 with the stored OAuth token, applies `MCP_PROXY_DENY_TOOLS`, and can register a thread from `t3_thread_launch` or `t3_thread_send`. `/mcp/:target` binds that registration to a name in `WEBHOOK_TARGETS` |
+
+The proxy returns `404` until `ENABLE_MCP_PROXY=true`. Auth, the `401` / `503` / `502` responses, the 500 ms subscribe refresh, and the Workers streaming limit on calls such as `t3_thread_wait` are in [deploy/cloudflare.md](deploy/cloudflare.md).
 
 **Linux host, systemd.** [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) is the unit to use when the daemon sits on the same Linux machine as T3 Code. A co-located process can read `REGISTRY_PATH`. The unit sets `Restart=on-failure` and `RestartPreventExitStatus=2`, so an exit 2 re-authorization does not restart in a loop. `npm start -- service install --apply` writes a user unit under `~/.config/systemd/user` instead of that system example.
 
@@ -358,9 +368,9 @@ The Node, launchd, and Docker processes are the same poll loop. The Workers runt
 
 **Docker and PaaS.** [`Dockerfile`](Dockerfile) is `node:22-slim`. It installs production dependencies, copies `bin/` and `src/`, creates `/app/data` owned by `node` with mode 0700, and runs as `node`. The entrypoint is `node /app/bin/t3-mcp-events-wake.js` and the default command is `run`. [`docker-compose.yml`](docker-compose.yml) mounts `./data:/app/data`, reads `env_file: .env`, and sets `restart: "no"` so exit 2 does not loop. One-off `auth`, `status`, and `register` commands are `docker compose run --rm`. The `auth` callback listens on `127.0.0.1` inside the container. On a Linux Docker engine, `docker compose run --rm --network host -it wake auth` can receive it. Otherwise run `npm start -- auth` on the host against the same `./data` directory.
 
-**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe.
+**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe. `ENABLE_MCP_PROXY` defaults to false. Turn it on only when you want `/mcp` and `/mcp/:target`.
 
-**Current status.** v0.2 `init`, `doctor`, and `service` and the v0.3 Workers runtime are in this tree. The Node runtime remains a long-lived poller. End-to-end deployment onto a live Cloudflare account, and a live T3 outbound webhook handshake, are not covered by CI or by the unit tests. Verify both on your account after `wrangler deploy`.
+**Current status.** v0.2 `init`, `doctor`, and `service`, the v0.3 Workers runtime, and the v0.4 optional MCP proxy are in this tree. The Node runtime remains a long-lived poller. `test/v03.test.ts` and `test/v04.test.ts` exercise the Worker and the proxy in-process. End-to-end deployment onto a live Cloudflare account, a live T3 outbound webhook handshake, and a live T3 OAuth session through `/mcp` are not covered by CI or by those tests. Verify them on your account after `wrangler deploy`.
 
 ## Tests
 
@@ -369,7 +379,7 @@ npm test
 npm run typecheck
 ```
 
-`npm test` runs unit tests against a mock MCP Events endpoint and a mock webhook. The Workers tests use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
+`npm test` runs unit tests against a mock MCP Events endpoint and a mock webhook. `test/v03.test.ts` covers the Workers runtime. `test/v04.test.ts` covers the optional MCP proxy. Both use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
 
 ## Security
 
