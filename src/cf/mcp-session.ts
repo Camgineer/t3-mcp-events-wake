@@ -100,6 +100,15 @@ function mapError(error: unknown): Error {
   return error instanceof Error ? error : new Error("mcp request failed");
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  return undefined;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 function toolPayload(result: {
   structuredContent?: unknown;
   content?: Array<{ type?: string; text?: string }>;
@@ -185,6 +194,37 @@ class SdkBridgeSession implements BridgeSession {
       const mapped = mapError(error);
       if (mapped instanceof ReauthRequiredError) throw mapped;
       return { available: false as const };
+    }
+  }
+
+  async readEnvironment(): Promise<{
+    available: boolean;
+    environmentId?: string;
+    label?: string;
+    serverVersion?: string;
+  }> {
+    try {
+      const listed = await this.tools();
+      if (listed.tools?.some((tool) => tool.name === "t3_environment_read") !== true) {
+        return { available: false };
+      }
+      const result = await this.client.callTool({ name: "t3_environment_read", arguments: {} });
+      const payload = asRecord(toolPayload(result));
+      const environmentId = optionalString(payload?.environmentId);
+      if (!environmentId) return { available: false };
+      const label = optionalString(payload?.label);
+      const serverVersion = optionalString(payload?.serverVersion);
+      return {
+        available: true,
+        environmentId,
+        ...(label ? { label } : {}),
+        ...(serverVersion ? { serverVersion } : {}),
+      };
+    } catch (error) {
+      if (error instanceof ReauthRequiredError || UnauthorizedError.isInstance(error)) throw error;
+      const mapped = mapError(error);
+      if (mapped instanceof ReauthRequiredError || UnauthorizedError.isInstance(mapped)) throw mapped;
+      return { available: false };
     }
   }
 

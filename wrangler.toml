@@ -1,5 +1,7 @@
-# Prefer `npm start -- cf-init` for a local deploy.
-# It writes gitignored wrangler.local.toml. Leave this tracked file as the template.
+# Click Deploy to Cloudflare, set only ADMIN_SECRET, then open /setup.
+# Placeholder [vars] below are overridden by /setup and by auto-discovery.
+# Local CLI users can still run `npm start -- cf-init`.
+# That command writes gitignored wrangler.local.toml. Leave this tracked file as the template.
 name = "t3-mcp-events-wake"
 main = "src/cf/index.ts"
 compatibility_date = "2026-01-15"

@@ -1,6 +1,24 @@
 # Cloudflare Workers runtime
 
-## Fastest path (2 minutes, no API Token)
+## Fastest path: 60-second browser `/setup` (zero terminal)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
+
+Click **Deploy to Cloudflare**. Set one secret, `ADMIN_SECRET`. Open `https://<your-worker>.workers.dev`. `GET /` is `302` to `/setup`. Sign in and finish the three-step card. This path does not install Node, does not run Wrangler, and does not ask for a Cloudflare API Token, `PUBLIC_BASE_URL`, or an environment UUID.
+
+The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.
+
+1. **Deploy.** On the Cloudflare form, set `ADMIN_SECRET` only.
+2. **Open `/setup` and sign in** with that secret. The sign-in card says `ADMIN_SECRET is not set on this worker.` when the secret is empty.
+3. **Step 1. Connect T3 Code.** Paste the T3 MCP URL (`https`, no username or password). **Watch all threads** starts checked. Click **Save & Connect T3** and approve the T3 consent screen. The tab returns to `/setup?oauth=ok`.
+4. **Step 2. Connect receiver.** Paste the Webhook URL and Bearer secret. Click **Save & Send Test Wake**. The card reports whether the `daemon.ping` was accepted.
+5. **Step 3. Optional `/mcp` proxy.** The card is collapsed until you open it, or until the proxy is already enabled. Turn on **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or names you type, and click **Save proxy**. Copy the MCP URL and the bearer. **Rotate** issues a new bearer.
+
+Headers, status codes, and discovery rules are in [Browser `/setup`](#browser-setup). A shareable Grok Bot wrapper for this wizard is [recipes/grok-bot-companion-template.md](../recipes/grok-bot-companion-template.md).
+
+<a id="cli-path"></a>
+
+## CLI path (`npx wrangler login`, then `cf-init --deploy`)
 
 Browser login, then one command. This path does not use a Cloudflare API Token or an Account ID.
 
@@ -24,15 +42,13 @@ Browser login, then one command. This path does not use a Cloudflare API Token o
 
    That writes gitignored `wrangler.local.toml` with mode 0600. The command then prints `npx wrangler login` (already done), `npx wrangler deploy -c wrangler.local.toml`, and `npx wrangler secret put` lines for `ADMIN_SECRET`, `GROK_BOT_WEBHOOK_URL`, and `GROK_BOT_WEBHOOK_SECRET`.
 
-`cf-init` sets `AUTO_ENROLL_ENVIRONMENT_IDS` to the environment id unless you pass `--no-auto-enroll`. A sync tick then enrolls threads in that environment, so a newly launched thread wakes without `POST /admin/register`. The checked-in `wrangler.toml` leaves the variable empty, which enrolls nothing.
+`cf-init` sets `AUTO_ENROLL_ENVIRONMENT_IDS` to the environment id unless you pass `--no-auto-enroll`. A sync tick then enrolls threads in that environment, so a newly launched thread wakes without `POST /admin/register`. The checked-in `wrangler.toml` leaves the variable empty. A deploy that never opens `/setup` and never receives a `cf-init` enroll list enrolls nothing.
 
 `--deploy` runs `wrangler deploy -c wrangler.local.toml`, then pipes `ADMIN_SECRET`, `GROK_BOT_WEBHOOK_URL`, and `GROK_BOT_WEBHOOK_SECRET` to `wrangler secret put` on stdin. It writes `ADMIN_SECRET` to gitignored `.env.cf-local` with mode 0600, POSTs `/admin/ping` with `{}`, and prints the clickable authorization URL returned by `GET /oauth/start`. Open that URL and approve access. A failed ping still prints the URL and the command exits 1. With `--enable-mcp-proxy`, `.env.cf-local` also receives `MCP_PROXY_SECRET` and that secret is piped the same way. The webhook URL and secret are required for `--deploy`. They are prompted on a terminal, and they must be flags when you also pass `--yes`. `--t3-mcp-url`, `--public-base-url`, and `--environment-id` are the other required values. A complete required set skips optional questions. `--public-base-url` must be `https://`. A trailing slash is removed.
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
+## Manual API Token (CI and headless)
 
-The button imports this repository. You still fill the variables and secrets, then complete `/oauth/start`. It does not run `cf-init` and it does not turn on `AUTO_ENROLL_ENVIRONMENT_IDS` for you.
-
-The sections below are the manual `wrangler.toml` and API Token path. Use them for CI and for a headless machine.
+Use [section 3](#3-manual-deploy-ci-and-headless) when `npx wrangler login` is not available. Edit `[vars]` or pass `-c` with your own config, set the secrets from [section 2](#2-secrets), and deploy with `wrangler deploy`. Set `PUBLIC_BASE_URL` yourself on that path. The browser wizard is what records it for the button deploy.
 
 Optional runtime for the wake bridge. The Node CLI, systemd, launchd, and Docker processes stay on `events/poll`. This Worker prefers SEP-3415 `events/subscribe` and falls back to `events/poll`.
 
@@ -46,11 +62,83 @@ The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every r
 
 The cron in `wrangler.toml` is `*/40 * * * *`. Each run POSTs `/admin/sync` on that object with `Authorization: Bearer <ADMIN_SECRET>`.
 
-Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, and `test/v05.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, call `POST /admin/ping`, finish `GET /oauth/start`, and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
+Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, and `test/v06.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
+
+<a id="browser-setup"></a>
+
+## Browser `/setup`
+
+`/setup` is a same-origin page served by `WakeBridgeDO`. The script creates nodes with `textContent` and `createTextNode`. It does not assign `innerHTML`. The HTML does not include `ADMIN_SECRET`.
+
+### Routes and security
+
+| Route | Behavior |
+| --- | --- |
+| `GET /` | `302` with `Location: /setup` |
+| `GET /setup` | `200` `text/html; charset=utf-8`. Headers below. Signed-in or not, the document is the same shell. `data-admin-configured` is `true` only when `ADMIN_SECRET` is non-empty |
+| `POST /setup/api/login` | Constant-time check of `{ "secret" }` against `ADMIN_SECRET`. Success sets the session cookie |
+| `POST /setup/api/logout` | Clears the cookie. A session is not required |
+| `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, or proxy bearer |
+| `POST /setup/api/t3` | Saves the T3 MCP URL and the watch-all flag. Returns `oauthStartUrl` |
+| `POST /setup/api/webhook` | Saves the receiver. `test: true` also sends `daemon.ping` |
+| `POST /setup/api/proxy` | Saves the proxy switch and deny list. Returns a new bearer once when it generates or rotates one |
+
+Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
+
+`GET /setup` sets:
+
+- `Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+- `X-Content-Type-Options: nosniff`
+- `Cache-Control: no-store`
+- `Referrer-Policy: no-referrer`
+
+Handler responses from `/setup/api/*`, including `200`, `400`, `401`, and `404`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
+
+Each `POST` to `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, and `/setup/api/proxy` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
+
+`POST /setup/api/login` hashes the presented secret and `ADMIN_SECRET` with SHA-256 and compares the digests in constant time. An empty `ADMIN_SECRET`, or a secret that does not match, is `401` `{"error":"unauthorized"}` and sets no cookie. Success is `200` `{"ok":true}` and:
+
+```http
+Set-Cookie: t3_wake_session=<payload>.<signature>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
+```
+
+`<payload>` is base64url JSON `{"purpose":"setup_session","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. The HMAC key is the UTF-8 bytes of `ADMIN_SECRET`. The raw secret is not a cookie field. The cookie lasts 12 hours (43200 seconds). Logout is `200` `{"ok":true}` with the same cookie attributes and `Max-Age=0`.
+
+`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, and `registrationCount`. It omits `webhookUrl`, `webhookSecret`, and the proxy bearer.
+
+`POST /setup/api/t3` is `401` without a session. `t3McpUrl` must be `https` with an empty username and password, or the status is `400` `{"error":"t3McpUrl must be https"}`. `autoEnrollAll` must be a boolean when it is present (`400` otherwise). `environmentId`, when present and not null or `""`, must be a UUID. Success is `200` `{"ok":true,"oauthStartUrl":"/oauth/start"}`. The page then navigates to `/oauth/start`. A checked **Watch all threads** box stores auto-enroll as on. An unchecked box stores it off.
+
+`POST /setup/api/webhook` is `401` without a session. The URL must be `https` with no userinfo. The secret must be a non-empty string when it is sent. The first save needs both. A later save can omit a field it already stored. Without `test: true` the body is `200` `{"ok":true}`. With `test: true` the Worker sends one `daemon.ping` to the saved receiver and returns `200` `{"ok":true,"ping":{"outcome":"accepted"}}` or `200` `{"ok":true,"ping":{"outcome":"failed"}}`. A failed ping stays `200`. The response and the logs omit the webhook URL and the bearer. **Save & Send Test Wake** always sends `test: true`.
+
+`POST /setup/api/proxy` is `401` without a session. `enableMcpProxy` must be a boolean. `denyTools`, when present, must be an array of strings. Names are trimmed, empties dropped, and duplicates removed. `rotateSecret`, when present, must be a boolean. The first time the proxy is enabled with no dedicated bearer, and every `rotateSecret: true`, the Worker generates 32 random bytes as 64 hex characters and returns them once:
+
+```json
+{"ok":true,"generatedSecret":"<64 hex chars>","mcpUrl":"https://<worker>/mcp"}
+```
+
+That `generatedSecret` is the proxy bearer (the setup override that plays the role of `MCP_PROXY_SECRET`). A later save that does not rotate returns `200` `{"ok":true}` and omits `generatedSecret`. `GET /setup/api/state` then reports `mcpProxySecretSet: true` and does not return the secret. The page shows the token once and tells the operator to copy it there.
+
+### Auto-discovery
+
+`PUBLIC_BASE_URL` is recorded from the request origin when all of these are true:
+
+- The request URL is `https`.
+- The hostname does not end with `.internal` or `.example.invalid`.
+- The effective `PUBLIC_BASE_URL` is empty or still a placeholder whose hostname ends with `.example.invalid`.
+
+The checked-in value `https://wake.example.invalid` is a placeholder, so the first real HTTPS origin replaces it. A later request does not replace a base that is already real. `http://` is ignored. An admin or cron request to a host that ends in `.internal` does not set it. Recording runs on a successful `POST /setup/api/login`, on `GET /setup` when the caller is already authorized, on authorized `GET /setup/api/state`, `POST /setup/api/t3`, `POST /setup/api/webhook`, and `POST /setup/api/proxy`, on an authorized `GET /oauth/start`, and on `/admin/*` after the bearer check. Logout does not record it.
+
+`ENVIRONMENT_ID` and `environmentLabel` are discovered inside `syncTick()`, which runs from `/oauth/callback`, from a `GET /oauth/start` that finds an existing T3 session, from `POST /admin/sync`, and from the 40-minute cron. The tick calls `t3_environment_read` only while the effective environment id is empty or `00000000-0000-4000-8000-000000000000`. A real UUID already configured is left alone. A missing tool, an unavailable result, an empty id, or another copy of that placeholder writes nothing. A non-empty label is stored for the setup card. `serverVersion` is not stored.
+
+Watch-all is the default. The setup card checks **Watch all threads** when auto-enroll has not been saved as off. After a real environment id is stored, a sync tick enrolls threads in that environment unless the operator unchecked the box (`autoEnrollAll` saved as off). Enrollment still follows the Node match rules: every non-empty auto-enroll list must match, and a whitelist still excludes threads outside it.
+
+`/oauth/callback` with a matching `state` exchanges the code, clears `auth_status`, runs that sync tick, and returns `200` HTML. The page says `Signed in. You can close this tab.` and includes `<meta http-equiv="refresh" content="1;url=/setup?oauth=ok">` plus `<a href="/setup?oauth=ok">Return to Setup</a>`. A bad or missing `state` is `400` HTML `The sign-in request was rejected.` and does not link to `/setup?oauth=ok`. The callback does not take `ADMIN_SECRET`.
+
+`GET /oauth/start` accepts the setup cookie, `Authorization: Bearer <ADMIN_SECRET>`, or a valid `reauthUrl` token. When a T3 session already exists it runs one sync tick and returns `200` HTML `Already signed in. You can close this tab.` with the same refresh to `/setup?oauth=ok`, `Cache-Control: no-store`, and a **Return to Setup** link. The callback success page does not set `Cache-Control`. A start that still needs consent is `302` to the authorization URL, or `200` `{"authorizationUrl":"..."}` when `Accept` includes `application/json`.
 
 ## 1. Non-secret variables
 
-This is the manual template. The fastest path above writes gitignored `wrangler.local.toml` and does not edit the tracked file. Edit `[vars]` in `wrangler.toml` when you are deploying from CI or a headless machine. Values are strings. Do not put secrets in this file. The checked-in file uses placeholder hosts and a placeholder UUID. Replace them before you deploy.
+This is the manual template. The [CLI path](#cli-path) writes gitignored `wrangler.local.toml` and does not edit the tracked file. The [browser `/setup`](#browser-setup) path does not edit this file either. It stores overrides in the Durable Object and replaces placeholder `PUBLIC_BASE_URL`, `T3_MCP_URL`, `ENVIRONMENT_ID`, and `GROK_BOT_WEBHOOK_URL` values there. Edit `[vars]` in `wrangler.toml` when you are deploying from CI or a headless machine. Values are strings. Do not put secrets in this file. The checked-in file uses placeholder hosts and a placeholder UUID. Replace them before a manual deploy. The button path can leave them in place.
 
 `PUBLIC_BASE_URL` is the HTTPS origin of this Worker, with no path. A trailing slash is removed. Webhook subscribe, OAuth, and `reauthUrl` all use it. An `http://` value cannot start OAuth and cannot select webhook ingress.
 
@@ -104,7 +192,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `WORKFLOW_RUN_IDS` | empty | Optional poll and subscribe filter |
 | `AUTO_ENROLL_PROJECT_IDS` | empty | Opt-in. Empty does not enroll every thread |
 | `AUTO_ENROLL_TITLE_PREFIXES` | empty | Opt-in title prefixes |
-| `AUTO_ENROLL_ENVIRONMENT_IDS` | empty | Opt-in environment ids. Empty enrolls nothing. `cf-init` writes your environment id here unless `--no-auto-enroll` is set |
+| `AUTO_ENROLL_ENVIRONMENT_IDS` | empty | Opt-in environment ids. Empty enrolls nothing on a manual deploy. `cf-init` writes your environment id here unless `--no-auto-enroll` is set. `/setup` watch-all enrolls the discovered id in the Durable Object and does not write this variable |
 | `WEBHOOK_TARGETS` | empty | JSON object of named targets. See below |
 | `WEBHOOK_TARGET_BY_PROJECT` | empty | `projectId=target` pairs, comma-separated |
 | `WEBHOOK_TARGET_BY_ENVIRONMENT` | empty | `environmentId=target` pairs |
@@ -113,7 +201,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 
 Auto-enroll uses the same match rules as the Node daemon. The Worker waits 30 seconds between passes. That gap is not an environment variable.
 
-`AUTO_ENROLL_ENVIRONMENT_IDS` is why a `cf-init` deploy wakes a newly launched thread without `POST /admin/register`. `cf-init` writes that variable to the environment id by default. Pass `--no-auto-enroll` to omit it. The tracked `wrangler.toml` keeps the placeholder empty, so a manual deploy enrolls nothing until you set an id. On each sync the Worker calls `t3_thread_list` when any auto-enroll list is non-empty, and it registers a thread only when every non-empty list matches. An environment id matches exactly. The registration has no run id. A thread that is already registered is left as it is. The first sync runs when `/oauth/callback` finishes, when something POSTs `/admin/sync`, or when the 40-minute cron fires.
+`AUTO_ENROLL_ENVIRONMENT_IDS` is why a `cf-init` deploy wakes a newly launched thread without `POST /admin/register`. `cf-init` writes that variable to the environment id by default. Pass `--no-auto-enroll` to omit it. The tracked `wrangler.toml` keeps the placeholder empty, so a manual deploy enrolls nothing until you set an id. The browser path enrolls without that variable: after `t3_environment_read` stores a real id, watch-all (the `/setup` default) adds that id for the sync tick. On each sync the Worker calls `t3_thread_list` when any auto-enroll list is non-empty, and it registers a thread only when every non-empty list matches. An environment id matches exactly. The registration has no run id. A thread that is already registered is left as it is. The first sync runs when `/oauth/callback` finishes, when an already-signed-in `/oauth/start` runs, when something POSTs `/admin/sync`, or when the 40-minute cron fires.
 
 `INGRESS_MODE` must be `auto`, `webhook`, or `poll`. Any other value throws when the Worker reads its config. `auto` and `webhook` select subscribe when both required event types advertise `webhook` and `PUBLIC_BASE_URL` is `https://`. Otherwise they poll. `poll` always polls.
 
@@ -160,7 +248,7 @@ Your Cloudflare account has to allow a SQLite Durable Object and a cron trigger.
 
 ## 4. First-time OAuth
 
-`GET /oauth/start` needs `Authorization: Bearer <ADMIN_SECRET>` or a valid `reauthUrl` token. `PUBLIC_BASE_URL` must start with `https://`. The OAuth client metadata redirect URI is that origin plus `/oauth/callback`, for example `https://wake.example.invalid/oauth/callback`.
+`GET /oauth/start` needs a valid `t3_wake_session` cookie, `Authorization: Bearer <ADMIN_SECRET>`, or a valid `reauthUrl` token. `PUBLIC_BASE_URL` must start with `https://`. The OAuth client metadata redirect URI is that origin plus `/oauth/callback`, for example `https://wake.example.invalid/oauth/callback`. The browser wizard reaches this route with the setup cookie after **Save & Connect T3**. See [Browser `/setup`](#browser-setup) for the return to `/setup?oauth=ok`.
 
 `Accept: application/json` returns the authorization URL. Any other accept value responds `302` to that URL.
 
@@ -175,9 +263,9 @@ curl -sS \
 {"authorizationUrl":"https://mcp.example.invalid/authorize?..."}
 ```
 
-Open `authorizationUrl` and approve access. The provider redirects the browser to `/oauth/callback`. A matching OAuth `state` finishes the code exchange, clears `auth_status`, runs one sync tick, and returns HTML `Signed in. You can close this tab.` A bad or missing `state` returns HTML `The sign-in request was rejected.` with status 400. The callback does not take `ADMIN_SECRET`.
+Open `authorizationUrl` and approve access. The provider redirects the browser to `/oauth/callback`. A matching OAuth `state` finishes the code exchange, clears `auth_status`, runs one sync tick, and returns HTML `Signed in. You can close this tab.` That page refreshes to `/setup?oauth=ok` after one second and links **Return to Setup**. A bad or missing `state` returns HTML `The sign-in request was rejected.` with status 400 and does not link to `/setup?oauth=ok`. The callback does not take `ADMIN_SECRET`.
 
-A start request that finds an existing session returns HTML `Already signed in. You can close this tab.`
+A start request that finds an existing session runs one sync tick and returns HTML `Already signed in. You can close this tab.` with `Cache-Control: no-store`, the same one-second refresh to `/setup?oauth=ok`, and **Return to Setup**.
 
 ## 5. Admin HTTP API
 
@@ -271,7 +359,7 @@ curl -sS -X POST \
 
 ### POST /admin/ping
 
-Sends one `daemon.ping` wake. `cf-init --deploy` calls this with a body of `{}` after the secrets are stored. The route requires `Authorization: Bearer <ADMIN_SECRET>`. A missing bearer, a wrong bearer, or an empty `ADMIN_SECRET` is `401` `{"error":"unauthorized"}`.
+Sends one `daemon.ping` wake. `cf-init --deploy` calls this with a body of `{}` after the secrets are stored. **Save & Send Test Wake** sends the same body through `POST /setup/api/webhook` with `test: true` and reports `ping.outcome` on that `200` response. This admin route is separate: it requires `Authorization: Bearer <ADMIN_SECRET>`. A missing bearer, a wrong bearer, or an empty `ADMIN_SECRET` is `401` `{"error":"unauthorized"}`.
 
 An empty body, `{}`, a JSON object that omits `target`, and `{"target": null}` use the default webhook. The response `target` is `"default"`. `{"target":"<name>"}` uses that named target.
 

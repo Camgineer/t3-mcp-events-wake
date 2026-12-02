@@ -12,8 +12,10 @@ function runtimeFor(state: CfDurableObjectState, env: CfEnv): WakeBridgeRuntime 
     env,
     fetchImpl: globalThis.fetch.bind(globalThis),
     clock: systemClock,
-    sessionFactory: (provider) => openSdkSession(config, provider, globalThis.fetch.bind(globalThis)),
-    finishAuth: (provider, params) => finishSdkAuth(config, provider, params, globalThis.fetch.bind(globalThis)),
+    sessionFactory: (provider, live) =>
+      openSdkSession(live ?? config, provider, globalThis.fetch.bind(globalThis)),
+    finishAuth: (provider, params, live) =>
+      finishSdkAuth(live ?? config, provider, params, globalThis.fetch.bind(globalThis)),
     scheduleAlarm: (epochMs) => state.storage.setAlarm(epochMs),
   });
 }
