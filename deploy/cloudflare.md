@@ -4,13 +4,15 @@ Optional runtime for the wake bridge. The Node CLI, systemd, launchd, and Docker
 
 Grok Bot MCP still does not expose native MCP Events. This Worker is still the bridge. It does not call a Grok Bot API.
 
+`/mcp` and `/mcp/:target` stay closed until `ENABLE_MCP_PROXY=true`. That optional proxy is [section 8](#8-optional-mcp-proxy-mode-enable_mcp_proxytrue). The default Worker only reads events and POSTs wakes.
+
 `wrangler` is not an npm dependency and there is no `npm` script for it. Run the Wrangler CLI from the repository root so it reads [`wrangler.toml`](../wrangler.toml), or use `npx wrangler`.
 
 The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every request to one Durable Object, `WakeBridgeDO`, named `default`. That object stores OAuth tokens, cursors, registrations, the inbox, the outbox, and the inbound signing secret in SQLite (`new_sqlite_classes`, migration `v1`). `compatibility_date` is `2026-01-15` with `nodejs_compat`. Leave those as they are.
 
 The cron in `wrangler.toml` is `*/40 * * * *`. Each run POSTs `/admin/sync` on that object with `Authorization: Bearer <ADMIN_SECRET>`.
 
-Unit tests build this object in-process against a SQLite shim. They do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, confirm OAuth, a signed delivery or a poll tick, and one wake on your own account.
+Unit tests in `test/v03.test.ts` and `test/v04.test.ts` build this object in-process against a SQLite shim. They do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, confirm OAuth, a signed delivery or a poll tick, and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
 
 ## 1. Non-secret variables
 
@@ -32,6 +34,10 @@ OUTBOX_MAX_ATTEMPTS = "5"
 REAUTH_ALERT_ENABLED = "false"
 RETENTION_DAYS = "30"
 AUTO_UNREGISTER = "false"
+# Optional. "true", "1", or "yes" enables /mcp. Any other value, including "false", leaves those routes at 404.
+ENABLE_MCP_PROXY = "false"
+# Comma-separated tool names removed from tools/list and rejected on tools/call. Empty denies nothing.
+MCP_PROXY_DENY_TOOLS = ""
 ```
 
 URL precedence is `GROK_BOT_WEBHOOK_URL`, then `WEBHOOK_URL`. Secret precedence is `GROK_BOT_WEBHOOK_SECRET`, then `WEBHOOK_SECRET`. The Worker has no filesystem, so `*_SECRET_FILE` and `OAUTH_TOKEN_PATH` are not read. Tokens live in the Durable Object.
@@ -66,6 +72,8 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `WEBHOOK_TARGETS` | empty | JSON object of named targets. See below |
 | `WEBHOOK_TARGET_BY_PROJECT` | empty | `projectId=target` pairs, comma-separated |
 | `WEBHOOK_TARGET_BY_ENVIRONMENT` | empty | `environmentId=target` pairs |
+| `ENABLE_MCP_PROXY` | false | `1`, `true`, or `yes` exposes `/mcp`. Any other string, including `"false"`, leaves `/mcp` and `/mcp/:target` at 404 |
+| `MCP_PROXY_DENY_TOOLS` | empty | Comma-separated tool names. Empty denies nothing. See section 8 |
 
 Auto-enroll uses the same match rules as the Node daemon. The Worker waits 30 seconds between passes. That gap is not an environment variable.
 
@@ -78,11 +86,14 @@ Auto-enroll uses the same match rules as the Node daemon. The Worker waits 30 se
 ```sh
 wrangler secret put ADMIN_SECRET
 wrangler secret put GROK_BOT_WEBHOOK_SECRET
+wrangler secret put MCP_PROXY_SECRET
 ```
 
 Use `WEBHOOK_SECRET` instead of `GROK_BOT_WEBHOOK_SECRET` when the generic alias is the one you want. If both are set, the Grok name wins.
 
 `ADMIN_SECRET` authorizes `/admin/*` and the bearer form of `/oauth/start`. It is also the HMAC key for `reauthUrl`. If it is empty, those routes return 401.
+
+`MCP_PROXY_SECRET` is optional. When the proxy is enabled it is the bearer for `/mcp` and `/mcp/:target`. When that secret is unset, the proxy accepts `ADMIN_SECRET` instead. When both are empty, proxy routes fail closed with 401. Prefer a dedicated `MCP_PROXY_SECRET` so a proxy client is not also an admin client. Details are in section 8.
 
 Named targets use `secretEnv`. An inline `secret` on a target is ignored, and a target whose secret is empty does not send.
 
@@ -149,11 +160,12 @@ curl -sS \
   "outbox": { "pending": 0, "sending": 0, "accepted": 0, "failed": 0 },
   "registrations": [],
   "auth": { "status": "unknown", "httpStatus": null, "at": null },
-  "subscriptions": []
+  "subscriptions": [],
+  "mcpProxyEnabled": false
 }
 ```
 
-`activeIngress` is `idle` until a sync tick, then `webhook` or `poll`. `auth.status` is `ok`, `reauth_required`, or `unknown`. Each subscription row is `eventType`, `id`, `expiresAt`, and `updatedAt`.
+`activeIngress` is `idle` until a sync tick, then `webhook` or `poll`. `auth.status` is `ok`, `reauth_required`, or `unknown`. Each subscription row is `eventType`, `id`, `expiresAt`, and `updatedAt`. `mcpProxyEnabled` is true only when `ENABLE_MCP_PROXY` is `1`, `true`, or `yes`.
 
 ### POST /admin/register
 
@@ -255,6 +267,73 @@ When `PUBLIC_BASE_URL` is `https://` and `ADMIN_SECRET` is non-empty, the body a
 
 The Node `run` command can send the same alert. It never adds `reauthUrl`. Field details are in [recipes/generic-webhook.md](../recipes/generic-webhook.md).
 
-## 8. What the tests do not prove
+## 8. Optional MCP Proxy Mode (`ENABLE_MCP_PROXY=true`)
 
-`npm test` exercises the Worker in-process. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys this Worker or receives a live T3 outbound webhook. A green test run does not show that your account, route, OAuth app, or firewall accepts the handshake. Verify those after `wrangler deploy`.
+Default is off. `ENABLE_MCP_PROXY` must be `1`, `true`, or `yes`. The checked-in value is `"false"`, and an unset variable is the same. Until that flag is on, `/mcp` and every path under `/mcp/` return `404` `{"error":"not found"}`. The Worker does not check the bearer, look up a target, or contact T3.
+
+This mode is separate from the read-only wake sidecar. The sidecar reads MCP Events and POSTs a wake. The proxy sits on the caller's MCP control path and forwards JSON-RPC to `T3_MCP_URL` with the OAuth access token stored in the Durable Object.
+
+### Endpoints
+
+| Route | Auto-registered `webhookTarget` |
+| --- | --- |
+| `https://<worker>/mcp` | null. Wakes for that thread use the default webhook URL and secret |
+| `https://<worker>/mcp/:target` | the `:target` name. The name must be a key in `WEBHOOK_TARGETS` |
+
+`:target` is one path segment matching `^[A-Za-z0-9_-]{1,64}$`, the same rule as a webhook target name. A suffix that fails that pattern, including an extra slash, is `404` `{"error":"not found"}` before the bearer check, because it is not a proxy route.
+
+`GET`, `POST`, and `DELETE` are forwarded. Any other method is `405` `{"error":"method not allowed"}` with `Allow: GET, POST, DELETE`. The query string on the Worker URL is appended to `T3_MCP_URL`.
+
+### Auth
+
+Send `Authorization: Bearer <MCP_PROXY_SECRET>`. When `MCP_PROXY_SECRET` is unset, the proxy uses `ADMIN_SECRET`. When both are empty, every proxy request fails closed with `401` `{"error":"unauthorized"}` and `WWW-Authenticate: Bearer`, including a request that presents a bearer token.
+
+A missing or wrong token is the same `401`. The check runs before named-target lookup, so an unauthenticated probe of `/mcp/<name>` cannot tell whether that name is configured. After a valid bearer, an unknown name that matches the pattern is `404` `{"error":"not found"}`. A configured name with an empty URL or secret still proxies; delivery of a later wake follows the usual unresolved-target rule and does not send.
+
+The proxy drops inbound `Authorization` and `Cookie`, and the other hop-by-hop request headers, then sets `Authorization: Bearer` to the stored T3 OAuth access token. The caller token is not sent upstream. The response drops `Set-Cookie` and those hop-by-hop headers. A decoded JSON or rewritten `tools/list` body also drops `Content-Encoding`. A rewritten body drops `ETag`.
+
+When the Durable Object has no stored access token, the proxy returns `503` `{"error":"upstream_unauthorized","hint":"complete /oauth/start first"}`. That response is sent before any upstream call. Finish [section 4](#4-first-time-oauth) first.
+
+An upstream HTTP `401` or `403` is not forwarded. The Worker cancels that body, records `auth_status=reauth_required` with that status, and returns `502` `{"error":"upstream_reauth_required"}`. The response has no `WWW-Authenticate` header and no upstream body. Recording uses the same path as any other T3 `401` or `403`: when `REAUTH_ALERT_ENABLED` is true and the default webhook URL and secret are set, it POSTs one `daemon.reauth_required` wake. An accepted POST suppresses the next alert for 24 hours. A failed POST does not. With the flag left at its default, status is recorded and no alert is sent. A thrown upstream fetch returns `502` `{"error":"upstream_unavailable"}` and does not record reauth.
+
+Checks run in this order: proxy enabled, bearer, target name, method, stored OAuth token, deny list, then upstream.
+
+### Auto-registration
+
+A successful `POST` `tools/call` for `t3_thread_launch` or `t3_thread_send` can register the thread. Other methods and other tools are forwarded only.
+
+Auto-registration reads both `application/json` and `text/event-stream`. When the upstream response for that watched call is `text/event-stream`, the proxy calls `tee()` and returns one branch to the caller immediately. The other branch is inspected in `waitUntil`. The caller is not buffered on that path. Inspection stops after the first SSE `data:` payload that registers. An `application/json` response is read in full, then parsed.
+
+A result with `isError: true` is skipped. So is a body that does not contain a thread id and an environment id. The thread id comes from `structuredContent`, from JSON embedded in `content[].text`, or from the call arguments. The environment id uses those same places and then falls back to `ENVIRONMENT_ID`. Parse failures are logged as `mcp proxy auto-register skipped` and are not returned to the caller.
+
+A registration that is stored is thread-scoped: `runId` is null, so a later `t3_thread_send` on that thread and a `pr.watch_wake` for it still match. The upsert keeps a stored project id, title, link, or webhook target when the new call omits that field. `:target` sets `webhookTarget` to that name. `/mcp` leaves a stored target as it is. The write clears `retired_thread` for that environment id and thread id, the same clear that `POST /admin/register` performs.
+
+The Worker then arms a Durable Object alarm 500 ms out only when no registration exists yet for that environment and thread, or the thread-scoped (`runId` null) webhook target changed, and one of these is already true: a stored subscription is still live, or the thread is new and `active_ingress` is `poll`. The alarm runs the same sync tick as `/admin/sync`. While webhook ingress is selected, that tick calls `events/subscribe` again and refreshes the live lease. While poll ingress is selected, it runs a poll pass. `POST /admin/register` does not arm this 500 ms alarm. A registration that does not meet the alarm rule waits for the 40-minute cron or for `POST /admin/sync`.
+
+### Policy filtering
+
+`MCP_PROXY_DENY_TOOLS` is a comma-separated list. Names are trimmed and empty pieces are dropped. An empty value denies nothing.
+
+On `tools/list`, each denied name is removed from `result.tools` before the response is returned. That rewrite covers `application/json` and `text/event-stream`. The event-stream filter reads the whole upstream body, rewrites each `data:` JSON payload, and leaves other SSE lines in place. It does not use `tee()`.
+
+On `tools/call`, a denied name is rejected before the Worker contacts T3. The HTTP status is `200`. The body is a JSON-RPC error:
+
+```json
+{"jsonrpc":"2.0","id":0,"error":{"code":-32003,"message":"tool disabled by proxy policy"}}
+```
+
+`id` is the caller id, or `null` when the request has none. A JSON-RPC batch that contains any denied `tools/call` is rejected the same way, as one array, and is not forwarded. Every call in that batch whose id is not null receives `-32003`, including calls that named an allowed tool. The deny check runs only after auth, target lookup, the method check, and the stored-token check. A request with no stored OAuth token is `503` even when the tool is denied.
+
+### Security tradeoffs and operational caveats
+
+The default sidecar stays read-only. It watches events and POSTs a wake. Callers that launch or reply keep their own T3 MCP session. Grok Bot recipes under `recipes/` are still the place that merges or sends follow-up work, and only after a person pastes a recipe and grants that connector the tools.
+
+Proxy mode puts this Worker in the control path. A client that holds the proxy bearer can call the tools the stored T3 OAuth token can call, minus `MCP_PROXY_DENY_TOOLS`. Set a dedicated `MCP_PROXY_SECRET`. Falling back to `ADMIN_SECRET` means that same bearer also authorizes `/admin/*` and can mint `reauthUrl`. Set `MCP_PROXY_DENY_TOOLS` to the exact `tools/list` names of write and merge tools you want this client blocked from. Names must match the tool name, not a description.
+
+Long-running SSE calls such as `t3_thread_wait` stay subject to Cloudflare Workers streaming and idle limits. Prefer the async wake path for a long run. The proxy does not extend those platform limits and does not replace the sidecar.
+
+`npm test` covers this Worker and this proxy in-process: `test/v03.test.ts` for the runtime, `test/v04.test.ts` for the proxy. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys the Worker or completes real T3 OAuth. Smoke-test a live Cloudflare deployment with a real T3 OAuth handshake after `wrangler deploy` before you point a client at `/mcp`.
+
+## 9. What the tests do not prove
+
+`npm test` exercises the Worker in-process. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys this Worker or receives a live T3 outbound webhook. A green test run does not show that your account, route, OAuth app, or firewall accepts the handshake. Verify those after `wrangler deploy`. The proxy checks in section 8 have the same limit: `test/v04.test.ts` is not a live `/mcp` call.

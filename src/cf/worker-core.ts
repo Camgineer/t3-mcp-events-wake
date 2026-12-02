@@ -51,6 +51,7 @@ import {
 import { outboxDelayMs, postWake, type FetchLike } from "../webhook.ts";
 import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
+import { handleMcpProxy, type McpProxyRegistration } from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
 import { SEND_WINDOW_MS, SqlStore, type SubscriptionRow } from "./sql-store.ts";
 
@@ -306,7 +307,7 @@ export class WakeBridgeRuntime {
     return active.some((row) => row.subscriptionId.length > 0 && row.subscriptionId === header);
   }
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, waitUntil?: (promise: Promise<unknown>) => void): Promise<Response> {
     const url = new URL(request.url);
     try {
       if (request.method === "POST" && url.pathname === "/webhook") return await this.webhook(request);
@@ -317,6 +318,10 @@ export class WakeBridgeRuntime {
       if (request.method === "POST" && url.pathname === "/admin/sync") return await this.adminSync(request);
       if (request.method === "GET" && url.pathname === "/oauth/start") return await this.oauthStart(request, url);
       if (request.method === "GET" && url.pathname === "/oauth/callback") return await this.oauthCallback(url);
+      if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+        if (!this.config.enableMcpProxy) return json({ error: "not found" }, 404);
+        return await this.mcpProxy(request, url, waitUntil);
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       if (error instanceof ReauthRequiredError) {
@@ -432,6 +437,7 @@ export class WakeBridgeRuntime {
         expiresAt: row.expiresAt,
         updatedAt: row.updatedAt,
       })),
+      mcpProxyEnabled: this.config.enableMcpProxy,
     });
   }
 
@@ -476,6 +482,70 @@ export class WakeBridgeRuntime {
       this.store.clearRetiredThread(environmentId, threadId);
     });
     return json({ ok: true });
+  }
+
+  private async mcpProxy(
+    request: Request,
+    url: URL,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): Promise<Response> {
+    const accessToken = this.provider(() => undefined).tokens()?.access_token;
+    return handleMcpProxy({
+      request,
+      url,
+      config: this.config,
+      fetchImpl: this.fetchImpl,
+      upstreamAccessToken: typeof accessToken === "string" && accessToken.length > 0 ? accessToken : undefined,
+      onUpstreamReauth: (status) => this.noteReauth(status),
+      onAutoRegister: (registration) => this.autoRegisterFromProxy(registration),
+      ...(waitUntil ? { waitUntil } : {}),
+      log: (line) => this.logLine(line),
+    });
+  }
+
+  // Thread-scoped (runId null) so later t3_thread_send rounds and pr.watch_wake still match.
+  // A near-term alarm refreshes events/subscribe only for a new thread or a changed target
+  // while a webhook subscription is live. adminRegister must not arm that alarm.
+  private async autoRegisterFromProxy(input: McpProxyRegistration): Promise<void> {
+    const rows = this.store
+      .listRegistrations()
+      .filter((row) => row.environmentId === input.environmentId && row.threadId === input.threadId);
+    const existing = rows.find((row) => row.runId === null);
+    const isNewThread = rows.length === 0;
+    const now = iso(this.clock);
+    const base =
+      existing ??
+      emptyRegistration({
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        runId: null,
+        projectId: input.projectId,
+        title: input.title,
+        link: input.link,
+        registeredAt: now,
+      });
+    const next: Registration = {
+      ...base,
+      runId: null,
+      projectId: input.projectId ?? base.projectId,
+      title: input.title ?? base.title,
+      link: input.link ?? base.link,
+      webhookTarget: input.webhookTarget ?? base.webhookTarget,
+    };
+    const targetChanged = existing !== undefined && (existing.webhookTarget ?? null) !== (next.webhookTarget ?? null);
+    this.store.transaction(() => {
+      this.store.upsertRegistration(next);
+      this.store.clearRetiredThread(input.environmentId, input.threadId);
+    });
+    if (!this.scheduleAlarm || (!isNewThread && !targetChanged)) return;
+    const live = this.store.listSubscriptions().some((row) => subscriptionLive(row, this.clock.now()));
+    const activePoll = isNewThread && this.store.getMeta("active_ingress") === "poll";
+    if (!live && !activePoll) return;
+    try {
+      await this.scheduleAlarm(this.clock.now() + 500);
+    } catch {
+      this.logLine("mcp proxy refresh alarm failed");
+    }
   }
 
   private async adminUnregister(request: Request): Promise<Response> {

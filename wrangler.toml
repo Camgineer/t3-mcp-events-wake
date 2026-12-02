@@ -20,6 +20,9 @@ crons = ["*/40 * * * *"]
 #   wrangler secret put ADMIN_SECRET
 #   wrangler secret put GROK_BOT_WEBHOOK_SECRET
 #   wrangler secret put WEBHOOK_SECRET
+# Optional Bearer token for /mcp and /mcp/:target. Falls back to ADMIN_SECRET
+# when unset:
+#   wrangler secret put MCP_PROXY_SECRET
 # Named target secrets belong in their own secret bindings, referenced by
 # WEBHOOK_TARGETS secretEnv, not inlined here.
 
@@ -36,3 +39,7 @@ OUTBOX_MAX_ATTEMPTS = "5"
 REAUTH_ALERT_ENABLED = "false"
 RETENTION_DAYS = "30"
 AUTO_UNREGISTER = "false"
+# Optional. "true", "1", or "yes" enables /mcp. Any other value, including "false", leaves those routes at 404.
+ENABLE_MCP_PROXY = "false"
+# Comma-separated tool names removed from tools/list and rejected on tools/call. Empty denies nothing.
+MCP_PROXY_DENY_TOOLS = ""

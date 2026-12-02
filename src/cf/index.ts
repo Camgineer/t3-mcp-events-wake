@@ -20,13 +20,17 @@ function runtimeFor(state: CfDurableObjectState, env: CfEnv): WakeBridgeRuntime 
 
 export class WakeBridgeDO {
   private readonly runtime: WakeBridgeRuntime;
+  private readonly state: CfDurableObjectState;
 
   constructor(state: CfDurableObjectState, env: CfEnv) {
+    this.state = state;
     this.runtime = runtimeFor(state, env);
   }
 
   fetch(request: Request): Promise<Response> {
-    return this.runtime.fetch(request);
+    return this.runtime.fetch(request, (promise) => {
+      this.state.waitUntil?.(promise);
+    });
   }
 
   alarm(): Promise<void> {
