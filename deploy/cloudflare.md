@@ -1,5 +1,39 @@
 # Cloudflare Workers runtime
 
+## Fastest path (2 minutes, no API Token)
+
+Browser login, then one command. This path does not use a Cloudflare API Token or an Account ID.
+
+1. Log in. Wrangler opens a browser and stores the session. You do not pick token permissions or paste an Account ID.
+
+   ```sh
+   npx wrangler login
+   ```
+
+2. Deploy. On a terminal, omitted required values are prompted. `--yes` and `-y` never prompt. When `--t3-mcp-url`, `--public-base-url`, and `--environment-id` are already set, optional questions are skipped.
+
+   ```sh
+   npm start -- cf-init --deploy
+   ```
+
+   To write the config and read it before deploying:
+
+   ```sh
+   npm start -- cf-init
+   ```
+
+   That writes gitignored `wrangler.local.toml` with mode 0600. The command then prints `npx wrangler login` (already done), `npx wrangler deploy -c wrangler.local.toml`, and `npx wrangler secret put` lines for `ADMIN_SECRET`, `GROK_BOT_WEBHOOK_URL`, and `GROK_BOT_WEBHOOK_SECRET`.
+
+`cf-init` sets `AUTO_ENROLL_ENVIRONMENT_IDS` to the environment id unless you pass `--no-auto-enroll`. A sync tick then enrolls threads in that environment, so a newly launched thread wakes without `POST /admin/register`. The checked-in `wrangler.toml` leaves the variable empty, which enrolls nothing.
+
+`--deploy` runs `wrangler deploy -c wrangler.local.toml`, then pipes `ADMIN_SECRET`, `GROK_BOT_WEBHOOK_URL`, and `GROK_BOT_WEBHOOK_SECRET` to `wrangler secret put` on stdin. It writes `ADMIN_SECRET` to gitignored `.env.cf-local` with mode 0600, POSTs `/admin/ping` with `{}`, and prints the clickable authorization URL returned by `GET /oauth/start`. Open that URL and approve access. A failed ping still prints the URL and the command exits 1. With `--enable-mcp-proxy`, `.env.cf-local` also receives `MCP_PROXY_SECRET` and that secret is piped the same way. The webhook URL and secret are required for `--deploy`. They are prompted on a terminal, and they must be flags when you also pass `--yes`. `--t3-mcp-url`, `--public-base-url`, and `--environment-id` are the other required values. A complete required set skips optional questions. `--public-base-url` must be `https://`. A trailing slash is removed.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
+
+The button imports this repository. You still fill the variables and secrets, then complete `/oauth/start`. It does not run `cf-init` and it does not turn on `AUTO_ENROLL_ENVIRONMENT_IDS` for you.
+
+The sections below are the manual `wrangler.toml` and API Token path. Use them for CI and for a headless machine.
+
 Optional runtime for the wake bridge. The Node CLI, systemd, launchd, and Docker processes stay on `events/poll`. This Worker prefers SEP-3415 `events/subscribe` and falls back to `events/poll`.
 
 Grok Bot MCP still does not expose native MCP Events. This Worker is still the bridge. It does not call a Grok Bot API.
@@ -12,11 +46,11 @@ The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every r
 
 The cron in `wrangler.toml` is `*/40 * * * *`. Each run POSTs `/admin/sync` on that object with `Authorization: Bearer <ADMIN_SECRET>`.
 
-Unit tests in `test/v03.test.ts` and `test/v04.test.ts` build this object in-process against a SQLite shim. They do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, confirm OAuth, a signed delivery or a poll tick, and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
+Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, and `test/v05.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, call `POST /admin/ping`, finish `GET /oauth/start`, and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
 
 ## 1. Non-secret variables
 
-Edit `[vars]` in `wrangler.toml`. Values are strings. Do not put secrets in this file. The checked-in file uses placeholder hosts and a placeholder UUID. Replace them before you deploy.
+This is the manual template. The fastest path above writes gitignored `wrangler.local.toml` and does not edit the tracked file. Edit `[vars]` in `wrangler.toml` when you are deploying from CI or a headless machine. Values are strings. Do not put secrets in this file. The checked-in file uses placeholder hosts and a placeholder UUID. Replace them before you deploy.
 
 `PUBLIC_BASE_URL` is the HTTPS origin of this Worker, with no path. A trailing slash is removed. Webhook subscribe, OAuth, and `reauthUrl` all use it. An `http://` value cannot start OAuth and cannot select webhook ingress.
 
@@ -34,6 +68,8 @@ OUTBOX_MAX_ATTEMPTS = "5"
 REAUTH_ALERT_ENABLED = "false"
 RETENTION_DAYS = "30"
 AUTO_UNREGISTER = "false"
+# Placeholder. `cf-init` sets this to your environment id unless you pass --no-auto-enroll.
+AUTO_ENROLL_ENVIRONMENT_IDS = ""
 # Optional. "true", "1", or "yes" enables /mcp. Any other value, including "false", leaves those routes at 404.
 ENABLE_MCP_PROXY = "false"
 # Comma-separated tool names removed from tools/list and rejected on tools/call. Empty denies nothing.
@@ -68,7 +104,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `WORKFLOW_RUN_IDS` | empty | Optional poll and subscribe filter |
 | `AUTO_ENROLL_PROJECT_IDS` | empty | Opt-in. Empty does not enroll every thread |
 | `AUTO_ENROLL_TITLE_PREFIXES` | empty | Opt-in title prefixes |
-| `AUTO_ENROLL_ENVIRONMENT_IDS` | empty | Opt-in environment ids |
+| `AUTO_ENROLL_ENVIRONMENT_IDS` | empty | Opt-in environment ids. Empty enrolls nothing. `cf-init` writes your environment id here unless `--no-auto-enroll` is set |
 | `WEBHOOK_TARGETS` | empty | JSON object of named targets. See below |
 | `WEBHOOK_TARGET_BY_PROJECT` | empty | `projectId=target` pairs, comma-separated |
 | `WEBHOOK_TARGET_BY_ENVIRONMENT` | empty | `environmentId=target` pairs |
@@ -76,6 +112,8 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `MCP_PROXY_DENY_TOOLS` | empty | Comma-separated tool names. Empty denies nothing. See section 8 |
 
 Auto-enroll uses the same match rules as the Node daemon. The Worker waits 30 seconds between passes. That gap is not an environment variable.
+
+`AUTO_ENROLL_ENVIRONMENT_IDS` is why a `cf-init` deploy wakes a newly launched thread without `POST /admin/register`. `cf-init` writes that variable to the environment id by default. Pass `--no-auto-enroll` to omit it. The tracked `wrangler.toml` keeps the placeholder empty, so a manual deploy enrolls nothing until you set an id. On each sync the Worker calls `t3_thread_list` when any auto-enroll list is non-empty, and it registers a thread only when every non-empty list matches. An environment id matches exactly. The registration has no run id. A thread that is already registered is left as it is. The first sync runs when `/oauth/callback` finishes, when something POSTs `/admin/sync`, or when the 40-minute cron fires.
 
 `INGRESS_MODE` must be `auto`, `webhook`, or `poll`. Any other value throws when the Worker reads its config. `auto` and `webhook` select subscribe when both required event types advertise `webhook` and `PUBLIC_BASE_URL` is `https://`. Otherwise they poll. `poll` always polls.
 
@@ -108,7 +146,9 @@ WEBHOOK_TARGETS = "{\"alerts\":{\"url\":\"https://hooks.example.invalid/alerts\"
 wrangler secret put ALERTS_WEBHOOK_SECRET
 ```
 
-## 3. Deploy
+## 3. Manual deploy (CI and headless)
+
+Use this path when `npx wrangler login` is not available. Create a Cloudflare API Token for Wrangler. Leave **TTL Start Date** blank. A start time plus a timezone offset can leave the token inactive until that clock catches up. Put the token in `CLOUDFLARE_API_TOKEN`. Set `CLOUDFLARE_ACCOUNT_ID` when the token can see more than one account. Edit the tracked `wrangler.toml` `[vars]`, or pass `-c` with your own config, then set the secrets from [section 2](#2-secrets).
 
 ```sh
 wrangler deploy
@@ -116,7 +156,7 @@ wrangler deploy
 
 Set `PUBLIC_BASE_URL` to the HTTPS origin Wrangler prints for this Worker, then deploy again if the first origin differed from the placeholder.
 
-Your Cloudflare account has to allow a SQLite Durable Object and a cron trigger. This repository cannot check that.
+Your Cloudflare account has to allow a SQLite Durable Object and a cron trigger. This repository cannot check that. The manual template leaves `AUTO_ENROLL_ENVIRONMENT_IDS` empty. Set it to the environment id when new threads should wake without `POST /admin/register`.
 
 ## 4. First-time OAuth
 
@@ -228,6 +268,26 @@ curl -sS -X POST \
 ```
 
 `ingress` is `webhook`, `poll`, or `skipped`. `auth` is `ok` or `reauth_required`. HTTP 401 or 403 from T3 records reauth, returns this JSON with status 200, and does not throw. Other failures return `500` `{"error":"internal error"}`. A cron tick whose sync response is not OK throws `sync failed status=<code>`.
+
+### POST /admin/ping
+
+Sends one `daemon.ping` wake. `cf-init --deploy` calls this with a body of `{}` after the secrets are stored. The route requires `Authorization: Bearer <ADMIN_SECRET>`. A missing bearer, a wrong bearer, or an empty `ADMIN_SECRET` is `401` `{"error":"unauthorized"}`.
+
+An empty body, `{}`, a JSON object that omits `target`, and `{"target": null}` use the default webhook. The response `target` is `"default"`. `{"target":"<name>"}` uses that named target.
+
+```sh
+curl -sS -X POST \
+  -H "Authorization: Bearer ${ADMIN_SECRET}" \
+  -H "Content-Type: application/json" \
+  -d '{}' \
+  "https://wake.example.invalid/admin/ping"
+```
+
+`200` `{"ok":true,"target":"...","outcome":"accepted"}` when the receiver returns 200 through 299.
+
+`400` `{"error":"invalid json"}` when the body is not a JSON object, including a body larger than 64 KiB. `400` `{"error":"target must be a string"}` when `target` is present and is not a non-empty string or `null`. `400` `{"error":"webhook target unresolved","target":"..."}` when the name is not configured, or when the default URL or secret is empty. `target` in that body is the name, or `"default"`.
+
+`502` `{"ok":false,"target":"...","outcome":"failed"}` when delivery fails or the outbound POST throws. The response never includes the webhook URL or the bearer secret.
 
 ## 6. Ingress
 

@@ -7,6 +7,7 @@ import { systemClock, type Clock } from "./clock.ts";
 import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "./config.ts";
 import { runDoctor } from "./doctor.ts";
 import type { Registration, ReauthAlertBody } from "./domain.ts";
+import { runCfInit } from "./cf-init.ts";
 import { runInit } from "./init.ts";
 import { acquireInstanceLock } from "./lock.ts";
 import { runCycles } from "./loop.ts";
@@ -27,6 +28,7 @@ type Command =
   | "status"
   | "replay"
   | "init"
+  | "cf-init"
   | "doctor"
   | "service"
   | "help";
@@ -37,12 +39,16 @@ type Parsed = {
   flags: Map<string, string | true>;
 };
 
-function parse(argv: readonly string[]): Parsed {
+export function parse(argv: readonly string[]): Parsed {
   const flags = new Map<string, string | true>();
   const positional: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? "";
     if (token === "--") continue;
+    if (token === "-y") {
+      flags.set("yes", true);
+      continue;
+    }
     if (token.startsWith("--")) {
       const body = token.slice(2);
       const equals = body.indexOf("=");
@@ -50,7 +56,7 @@ function parse(argv: readonly string[]): Parsed {
         flags.set(body.slice(0, equals), body.slice(equals + 1));
       } else {
         const next = argv[index + 1];
-        if (next !== undefined && !next.startsWith("--")) {
+        if (next !== undefined && !next.startsWith("--") && next !== "-y") {
           flags.set(body, next);
           index += 1;
         } else {
@@ -72,6 +78,7 @@ function parse(argv: readonly string[]): Parsed {
     name === "status" ||
     name === "replay" ||
     name === "init" ||
+    name === "cf-init" ||
     name === "doctor" ||
     name === "service"
   ) {
@@ -98,6 +105,7 @@ function helpText(): string {
     "                       --json prints one JSON object and omits raw cursors and secrets",
     "  replay               Re-attempt failed outbox rows. retry-failed is an alias",
     "  init                 Write a .env and print the routine prompt for a preset",
+    "  cf-init              Write wrangler.local.toml and optionally deploy the Worker",
     "  doctor               Check config, token file, lock, store, and MCP readiness",
     "  service              Print, install, or remove a user service unit",
     "",
@@ -126,10 +134,29 @@ function helpText(): string {
     "  --environment-id     Environment UUID",
     "  --auto-enroll-prefix Optional title prefix",
     "  --auto-enroll-project-id Optional project UUID",
+    "  --auto-enroll-environment-id Optional environment UUID",
+    "  --auto-enroll-all    Set AUTO_ENROLL_ENVIRONMENT_IDS to the environment id",
     "  --preset             notify-only, assist, or autopilot. Default notify-only",
     "  --out                Env file path. Default .env in the working directory",
     "  --force              Overwrite an existing env file",
     "  --skip-auth          Do not run OAuth after writing the env file",
+    "  --yes                Do not prompt. -y is the short form",
+    "",
+    "cf-init flags:",
+    "  --t3-mcp-url         T3 MCP URL. Must be https://",
+    "  --public-base-url    Worker origin. Must be https://. A trailing slash is removed",
+    "  --environment-id     Environment UUID",
+    "  --worker-name        Defaults from a workers.dev host, otherwise t3-mcp-events-wake",
+    "  --out                Config path. Default wrangler.local.toml in the working directory",
+    "  --auto-enroll-all    Write AUTO_ENROLL_ENVIRONMENT_IDS. This is the default",
+    "  --no-auto-enroll     Omit AUTO_ENROLL_ENVIRONMENT_IDS",
+    "  --enable-mcp-proxy   Set ENABLE_MCP_PROXY to true",
+    "  --deny-tools         Comma-separated MCP_PROXY_DENY_TOOLS. Default empty",
+    "  --webhook-url        Wake URL. Required with --deploy. Must be https://",
+    "  --webhook-secret     Wake secret. Required with --deploy. Never written to the toml",
+    "  --deploy             Deploy, push secrets on stdin, ping, and print the OAuth URL",
+    "  --force              Overwrite an existing output file",
+    "  --yes                Do not prompt. -y is the short form",
     "",
     "doctor flags:",
     "  --json               Print one JSON object",
@@ -345,6 +372,13 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       flags: parsed.flags,
       cwd,
       env,
+      interactive: process.stdin.isTTY === true,
+    });
+  }
+  if (parsed.command === "cf-init") {
+    return runCfInit({
+      flags: parsed.flags,
+      cwd,
       interactive: process.stdin.isTTY === true,
     });
   }
