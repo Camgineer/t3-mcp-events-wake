@@ -41,6 +41,7 @@ type InitValues = {
   environmentId: string;
   autoEnrollPrefix?: string;
   autoEnrollProjectId?: string;
+  autoEnrollEnvironmentId?: string;
   preset: Preset;
 };
 
@@ -91,6 +92,9 @@ export function formatEnvDocument(values: InitValues): string {
   }
   if (values.autoEnrollProjectId) {
     lines.push(formatEnvAssignment("AUTO_ENROLL_PROJECT_IDS", values.autoEnrollProjectId));
+  }
+  if (values.autoEnrollEnvironmentId) {
+    lines.push(formatEnvAssignment("AUTO_ENROLL_ENVIRONMENT_IDS", values.autoEnrollEnvironmentId));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -156,11 +160,41 @@ function validateValues(values: InitValues): void {
   if (values.autoEnrollProjectId && !isUuid(values.autoEnrollProjectId)) {
     throw new Error("AUTO_ENROLL_PROJECT_IDS must be a UUID");
   }
+  if (values.autoEnrollEnvironmentId && !isUuid(values.autoEnrollEnvironmentId)) {
+    throw new Error("AUTO_ENROLL_ENVIRONMENT_IDS must be a UUID");
+  }
   if (!values.webhookSecret) throw new Error("--webhook-secret is required");
 }
 
+function providedFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  const value = flag(flags, name);
+  if (value === undefined || value === "") return undefined;
+  return value;
+}
+
+function flagEnabled(flags: Map<string, string | true>, name: string): boolean {
+  if (!flags.has(name)) return false;
+  const value = flags.get(name);
+  if (value === true) return true;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "false" && normalized !== "0" && normalized !== "no" && normalized !== "off" && normalized !== "";
+}
+
+function requiredInitFlagsPresent(flags: Map<string, string | true>): boolean {
+  return (
+    providedFlag(flags, "t3-mcp-url") !== undefined &&
+    providedFlag(flags, "webhook-url") !== undefined &&
+    providedFlag(flags, "webhook-secret") !== undefined &&
+    providedFlag(flags, "environment-id") !== undefined
+  );
+}
+
 async function collectValues(input: InitInput): Promise<InitValues> {
-  const canPrompt = input.prompt !== undefined || input.interactive === true;
+  const yes = input.flags.has("yes");
+  // A TTY script that already passed every required flag must not block on optional questions.
+  const skipOptional = yes || requiredInitFlagsPresent(input.flags);
+  const canPrompt = !yes && (input.prompt !== undefined || input.interactive === true);
   const ask = input.prompt ?? readlinePrompt;
   const take = async (
     name: string,
@@ -168,8 +202,9 @@ async function collectValues(input: InitInput): Promise<InitValues> {
     required: boolean,
     fallback?: string,
   ): Promise<string | undefined> => {
-    const provided = flag(input.flags, name);
-    if (provided !== undefined && provided !== "") return provided;
+    const provided = providedFlag(input.flags, name);
+    if (provided !== undefined) return provided;
+    if (!required && skipOptional) return fallback;
     if (!canPrompt) {
       if (required) throw new Error(`--${name} is required`);
       return fallback;
@@ -194,6 +229,10 @@ async function collectValues(input: InitInput): Promise<InitValues> {
   if (!t3McpUrl || !webhookUrl || !webhookSecret || !environmentId || !presetRaw) {
     throw new Error("init is missing required values");
   }
+  let autoEnrollEnvironmentId = providedFlag(input.flags, "auto-enroll-environment-id");
+  if (flagEnabled(input.flags, "auto-enroll-all") && autoEnrollEnvironmentId === undefined) {
+    autoEnrollEnvironmentId = environmentId;
+  }
   return {
     t3McpUrl,
     webhookUrl,
@@ -201,6 +240,7 @@ async function collectValues(input: InitInput): Promise<InitValues> {
     environmentId,
     ...(autoEnrollPrefix ? { autoEnrollPrefix } : {}),
     ...(autoEnrollProjectId ? { autoEnrollProjectId } : {}),
+    ...(autoEnrollEnvironmentId ? { autoEnrollEnvironmentId } : {}),
     preset: presetRaw as Preset,
   };
 }
@@ -221,6 +261,7 @@ function configFromValues(values: InitValues, env: ConfigEnv, cwd: string): Conf
   };
   if (values.autoEnrollPrefix) merged.AUTO_ENROLL_TITLE_PREFIXES = values.autoEnrollPrefix;
   if (values.autoEnrollProjectId) merged.AUTO_ENROLL_PROJECT_IDS = values.autoEnrollProjectId;
+  if (values.autoEnrollEnvironmentId) merged.AUTO_ENROLL_ENVIRONMENT_IDS = values.autoEnrollEnvironmentId;
   return loadConfig(merged, { cwd });
 }
 

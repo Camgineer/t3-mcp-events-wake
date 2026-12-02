@@ -11,6 +11,7 @@ import {
   type PollEventType,
   type PollPage,
   type Registration,
+  type DaemonPingBody,
   type ReauthAlertBody,
   type Wake,
   type Whitelist,
@@ -165,6 +166,25 @@ async function readJson(request: Request): Promise<Record<string, unknown> | und
   }
 }
 
+async function readPingTarget(request: Request): Promise<string | null | Response> {
+  const raw = await request.text();
+  if (raw.length > 65_536) return json({ error: "invalid json" }, 400);
+  if (raw.trim() === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  const record = asRecord(parsed);
+  if (!record) return json({ error: "invalid json" }, 400);
+  if (!Object.prototype.hasOwnProperty.call(record, "target")) return null;
+  const value = record.target;
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length === 0) return json({ error: "target must be a string" }, 400);
+  return value;
+}
+
 function sameRegistration(left: Registration, right: Registration): boolean {
   return left.environmentId === right.environmentId && left.threadId === right.threadId && left.runId === right.runId;
 }
@@ -316,6 +336,7 @@ export class WakeBridgeRuntime {
       if (request.method === "POST" && url.pathname === "/admin/unregister") return await this.adminUnregister(request);
       if (request.method === "POST" && url.pathname === "/admin/replay") return await this.adminReplay(request);
       if (request.method === "POST" && url.pathname === "/admin/sync") return await this.adminSync(request);
+      if (request.method === "POST" && url.pathname === "/admin/ping") return await this.adminPing(request);
       if (request.method === "GET" && url.pathname === "/oauth/start") return await this.oauthStart(request, url);
       if (request.method === "GET" && url.pathname === "/oauth/callback") return await this.oauthCallback(url);
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
@@ -624,6 +645,39 @@ export class WakeBridgeRuntime {
     if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
     const result = await this.syncTick();
     return json({ ok: true, ingress: result.ingress, auth: result.auth });
+  }
+
+  private async adminPing(request: Request): Promise<Response> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const target = await readPingTarget(request);
+    if (target instanceof Response) return target;
+    const label = targetLabel(target);
+    const delivery = resolveCfWebhook(this.config, target);
+    if (!delivery) return json({ error: "webhook target unresolved", target: label }, 400);
+    const body: DaemonPingBody = {
+      schemaVersion: 1,
+      source: "daemon",
+      eventType: "daemon.ping",
+      occurredAt: iso(this.clock),
+      environmentId: this.config.environmentId,
+      untrusted: true,
+    };
+    try {
+      const result = await postWake({
+        url: delivery.url,
+        secret: delivery.secret,
+        body,
+        dedupKey: `ping:${this.clock.now()}`,
+        timeoutMs: this.config.webhookTimeoutMs,
+        fetchImpl: this.fetchImpl,
+        clock: this.clock,
+        log: this.logger(),
+      });
+      if (result.outcome === "accepted") return json({ ok: true, target: label, outcome: "accepted" });
+      return json({ ok: false, target: label, outcome: "failed" }, 502);
+    } catch {
+      return json({ ok: false, target: label, outcome: "failed" }, 502);
+    }
   }
 
   private oauthMetadata(): OAuthClientMetadata {

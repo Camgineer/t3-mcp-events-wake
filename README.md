@@ -2,7 +2,7 @@
 
 # t3-mcp-events-wake
 
-Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only.
+Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake for **Grok Bot Routines, Cursor Automations, or any Bearer JSON webhook receiver**. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only.
 
 The repository is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install from the `repository` URL in `package.json`.
 
@@ -11,9 +11,36 @@ Two layers work together:
 | Layer | Where it runs | What it does |
 | --- | --- | --- |
 | Control plane | Grok Bot, connected to T3 Code MCP | Drives an agent with `t3_thread_launch`, `t3_thread_send`, `t3_thread_wait`, and `t3_thread_read` |
-| Async wake bridge (this repo) | Node on a host, Docker, or Cloudflare Workers. See [Deployment](#deployment) | Reads MCP Events revision `2026-07-28` (`io.modelcontextprotocol/events`) and POSTs a wake to a Grok Bot webhook routine, or to any generic Bearer JSON receiver |
+| Async wake bridge (this repo) | Node on a host, Docker, or Cloudflare Workers. See [Deployment](#deployment) | Reads MCP Events revision `2026-07-28` (`io.modelcontextprotocol/events`) and POSTs a wake to a Grok Bot Routine, a Cursor Automation, or any Bearer JSON webhook receiver |
 
-Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon is the bridge. A wake is a signal to the routine you configured.
+Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon is the bridge. A wake is a signal to the Grok Bot Routine, Cursor Automation, or other Bearer JSON receiver you configured. This repo does not call a Grok Bot API.
+
+## Where to get your Webhook URL & Bearer Secret
+
+Copy both values before `init` or `cf-init`. The bridge sends `Authorization: Bearer <secret>` and treats HTTP 200 through 299 as accepted.
+
+| Receiver | Where to copy the URL and secret |
+| --- | --- |
+| **Cursor Automations** | Open `https://cursor.com/automations`, create an Automation with a Webhook trigger, and copy the Webhook URL and Bearer secret (`Authorization: Bearer <secret>`). |
+| **Grok Bot Routines** | Ask Grok Bot to create a Routine with a Webhook trigger, or open Automations/Routines, and copy the POST URL and secret. |
+| **Any Bearer JSON receiver** | n8n, a Slack or Discord relay, or a custom service. Any `https://` endpoint that accepts `POST` JSON with `Authorization: Bearer <secret>` and returns `2xx`. |
+
+## 2-minute Cloudflare Workers Quick Start
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
+
+The button creates the Worker from this repository. You still fill the environment variables and secrets, then open `/oauth/start` and approve access. Details are in [deploy/cloudflare.md](deploy/cloudflare.md).
+
+The local CLI path needs no Cloudflare API Token and no Account ID:
+
+```sh
+npx wrangler login
+npm start -- cf-init --deploy
+```
+
+`npx wrangler login` is a one-click browser login. `npm start -- cf-init` without `--deploy` only writes gitignored `wrangler.local.toml` (mode 0600) so you can read it before deploying. `cf-init` sets `AUTO_ENROLL_ENVIRONMENT_IDS` to the environment id unless you pass `--no-auto-enroll`, so threads in that environment wake on a later sync without a manual `POST /admin/register`.
+
+On a terminal, omitted values are prompted. `--deploy` asks for the webhook URL and secret when those flags are absent. `--yes` and `-y` never prompt. With `--deploy`, the command runs `wrangler deploy -c wrangler.local.toml`, pipes `ADMIN_SECRET`, `GROK_BOT_WEBHOOK_URL`, and `GROK_BOT_WEBHOOK_SECRET` to `wrangler secret put` on stdin, writes `ADMIN_SECRET` to gitignored `.env.cf-local` with mode 0600, POSTs `/admin/ping`, and prints the clickable authorization URL returned by `GET /oauth/start`. Open that URL and approve access. `--enable-mcp-proxy` also stores `MCP_PROXY_SECRET` in `.env.cf-local`. The full flag list is in [deploy/cloudflare.md](deploy/cloudflare.md).
 
 ## Limitations
 
@@ -108,13 +135,13 @@ When `REAUTH_ALERT_ENABLED` is true, `run` POSTs one `daemon.reauth_required` bo
 
 ## Init, doctor, and service
 
-`init`, `doctor`, and `service` are local operator commands. They do not run inside the Cloudflare Worker. `npm start -- help` prints the same flags.
+`init`, `cf-init`, `doctor`, and `service` are local operator commands. They do not run inside the Cloudflare Worker. `cf-init` is the Workers setup command in the [2-minute quick start](#2-minute-cloudflare-workers-quick-start). `npm start -- help` prints the same flags.
 
 ### init
 
-`init` writes an env file, mode 0600, and prints the routine prompt for one preset. The file contains `T3_MCP_URL`, `GROK_BOT_WEBHOOK_URL`, `GROK_BOT_WEBHOOK_SECRET`, and `ENVIRONMENT_ID`. A non-empty auto-enroll prefix or project id is written too. The command refuses to overwrite an existing file unless `--force` is set.
+`init` writes an env file, mode 0600, and prints the routine prompt for one preset. The file contains `T3_MCP_URL`, `GROK_BOT_WEBHOOK_URL`, `GROK_BOT_WEBHOOK_SECRET`, and `ENVIRONMENT_ID`. A non-empty auto-enroll prefix, project id, or environment id is written too. The command refuses to overwrite an existing file unless `--force` is set. Node `init` does not enroll an environment unless you pass `--auto-enroll-all` or `--auto-enroll-environment-id`. Workers `cf-init` does the opposite: it writes `AUTO_ENROLL_ENVIRONMENT_IDS` unless you pass `--no-auto-enroll`.
 
-When stdin is a terminal and a flag is omitted, `init` prompts for it. When stdin is not a terminal, the required flags must be present and auth is skipped. Auth also runs when stdin is a terminal, unless `--skip-auth` is set. A re-authorization failure exits 2. Any other auth failure exits 1. The preset prompt is printed either way. The closing lines are `next: npm start -- doctor`, `next: npm start -- service install`, and `next: npm start -- run`.
+When stdin is a terminal and a flag is omitted, `init` prompts for it. When stdin is not a terminal, the required flags must be present and auth is skipped. Auth also runs when stdin is a terminal, unless `--skip-auth` is set. `--yes` and `-y` skip every prompt and do not skip auth. A missing required flag then fails before the file is written. When `--t3-mcp-url`, `--webhook-url`, `--webhook-secret`, and `--environment-id` are all set, `init` skips the optional prompts even on a terminal. The preset stays `notify-only` unless `--preset` is set. A re-authorization failure exits 2. Any other auth failure exits 1. The preset prompt is printed either way. The closing lines are `next: npm start -- doctor`, `next: npm start -- service install`, and `next: npm start -- run`.
 
 `--t3-mcp-url` and `--webhook-url` must be `https://`, or `http://localhost`, or `http://127.0.0.1`. `--environment-id` must be a UUID. `--preset` is `notify-only` (the default), `assist`, or `autopilot`. The prompt is the `text` block from `recipes/grok-bot-<preset>.md`, with the environment id filled in. `--auto-enroll-project-id` also fills the project id placeholder.
 
@@ -128,6 +155,19 @@ npm start -- init \
   --skip-auth
 ```
 
+`--yes` with the four required flags skips the optional questions. `--auto-enroll-all` writes `AUTO_ENROLL_ENVIRONMENT_IDS` as that environment id. `--auto-enroll-environment-id` writes a different UUID and wins when both flags are set. `false`, `0`, `no`, and `off` do not turn `--auto-enroll-all` on.
+
+```sh
+npm start -- init \
+  --yes \
+  --t3-mcp-url https://mcp.example.invalid/t3 \
+  --webhook-url https://hooks.example.invalid/routine \
+  --webhook-secret replace-with-secret \
+  --environment-id 00000000-0000-4000-8000-000000000000 \
+  --auto-enroll-all \
+  --skip-auth
+```
+
 | Flag | Role |
 | --- | --- |
 | `--t3-mcp-url` | T3 MCP URL |
@@ -136,10 +176,13 @@ npm start -- init \
 | `--environment-id` | Environment UUID |
 | `--auto-enroll-prefix` | Optional `AUTO_ENROLL_TITLE_PREFIXES` |
 | `--auto-enroll-project-id` | Optional project UUID |
+| `--auto-enroll-environment-id` | Optional environment UUID, stored as `AUTO_ENROLL_ENVIRONMENT_IDS`. Wins over `--auto-enroll-all` |
+| `--auto-enroll-all` | Set `AUTO_ENROLL_ENVIRONMENT_IDS` to `--environment-id`. `false`, `0`, `no`, and `off` leave it unset |
 | `--preset` | `notify-only`, `assist`, or `autopilot`. Default `notify-only` |
 | `--out` | Env file path. Default `.env` in the working directory |
 | `--force` | Overwrite an existing env file |
 | `--skip-auth` | Do not run OAuth after writing the file |
+| `--yes`, `-y` | Do not prompt. Optional prompts are also skipped when every required flag is already set |
 
 ### doctor
 
@@ -342,7 +385,7 @@ The daemon only POSTs. What a bot does with the wake is the routine prompt.
 
 ## Deployment
 
-Four optional runtimes. Pick one. v0.4 adds an optional MCP proxy on the Workers runtime and does not add a fifth process. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
+Four optional runtimes. Pick one. v0.4 adds an optional MCP proxy on the Workers runtime. v0.5 adds `cf-init` for that same Worker. Neither adds a fifth process. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
 
 | Runtime | Where it is defined | Ingress |
 | --- | --- | --- |
@@ -368,9 +411,9 @@ The proxy returns `404` until `ENABLE_MCP_PROXY=true`. Auth, the `401` / `503` /
 
 **Docker and PaaS.** [`Dockerfile`](Dockerfile) is `node:22-slim`. It installs production dependencies, copies `bin/` and `src/`, creates `/app/data` owned by `node` with mode 0700, and runs as `node`. The entrypoint is `node /app/bin/t3-mcp-events-wake.js` and the default command is `run`. [`docker-compose.yml`](docker-compose.yml) mounts `./data:/app/data`, reads `env_file: .env`, and sets `restart: "no"` so exit 2 does not loop. One-off `auth`, `status`, and `register` commands are `docker compose run --rm`. The `auth` callback listens on `127.0.0.1` inside the container. On a Linux Docker engine, `docker compose run --rm --network host -it wake auth` can receive it. Otherwise run `npm start -- auth` on the host against the same `./data` directory.
 
-**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe. `ENABLE_MCP_PROXY` defaults to false. Turn it on only when you want `/mcp` and `/mcp/:target`.
+**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The [2-minute quick start](#2-minute-cloudflare-workers-quick-start) is `npx wrangler login`, then `npm start -- cf-init --deploy`. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe. `ENABLE_MCP_PROXY` defaults to false. Turn it on only when you want `/mcp` and `/mcp/:target`.
 
-**Current status.** v0.2 `init`, `doctor`, and `service`, the v0.3 Workers runtime, and the v0.4 optional MCP proxy are in this tree. The Node runtime remains a long-lived poller. `test/v03.test.ts` and `test/v04.test.ts` exercise the Worker and the proxy in-process. End-to-end deployment onto a live Cloudflare account, a live T3 outbound webhook handshake, and a live T3 OAuth session through `/mcp` are not covered by CI or by those tests. Verify them on your account after `wrangler deploy`.
+**Current status.** v0.2 `init`, `doctor`, and `service`, the v0.3 Workers runtime, the v0.4 optional MCP proxy, and the v0.5 `cf-init` command are in this tree. The Node runtime remains a long-lived poller. `npm test` runs in-process mocks. It does not open a live network connection, and CI does not deploy the Worker or complete T3 OAuth. v0.3 Workers (`events/subscribe`, the Standard Webhooks challenge, and real `thread.run_settled` delivery) and the v0.4 optional `/mcp` proxy (`initialize`, `tools/list` filtering, `-32003` deny, and `t3_environment_read`) have been smoke-tested on a live Cloudflare Workers Free Plan deployment with T3 Code `v0.1.13`. That smoke test is not your account. After you deploy, call `POST /admin/ping` and finish `GET /oauth/start`.
 
 ## Tests
 
@@ -379,7 +422,7 @@ npm test
 npm run typecheck
 ```
 
-`npm test` runs unit tests against a mock MCP Events endpoint and a mock webhook. `test/v03.test.ts` covers the Workers runtime. `test/v04.test.ts` covers the optional MCP proxy. Both use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
+`npm test` runs in-process mocks against a mock MCP Events endpoint and a mock webhook. It does not open a live network connection. `test/v03.test.ts` covers the Workers runtime. `test/v04.test.ts` covers the optional MCP proxy. `test/v05.test.ts` covers `POST /admin/ping`, the `init` enroll flags, and `cf-init`. The Worker tests use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
 
 ## Security
 

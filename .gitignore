@@ -3,6 +3,8 @@ data/
 .env
 .env.*
 !.env.example
+wrangler.local.toml
+*.local.toml
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal
