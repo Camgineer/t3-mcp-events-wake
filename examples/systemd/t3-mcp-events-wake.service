@@ -1,3 +1,15 @@
+# Placeholder unit. Replace User, every path, and EnvironmentFile before use.
+# Do not commit a filled-in unit.
+#
+# systemd is the supervisor to use when this daemon sits on the Linux host that
+# runs T3 Code. A co-located process can read REGISTRY_PATH. A cloud Grok Bot
+# Routine cannot. See README.md and recipes/.
+#
+# Exit status 2 means re-authorization is required. RestartPreventExitStatus=2
+# keeps Restart=on-failure from looping on that status. Run auth, then start
+# the unit again. One-off commands use the same binary, for example:
+#   node /opt/t3-mcp-events-wake/bin/t3-mcp-events-wake.js status --json
+
 [Unit]
 Description=T3 MCP events wake daemon
 After=network-online.target

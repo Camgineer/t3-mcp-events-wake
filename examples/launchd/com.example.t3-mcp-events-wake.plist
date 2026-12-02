@@ -23,7 +23,7 @@
     <key>ENVIRONMENT_ID</key>
     <string>00000000-0000-4000-8000-000000000000</string>
   </dict>
-  <!-- Exit status 2 means re-authorization is required. KeepAlive is false so that status does not restart in a loop. -->
+  <!-- macOS example. Prefer examples/systemd when the daemon can run on the Linux host that runs T3 Code. Replace every path, URL, and secret. KeepAlive is false so exit status 2 (re-authorization required) does not restart in a loop. RunAtLoad is false so the operator starts the agent after auth. -->
   <key>KeepAlive</key>
   <false/>
   <key>RunAtLoad</key>

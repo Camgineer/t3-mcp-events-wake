@@ -182,6 +182,11 @@ test("successful auth bookkeeping and a successful connect clear reauth state", 
       webhookTargetByEnvironment: {},
       enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
       autoUnregister: false,
+      autoEnrollIntervalMs: 30_000,
+      outboxMaxAttempts: 5,
+      startupReconnectMaxAttempts: 5,
+      reauthAlertEnabled: false,
+      retentionDays: 30,
     };
     const session: EventsSession = {
       async assertReady() {

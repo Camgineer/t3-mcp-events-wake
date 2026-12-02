@@ -1,57 +1,98 @@
 import type { Clock } from "./clock.ts";
-import type { WebhookBody } from "./domain.ts";
+import type { DaemonPingBody, ReauthAlertBody, WebhookBody } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { openRequestSignal } from "./request-signal.ts";
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 15_000;
+const RETRY_AFTER_CAP_MS = 30_000;
+const OUTBOX_BACKOFF_MS = [5_000, 30_000, 120_000, 600_000] as const;
 
-function retryable(status: number): boolean {
-  return status >= 500 && status <= 599;
+export type PostWakeBody = WebhookBody | ReauthAlertBody | DaemonPingBody;
+
+export type PostWakeResult =
+  | { outcome: "accepted" }
+  | { outcome: "failed"; retryable: boolean; retryAfterMs?: number; error: string };
+
+function retryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function retryAfterMs(response: Response): number | undefined {
+  const raw = response.headers.get("retry-after");
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.min(Math.round(seconds * 1000), RETRY_AFTER_CAP_MS);
+}
+
+export function outboxDelayMs(previousAttempts: number, hintedMs?: number): number {
+  const index = Math.min(Math.max(0, previousAttempts), OUTBOX_BACKOFF_MS.length - 1);
+  const base = OUTBOX_BACKOFF_MS[index] ?? OUTBOX_BACKOFF_MS[OUTBOX_BACKOFF_MS.length - 1] ?? 600_000;
+  if (hintedMs === undefined) return base;
+  return Math.max(base, hintedMs);
 }
 
 export async function postWake(input: {
   url: string;
   secret: string;
-  body: WebhookBody;
+  body: PostWakeBody;
   fetchImpl: FetchLike;
   clock: Clock;
   log: Logger;
+  dedupKey?: string;
   retryDelayMs?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<"accepted" | "failed"> {
+}): Promise<PostWakeResult> {
   const payload = JSON.stringify(input.body);
   const timeoutMs = input.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
-  let attempt = 0;
-  while (attempt < 2) {
-    attempt += 1;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    authorization: `Bearer ${input.secret}`,
+  };
+  if (input.dedupKey !== undefined && input.dedupKey.length > 0) {
+    headers["Idempotency-Key"] = input.dedupKey;
+  }
+  let last: PostWakeResult = { outcome: "failed", retryable: true, error: "network error" };
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
     const opened = openRequestSignal(timeoutMs, input.signal);
+    let pauseMs: number | undefined;
     try {
       const response = await input.fetchImpl(input.url, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${input.secret}`,
-        },
+        headers,
         body: payload,
         signal: opened.signal,
       });
-      if (response.status === 200) {
+      if (response.status >= 200 && response.status < 300) {
         input.log.log(`webhook accepted status=${response.status}`);
-        return "accepted";
+        return { outcome: "accepted" };
       }
       input.log.log(`webhook status=${response.status} attempt=${attempt}`);
-      if (!retryable(response.status) || attempt === 2) return "failed";
+      const hinted = retryAfterMs(response);
+      const canRetry = retryableStatus(response.status);
+      last = {
+        outcome: "failed",
+        retryable: canRetry,
+        ...(hinted !== undefined ? { retryAfterMs: hinted } : {}),
+        error: `http ${response.status}`,
+      };
+      if (!canRetry || attempt === 2) return last;
+      pauseMs = hinted ?? input.retryDelayMs ?? 200;
     } catch (error) {
       if (input.signal?.aborted) throw error;
       input.log.log(`webhook network error attempt=${attempt}`);
-      if (attempt === 2) return "failed";
+      last = { outcome: "failed", retryable: true, error: "network error" };
+      if (attempt === 2) return last;
+      pauseMs = input.retryDelayMs ?? 200;
     } finally {
       opened.close();
     }
-    await input.clock.sleep(input.retryDelayMs ?? 200, input.signal);
+    if (pauseMs !== undefined) await input.clock.sleep(pauseMs, input.signal);
   }
-  return "failed";
+  return last;
 }

@@ -9,7 +9,15 @@ import {
   type Registration,
   type Wake,
 } from "./domain.ts";
-import { activityAfter, isNoticeClass, type Activity } from "./notice.ts";
+import { isNoticeClass } from "./notice.ts";
+import {
+  emptyRegistration,
+  nextRegistration,
+  readActivity,
+  runningRegistration,
+} from "./registration-state.ts";
+
+export { emptyRegistration, nextRegistration, runningRegistration, readActivity };
 
 type Row = Record<string, unknown>;
 
@@ -20,12 +28,21 @@ export type OutboxRow = {
   dedupKey: string;
   bodyJson: string;
   webhookTarget: string | null;
+  attempts: number;
 };
 
 export type OutboxCounts = {
   pending: number;
+  sending: number;
   accepted: number;
   failed: number;
+};
+
+export type RetiredThread = {
+  environmentId: string;
+  threadId: string;
+  retiredRunId: string | null;
+  retiredAt: string;
 };
 
 export type CursorView = {
@@ -85,7 +102,15 @@ export class Store {
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        webhook_target TEXT
+        webhook_target TEXT,
+        next_attempt_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS retired_thread (
+        environment_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        retired_run_id TEXT,
+        retired_at TEXT NOT NULL,
+        PRIMARY KEY (environment_id, thread_id)
       );
       CREATE TABLE IF NOT EXISTS send_log (
         id INTEGER PRIMARY KEY,
@@ -128,6 +153,7 @@ export class Store {
     );
     this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
+    this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
   }
 
   private ensureColumn(table: string, name: string, ddl: string): void {
@@ -196,7 +222,17 @@ export class Store {
 
   clearAuthStatus(): void {
     this.setMeta("auth_status", "ok");
-    this.db.prepare("DELETE FROM meta WHERE key IN ('auth_error_status', 'auth_error_at')").run();
+    this.db
+      .prepare("DELETE FROM meta WHERE key IN ('auth_error_status', 'auth_error_at', 'reauth_alert_sent_at')")
+      .run();
+  }
+
+  reauthAlertSentAt(): string | null {
+    return this.getMeta("reauth_alert_sent_at");
+  }
+
+  markReauthAlertSent(at: string): void {
+    this.setMeta("reauth_alert_sent_at", at);
   }
 
   authView(): { status: string; httpStatus: string | null; at: string | null } {
@@ -289,16 +325,50 @@ export class Store {
   pendingOutbox(limit: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        "SELECT id, dedup_key, body_json, webhook_target FROM outbox WHERE state = 'pending' ORDER BY id LIMIT ?",
+        `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
+         WHERE state = 'pending' ORDER BY id LIMIT ?`,
       )
       .all(limit) as Row[];
     return rows.map((row) => this.outboxFromRow(row));
   }
 
+  claimPendingOutbox(limit: number, nowIso: string, leaseMs = 300_000): OutboxRow[] {
+    const lease = leaseMs > 0 ? leaseMs : 300_000;
+    const parsedNow = Date.parse(nowIso);
+    const leaseBefore = Number.isNaN(parsedNow) ? nowIso : new Date(parsedNow - lease).toISOString();
+    return this.transaction(() => {
+      const due = this.db
+        .prepare(
+          `SELECT id FROM outbox
+           WHERE (state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+              OR (state = 'sending' AND updated_at <= ?)
+           ORDER BY id
+           LIMIT ?`,
+        )
+        .all(nowIso, leaseBefore, limit) as Row[];
+      const ids = due.map((row) => numberValue(row, "id")).filter((id) => id > 0);
+      if (ids.length === 0) return [];
+      const claim = this.db.prepare("UPDATE outbox SET state = 'sending', updated_at = ? WHERE id = ?");
+      for (const id of ids) claim.run(nowIso, id);
+      const placeholders = ids.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
+           WHERE id IN (${placeholders}) ORDER BY id`,
+        )
+        .all(...ids) as Row[];
+      return rows.map((row) => this.outboxFromRow(row));
+    });
+  }
+
+  releaseOutbox(id: number): void {
+    this.db.prepare("UPDATE outbox SET state = 'pending' WHERE id = ? AND state = 'sending'").run(id);
+  }
+
   failedOutbox(limit: number, id?: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, dedup_key, body_json, webhook_target FROM outbox
+        `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
          WHERE state = 'failed' AND (? IS NULL OR id = ?)
          ORDER BY id LIMIT ?`,
       )
@@ -312,6 +382,7 @@ export class Store {
       dedupKey: text(row, "dedup_key") ?? "",
       bodyJson: text(row, "body_json") ?? "{}",
       webhookTarget: text(row, "webhook_target"),
+      attempts: numberValue(row, "attempts"),
     };
   }
 
@@ -322,9 +393,21 @@ export class Store {
   markOutbox(id: number, state: "accepted" | "failed", now: string, lastError: string | null): void {
     this.db
       .prepare(
-        "UPDATE outbox SET state = ?, attempts = attempts + 1, updated_at = ?, last_error = ? WHERE id = ?",
+        `UPDATE outbox
+         SET state = ?, attempts = attempts + 1, updated_at = ?, last_error = ?, next_attempt_at = NULL
+         WHERE id = ?`,
       )
       .run(state, now, lastError, id);
+  }
+
+  rescheduleOutbox(id: number, now: string, nextAttemptAt: string, lastError: string): void {
+    this.db
+      .prepare(
+        `UPDATE outbox
+         SET state = 'pending', attempts = attempts + 1, updated_at = ?, next_attempt_at = ?, last_error = ?
+         WHERE id = ?`,
+      )
+      .run(now, nextAttemptAt, lastError, id);
   }
 
   countSendsSince(epochMs: number): number {
@@ -343,14 +426,66 @@ export class Store {
     const rows = this.db
       .prepare("SELECT state, COUNT(*) AS n FROM outbox GROUP BY state")
       .all() as Row[];
-    const counts = { pending: 0, accepted: 0, failed: 0 };
+    const counts = { pending: 0, sending: 0, accepted: 0, failed: 0 };
     for (const row of rows) {
       const state = text(row, "state");
-      if (state === "pending" || state === "accepted" || state === "failed") {
+      if (state === "pending" || state === "sending" || state === "accepted" || state === "failed") {
         counts[state] = numberValue(row, "n");
       }
     }
     return counts;
+  }
+
+  pruneHistory(beforeIso: string): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM inbox WHERE dedup_key IN (
+             SELECT dedup_key FROM outbox WHERE state = 'accepted' AND updated_at < ?
+           )`,
+        )
+        .run(beforeIso);
+      this.db.prepare("DELETE FROM outbox WHERE state = 'accepted' AND updated_at < ?").run(beforeIso);
+    });
+  }
+
+  recordRetiredThread(
+    environmentId: string,
+    threadId: string,
+    retiredRunId: string | null,
+    retiredAt: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO retired_thread (environment_id, thread_id, retired_run_id, retired_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(environment_id, thread_id) DO UPDATE SET
+           retired_run_id = excluded.retired_run_id,
+           retired_at = excluded.retired_at`,
+      )
+      .run(environmentId, threadId, retiredRunId, retiredAt);
+  }
+
+  getRetiredThread(environmentId: string, threadId: string): RetiredThread | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT environment_id, thread_id, retired_run_id, retired_at
+         FROM retired_thread WHERE environment_id = ? AND thread_id = ?`,
+      )
+      .get(environmentId, threadId) as Row | undefined;
+    if (!row) return undefined;
+    return {
+      environmentId: text(row, "environment_id") ?? environmentId,
+      threadId: text(row, "thread_id") ?? threadId,
+      retiredRunId: text(row, "retired_run_id"),
+      retiredAt: text(row, "retired_at") ?? "",
+    };
+  }
+
+  clearRetiredThread(environmentId: string, threadId: string): void {
+    this.db
+      .prepare("DELETE FROM retired_thread WHERE environment_id = ? AND thread_id = ?")
+      .run(environmentId, threadId);
   }
 
   upsertRegistration(registration: Registration): void {
@@ -456,86 +591,4 @@ export class Store {
   }
 }
 
-export function emptyRegistration(input: {
-  environmentId: string;
-  threadId: string;
-  runId: string | null;
-  projectId: string | null;
-  title: string | null;
-  link: string | null;
-  registeredAt: string;
-}): Registration {
-  return {
-    ...input,
-    chatId: null,
-    conversationId: null,
-    sessionId: null,
-    replyTo: null,
-    webhookTarget: null,
-    prWatchEnded: false,
-    settledRunId: null,
-    lastEventType: null,
-    lastEventId: null,
-    lastKnownStatus: "unknown",
-    lastOutcome: null,
-    lastNoticeClass: null,
-    snapshotted: false,
-  };
-}
 
-export function readActivity(stored: string): Activity {
-  if (stored === "settled") return "turn_ended";
-  if (stored === "running" || stored === "needs_input" || stored === "turn_ended" || stored === "unknown") {
-    return stored;
-  }
-  return "unknown";
-}
-
-export function nextRegistration(
-  registration: Registration,
-  wake: Wake,
-  view?: { projectId: string | null; title: string | null; link: string | null },
-): Registration {
-  const lastOutcome = wake.body.eventType === "thread.run_settled" ? wake.body.outcome : registration.lastOutcome;
-  let settledRunId = registration.settledRunId;
-  let prWatchEnded = registration.prWatchEnded;
-  if (wake.body.eventType === "thread.run_settled") {
-    if (settledRunId !== wake.body.runId) prWatchEnded = false;
-    settledRunId = wake.body.runId;
-  } else if (wake.body.eventType === "thread.needs_input") {
-    settledRunId = null;
-  } else if (wake.body.eventType === "pr.watch_wake" && wake.body.watchEnded) {
-    prWatchEnded = true;
-  }
-  return {
-    ...registration,
-    projectId: view?.projectId ?? wake.body.projectId ?? registration.projectId,
-    title: view?.title ?? registration.title,
-    link: view?.link ?? registration.link,
-    lastEventType: wake.body.eventType,
-    lastEventId: wake.body.eventId,
-    lastKnownStatus: activityAfter(registration.lastKnownStatus, wake.body.notice),
-    lastOutcome,
-    lastNoticeClass: wake.body.notice.class,
-    snapshotted: true,
-    settledRunId,
-    prWatchEnded,
-  };
-}
-
-export function runningRegistration(registration: Registration, view: {
-  projectId: string | null;
-  title: string | null;
-  link: string | null;
-}): Registration {
-  return {
-    ...registration,
-    projectId: view.projectId ?? registration.projectId,
-    title: view.title ?? registration.title,
-    link: view.link ?? registration.link,
-    lastKnownStatus:
-      registration.lastKnownStatus === "unknown" ? "running" : registration.lastKnownStatus,
-    snapshotted: true,
-    settledRunId: null,
-  };
-}

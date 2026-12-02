@@ -1,0 +1,36 @@
+# Single-service example. The image entrypoint is the CLI. The default command is `run`.
+#
+# restart is "no" on purpose. Exit status 2 means the MCP server returned HTTP 401
+# or 403 and the process stored auth_status=reauth_required. A policy of always,
+# unless-stopped, or on-failure would start the container again and loop on that
+# status. Re-authorize, then start the service. The systemd unit uses
+# RestartPreventExitStatus=2 for the same reason.
+#
+# One-off commands replace `run`:
+#   docker compose run --rm wake status
+#   docker compose run --rm wake status --json
+#   docker compose run --rm wake register --thread-id 00000000-0000-4000-8000-000000000000
+#   docker compose run --rm wake unregister --thread-id 00000000-0000-4000-8000-000000000000
+#   docker compose run --rm wake replay --dry-run
+#
+# `auth` listens on 127.0.0.1 inside the container. Publishing 8787 does not
+# deliver the browser callback to that address. On a Linux Docker engine, share
+# the host network namespace and allocate a terminal:
+#   docker compose run --rm --network host -it wake auth
+# Elsewhere, run `npm start -- auth` on the host with this same ./data directory,
+# then start the service. The container reads the token file from the mount.
+#
+# The process runs as node (uid 1000 in the official node image). Create ./data
+# and make it writable by that user before the first start. A root-owned bind
+# mount cannot store the SQLite file or the lock. WORKDIR is /app, so the
+# defaults ./data/wake.sqlite, ./data/registry.json, and ./data/oauth-tokens.json
+# land on this volume. env_file injects variables into the process environment.
+# The process does not read a .env file by itself.
+
+services:
+  wake:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    restart: "no"

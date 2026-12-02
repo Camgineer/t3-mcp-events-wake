@@ -87,6 +87,29 @@ export type WakeRouting = {
   conversationId?: string;
   sessionId?: string;
   replyTo?: string;
+  title?: string;
+  link?: string;
+};
+
+export type ReauthAlertBody = {
+  schemaVersion: 1;
+  source: "daemon";
+  eventType: "daemon.reauth_required";
+  occurredAt: string;
+  environmentId: string;
+  httpStatus: 401 | 403;
+  hint: string;
+  untrusted: true;
+  reauthUrl?: string;
+};
+
+export type DaemonPingBody = {
+  schemaVersion: 1;
+  source: "daemon";
+  eventType: "daemon.ping";
+  occurredAt: string;
+  environmentId: string;
+  untrusted: true;
 };
 
 export type WebhookBody = (RunSettledBody | NeedsInputBody | WatchBody) & WakeRouting;
@@ -423,6 +446,7 @@ export type ThreadListItem = {
   projectId: string | null;
   title: string | null;
   link: string | null;
+  latestRunId: string | null;
 };
 
 export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): ThreadListItem[] {
@@ -447,6 +471,7 @@ export function parseThreadList(raw: unknown, fallbackEnvironmentId: string): Th
       projectId: asString(thread.projectId),
       title: asString(thread.title),
       link: asString(thread.link),
+      latestRunId: asString(thread.latestRunId),
     });
   }
   return items;

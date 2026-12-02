@@ -35,6 +35,11 @@ export type Config = {
   webhookTargetByEnvironment: Record<string, string>;
   enrollment: EnrollmentRules;
   autoUnregister: boolean;
+  autoEnrollIntervalMs: number;
+  outboxMaxAttempts: number;
+  startupReconnectMaxAttempts: number;
+  reauthAlertEnabled: boolean;
+  retentionDays: number;
 };
 
 export type ConfigEnv = Record<string, string | undefined>;
@@ -82,6 +87,14 @@ function positiveInteger(value: string | undefined, fallback: number): number {
   return parsed;
 }
 
+function nonNegativeInteger(value: string | undefined, fallback: number): number {
+  const parsed = integer(value, fallback);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`expected a non-negative integer, received ${parsed}`);
+  }
+  return parsed;
+}
+
 type FileConfig = {
   t3McpUrl?: string;
   oauthTokenPath?: string;
@@ -113,6 +126,11 @@ type FileConfig = {
   autoEnrollTitlePrefixes?: unknown;
   autoEnrollEnvironmentIds?: unknown;
   autoUnregister?: boolean;
+  autoEnrollIntervalMs?: number;
+  outboxMaxAttempts?: number;
+  startupReconnectMaxAttempts?: number;
+  reauthAlertEnabled?: boolean;
+  retentionDays?: number;
 };
 
 const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -237,16 +255,7 @@ function firstString(
 export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
   const cwd = options?.cwd ?? process.cwd();
   const file = readFileConfig(cwd, env.CONFIG_PATH);
-  const webhookFromEnv = env.GROK_BOT_WEBHOOK_SECRET;
-  const secretFile = secretFilePath(env.GROK_BOT_WEBHOOK_SECRET_FILE ?? file.webhookSecretFile);
-  let webhookSecret = "";
-  if (webhookFromEnv !== undefined && webhookFromEnv !== "") {
-    webhookSecret = webhookFromEnv;
-  } else if (secretFile) {
-    webhookSecret = readSecretFile(cwd, secretFile);
-  } else if (file.webhookSecret) {
-    webhookSecret = file.webhookSecret;
-  }
+  const webhookSecret = readWebhookSecret(cwd, env, file);
   const environmentFromFile = file.whitelistEnvironmentIds ?? [];
   const threadsFromFile = file.whitelistThreadIds ?? [];
   const runsFromFile = file.whitelistRunIds ?? [];
@@ -271,7 +280,7 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
       `http://127.0.0.1:${integer(env.OAUTH_CALLBACK_PORT, file.oauthCallbackPort ?? 8787)}/callback`,
     ),
     oauthTimeoutMs: integer(env.OAUTH_TIMEOUT_MS, file.oauthTimeoutMs ?? 600_000),
-    webhookUrl: firstString(env.GROK_BOT_WEBHOOK_URL, file.webhookUrl, ""),
+    webhookUrl: pickString([env.GROK_BOT_WEBHOOK_URL, env.WEBHOOK_URL, file.webhookUrl], ""),
     webhookSecret,
     databasePath: resolvePath(
       cwd,
@@ -332,7 +341,42 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
     },
     autoUnregister:
       env.AUTO_UNREGISTER !== undefined ? flag(env.AUTO_UNREGISTER) : file.autoUnregister === true,
+    autoEnrollIntervalMs: nonNegativeInteger(
+      env.AUTO_ENROLL_INTERVAL_MS,
+      file.autoEnrollIntervalMs ?? 30_000,
+    ),
+    outboxMaxAttempts: positiveInteger(env.OUTBOX_MAX_ATTEMPTS, file.outboxMaxAttempts ?? 5),
+    startupReconnectMaxAttempts: nonNegativeInteger(
+      env.STARTUP_RECONNECT_MAX_ATTEMPTS,
+      file.startupReconnectMaxAttempts ?? 5,
+    ),
+    reauthAlertEnabled:
+      env.REAUTH_ALERT_ENABLED !== undefined
+        ? flag(env.REAUTH_ALERT_ENABLED)
+        : file.reauthAlertEnabled === true,
+    retentionDays: nonNegativeInteger(env.RETENTION_DAYS, file.retentionDays ?? 30),
   };
+}
+
+function pickString(values: Array<string | undefined>, fallback: string): string {
+  for (const value of values) {
+    if (value !== undefined && value !== "") return value;
+  }
+  return fallback;
+}
+
+function readWebhookSecret(cwd: string, env: ConfigEnv, file: FileConfig): string {
+  if (env.GROK_BOT_WEBHOOK_SECRET !== undefined && env.GROK_BOT_WEBHOOK_SECRET !== "") {
+    return env.GROK_BOT_WEBHOOK_SECRET;
+  }
+  const grokFile = secretFilePath(env.GROK_BOT_WEBHOOK_SECRET_FILE);
+  if (grokFile) return readSecretFile(cwd, grokFile);
+  if (env.WEBHOOK_SECRET !== undefined && env.WEBHOOK_SECRET !== "") return env.WEBHOOK_SECRET;
+  const aliasFile = secretFilePath(env.WEBHOOK_SECRET_FILE);
+  if (aliasFile) return readSecretFile(cwd, aliasFile);
+  const configFile = secretFilePath(file.webhookSecretFile);
+  if (configFile) return readSecretFile(cwd, configFile);
+  return file.webhookSecret ?? "";
 }
 
 export function assertAuthConfig(config: Config): void {

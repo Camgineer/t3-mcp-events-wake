@@ -1,0 +1,19 @@
+# Keep git metadata, dependencies, local state, and secrets out of the build context.
+.git
+node_modules
+data
+.env
+.env.*
+config.json
+registry.json
+webhook-secret
+*tokens*.json
+*.sqlite*
+*.db*
+*.log
+*.tmp
+*.tar.gz
+test
+coverage
+dist
+.github

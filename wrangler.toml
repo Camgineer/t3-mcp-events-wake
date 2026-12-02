@@ -1,0 +1,38 @@
+name = "t3-mcp-events-wake"
+main = "src/cf/index.ts"
+compatibility_date = "2026-01-15"
+compatibility_flags = ["nodejs_compat"]
+
+[durable_objects]
+bindings = [
+  { name = "WAKE_BRIDGE", class_name = "WakeBridgeDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WakeBridgeDO"]
+
+[triggers]
+crons = ["*/40 * * * *"]
+
+# Placeholder vars only. Do not put real secrets in this file.
+# Set secrets out of band:
+#   wrangler secret put ADMIN_SECRET
+#   wrangler secret put GROK_BOT_WEBHOOK_SECRET
+#   wrangler secret put WEBHOOK_SECRET
+# Named target secrets belong in their own secret bindings, referenced by
+# WEBHOOK_TARGETS secretEnv, not inlined here.
+
+[vars]
+T3_MCP_URL = "https://mcp.example.invalid/t3"
+PUBLIC_BASE_URL = "https://wake.example.invalid"
+ENVIRONMENT_ID = "00000000-0000-4000-8000-000000000000"
+GROK_BOT_WEBHOOK_URL = "https://hooks.example.invalid/routine"
+INGRESS_MODE = "auto"
+SUBSCRIPTION_TTL_MS = "3600000"
+POLL_INTERVAL_MS = "3000"
+MAX_SENDS_PER_HOUR = "60"
+OUTBOX_MAX_ATTEMPTS = "5"
+REAUTH_ALERT_ENABLED = "false"
+RETENTION_DAYS = "30"
+AUTO_UNREGISTER = "false"

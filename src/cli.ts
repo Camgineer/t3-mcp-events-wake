@@ -1,21 +1,39 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { noteAuth, REAUTH_HINT } from "./auth-state.ts";
-import { systemClock } from "./clock.ts";
+import { systemClock, type Clock } from "./clock.ts";
 import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "./config.ts";
-import { emptyRegistration } from "./store.ts";
+import { runDoctor } from "./doctor.ts";
+import type { Registration, ReauthAlertBody } from "./domain.ts";
+import { runInit } from "./init.ts";
+import { acquireInstanceLock } from "./lock.ts";
 import { runCycles } from "./loop.ts";
 import { replayFailed } from "./replay.ts";
 import { writeRegistry } from "./registry.ts";
-import { createLogger } from "./redact.ts";
-import { ReauthRequiredError } from "./session.ts";
+import { createLogger, type Logger } from "./redact.ts";
+import { runService, type ServiceAction } from "./service.ts";
+import { ReauthRequiredError, TransientError } from "./session.ts";
 import { connectInteractive } from "./sdk-session.ts";
-import { Store } from "./store.ts";
+import { emptyRegistration, Store } from "./store.ts";
+import { postWake } from "./webhook.ts";
 
-type Command = "auth" | "register" | "unregister" | "run" | "status" | "replay" | "help";
+type Command =
+  | "auth"
+  | "register"
+  | "unregister"
+  | "run"
+  | "status"
+  | "replay"
+  | "init"
+  | "doctor"
+  | "service"
+  | "help";
 
 type Parsed = {
   command: Command;
+  args: string[];
   flags: Map<string, string | true>;
 };
 
@@ -44,18 +62,22 @@ function parse(argv: readonly string[]): Parsed {
     }
   }
   const name = positional[0] ?? "run";
-  if (name === "help" || flags.has("help")) return { command: "help", flags };
+  const args = positional.slice(1);
+  if (name === "help" || flags.has("help")) return { command: "help", args, flags };
   if (
     name === "auth" ||
     name === "register" ||
     name === "unregister" ||
     name === "run" ||
     name === "status" ||
-    name === "replay"
+    name === "replay" ||
+    name === "init" ||
+    name === "doctor" ||
+    name === "service"
   ) {
-    return { command: name, flags };
+    return { command: name, args, flags };
   }
-  if (name === "retry-failed") return { command: "replay", flags };
+  if (name === "retry-failed") return { command: "replay", args, flags };
   throw new Error(`unknown command ${name}`);
 }
 
@@ -73,7 +95,11 @@ function helpText(): string {
     "  unregister           Remove a thread or run from the local registry",
     "  run                  Poll MCP Events and POST wakes",
     "  status               Show cursor age, last poll, outbox counts, and auth state",
+    "                       --json prints one JSON object and omits raw cursors and secrets",
     "  replay               Re-attempt failed outbox rows. retry-failed is an alias",
+    "  init                 Write a .env and print the routine prompt for a preset",
+    "  doctor               Check config, token file, lock, store, and MCP readiness",
+    "  service              Print, install, or remove a user service unit",
     "",
     "register and unregister flags:",
     "  --environment-id     Environment id. Defaults to ENVIRONMENT_ID",
@@ -92,7 +118,44 @@ function helpText(): string {
     "  --id                 Re-attempt one failed outbox id",
     "  --limit              Maximum failed rows. Default 20",
     "  --dry-run            Print matching rows and do not POST",
+    "",
+    "init flags:",
+    "  --t3-mcp-url         T3 MCP URL. https, or http on localhost or 127.0.0.1",
+    "  --webhook-url        Webhook URL. https, or http on localhost or 127.0.0.1",
+    "  --webhook-secret     Webhook bearer secret. Written to the env file only",
+    "  --environment-id     Environment UUID",
+    "  --auto-enroll-prefix Optional title prefix",
+    "  --auto-enroll-project-id Optional project UUID",
+    "  --preset             notify-only, assist, or autopilot. Default notify-only",
+    "  --out                Env file path. Default .env in the working directory",
+    "  --force              Overwrite an existing env file",
+    "  --skip-auth          Do not run OAuth after writing the env file",
+    "",
+    "doctor flags:",
+    "  --json               Print one JSON object",
+    "  --offline            Skip the MCP network probe",
+    "  --ping               POST daemon.ping to the default webhook",
+    "",
+    "service subcommands:",
+    "  service print        Render the unit or plist",
+    "  service install      Write the unit or plist and print the activation command",
+    "  service uninstall    Remove the unit or plist",
+    "",
+    "service flags:",
+    "  --platform           linux or darwin. Default is this operating system",
+    "  --env-file           Env file path. Default .env in the working directory",
+    "  --dir                Service directory. Tests should pass a temporary directory",
+    "  --dry-run            Print the target path and rendered text",
+    "  --apply              Run systemctl --user or launchctl",
   ].join("\n");
+}
+
+function serviceAction(args: readonly string[]): ServiceAction {
+  const action = args[0];
+  if (args.length > 1 || (action !== "print" && action !== "install" && action !== "uninstall")) {
+    throw new Error("service requires print, install, or uninstall");
+  }
+  return action;
 }
 
 function openStore(config: Config): Store {
@@ -157,6 +220,104 @@ function positiveFlag(flags: Map<string, string | true>, name: string, fallback:
   return parsed;
 }
 
+const STARTUP_RECONNECT_MAX_DELAY_MS = 30_000;
+const REAUTH_ALERT_WINDOW_MS = 86_400_000;
+
+export async function connectWithStartupRetry<T>(input: {
+  interactive: boolean;
+  maxAttempts: number;
+  signal?: AbortSignal;
+  clock: Clock;
+  log: Logger;
+  connect: () => Promise<T>;
+}): Promise<T> {
+  let delay = 1_000;
+  let retries = 0;
+  for (;;) {
+    if (input.signal?.aborted) {
+      throw input.signal.reason instanceof Error
+        ? input.signal.reason
+        : new DOMException("aborted", "AbortError");
+    }
+    try {
+      return await input.connect();
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      if (input.interactive || !(error instanceof TransientError)) throw error;
+      if (retries >= input.maxAttempts) throw error;
+      retries += 1;
+      input.log.log(`startup reconnect attempt=${retries} delayMs=${delay}`);
+      await input.clock.sleep(delay, input.signal);
+      delay = Math.min(delay * 2, STARTUP_RECONNECT_MAX_DELAY_MS);
+    }
+  }
+}
+
+function publicRegistration(row: Registration) {
+  return {
+    environmentId: row.environmentId,
+    threadId: row.threadId,
+    runId: row.runId,
+    projectId: row.projectId,
+    title: row.title,
+    link: row.link,
+    chatId: row.chatId,
+    conversationId: row.conversationId,
+    sessionId: row.sessionId,
+    replyTo: row.replyTo,
+    webhookTarget: row.webhookTarget,
+    registeredAt: row.registeredAt,
+    lastEventType: row.lastEventType,
+    lastKnownStatus: row.lastKnownStatus,
+    lastOutcome: row.lastOutcome,
+    lastNoticeClass: row.lastNoticeClass,
+  };
+}
+
+async function maybeSendReauthAlert(
+  config: Config,
+  store: Store,
+  log: Logger,
+  status: 401 | 403,
+  at: string,
+): Promise<void> {
+  if (!config.reauthAlertEnabled) return;
+  const previous = store.reauthAlertSentAt();
+  if (previous !== null) {
+    const then = Date.parse(previous);
+    if (!Number.isNaN(then) && Date.parse(at) - then < REAUTH_ALERT_WINDOW_MS) return;
+  }
+  const body: ReauthAlertBody = {
+    schemaVersion: 1,
+    source: "daemon",
+    eventType: "daemon.reauth_required",
+    occurredAt: at,
+    environmentId: config.environmentId,
+    httpStatus: status,
+    hint: REAUTH_HINT,
+    untrusted: true,
+  };
+  try {
+    const result = await postWake({
+      url: config.webhookUrl,
+      secret: config.webhookSecret,
+      body,
+      dedupKey: `reauth:${config.environmentId}`,
+      fetchImpl: globalThis.fetch,
+      clock: systemClock,
+      log,
+      timeoutMs: config.webhookTimeoutMs,
+    });
+    if (result.outcome === "accepted") {
+      store.markReauthAlertSent(at);
+    } else {
+      log.log("reauth alert failed");
+    }
+  } catch {
+    log.log("reauth alert failed");
+  }
+}
+
 function printAuthStatus(store: Store): void {
   const auth = store.authView();
   if (auth.status === "reauth_required") {
@@ -179,7 +340,35 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
     process.stdout.write(`${helpText()}\n`);
     return 0;
   }
+  if (parsed.command === "init") {
+    return runInit({
+      flags: parsed.flags,
+      cwd,
+      env,
+      interactive: process.stdin.isTTY === true,
+    });
+  }
+  if (parsed.command === "service") {
+    return runService({
+      action: serviceAction(parsed.args),
+      cwd,
+      env,
+      platform: flag(parsed.flags, "platform"),
+      envFile: flag(parsed.flags, "env-file"),
+      dir: flag(parsed.flags, "dir"),
+      dryRun: parsed.flags.has("dry-run"),
+      apply: parsed.flags.has("apply"),
+    });
+  }
   const config = loadConfig(env, { cwd });
+  if (parsed.command === "doctor") {
+    return runDoctor({
+      config,
+      offline: parsed.flags.has("offline"),
+      ping: parsed.flags.has("ping"),
+      json: parsed.flags.has("json"),
+    });
+  }
   if (parsed.command === "auth") assertAuthConfig(config);
   if (parsed.command === "run" || parsed.command === "replay") assertRuntimeConfig(config);
   const log = createLogger(redactionSecrets(config));
@@ -189,6 +378,24 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       if (parsed.command === "status") {
         const now = Date.now();
         const cursors = store.cursorViews();
+        if (parsed.flags.has("json")) {
+          const body = {
+            cursors: cursors.map((cursor) => {
+              const updated = cursor.updatedAt ? Date.parse(cursor.updatedAt) : Number.NaN;
+              return {
+                eventType: cursor.eventType,
+                present: cursor.cursor !== null,
+                ageMs: Number.isNaN(updated) ? null : now - updated,
+              };
+            }),
+            lastPollAt: store.lastPollAt(),
+            outbox: store.counts(),
+            registrations: store.listRegistrations().map(publicRegistration),
+            auth: store.authView(),
+          };
+          process.stdout.write(`${JSON.stringify(body)}\n`);
+          return 0;
+        }
         if (cursors.length === 0) process.stdout.write("cursor none\n");
         for (const cursor of cursors) {
           const updated = cursor.updatedAt ? Date.parse(cursor.updatedAt) : Number.NaN;
@@ -225,6 +432,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
           replyTo: target.replyTo,
           webhookTarget: target.webhookTarget,
         });
+        store.clearRetiredThread(target.environmentId, target.threadId);
       } else {
         const removed = store.removeRegistration(target.environmentId, target.threadId, target.runId);
         if (!removed) {
@@ -303,19 +511,31 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       store.close();
     }
   }
-  const store = openStore(config);
+  const lockPath = `${config.databasePath}.lock`;
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const held = acquireInstanceLock(lockPath);
   const stop = new AbortController();
   const removeStopHandlers = installStopHandlers(() => stop.abort());
+  let store: Store | undefined;
   let session: Awaited<ReturnType<typeof connectInteractive>> | undefined;
   try {
-    session = await connectInteractive(
-      config,
+    store = openStore(config);
+    session = await connectWithStartupRetry({
+      interactive,
+      maxAttempts: config.startupReconnectMaxAttempts,
+      signal: stop.signal,
+      clock: systemClock,
       log,
-      (url) => {
-        process.stdout.write(`${url.toString()}\n`);
-      },
-      { interactive, signal: stop.signal },
-    );
+      connect: () =>
+        connectInteractive(
+          config,
+          log,
+          (url) => {
+            process.stdout.write(`${url.toString()}\n`);
+          },
+          { interactive, signal: stop.signal },
+        ),
+    });
     await runCycles({
       config,
       session,
@@ -337,9 +557,11 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
     return 0;
   } catch (error) {
     if (stop.signal.aborted) return 0;
-    if (error instanceof ReauthRequiredError) {
-      noteAuth(store, { kind: "reauth", status: error.status, at: new Date().toISOString() });
+    if (error instanceof ReauthRequiredError && store) {
+      const at = new Date().toISOString();
+      noteAuth(store, { kind: "reauth", status: error.status, at });
       logReauth(log, error.status);
+      await maybeSendReauthAlert(config, store, log, error.status, at);
       return 2;
     }
     const message = error instanceof Error ? error.message : "run failed";
@@ -348,7 +570,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
   } finally {
     removeStopHandlers();
     await session?.close().catch(() => undefined);
-    store.close();
+    store?.close();
+    held.release();
   }
 }
 

@@ -207,6 +207,11 @@ async function withFixture(
       webhookTargetByEnvironment: {},
       enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
       autoUnregister: false,
+      autoEnrollIntervalMs: 30_000,
+      outboxMaxAttempts: 5,
+      startupReconnectMaxAttempts: 5,
+      reauthAlertEnabled: false,
+      retentionDays: 30,
       ...options?.config,
     };
     store = new Store(config.databasePath);
@@ -506,6 +511,8 @@ test("first start uses cursor null and wakes an already settled run", async () =
         kind: null,
         untrusted: true,
         notice: { class: "coding_round_incomplete" },
+        title: "fixture",
+        link: "https://example.invalid/threads/fixture",
       });
       assert.equal(ctx.hits[0]?.authorization === `Bearer ${SECRET}`, true);
       assert.equal(JSON.stringify(ctx.hits).includes("evt_history"), false);
@@ -1389,7 +1396,7 @@ test("mcp and webhook timeouts abort the request", async () => {
     retryDelayMs: 0,
     timeoutMs: 15_000,
   });
-  assert.equal(result, "accepted");
+  assert.equal(result.outcome, "accepted");
   assert.equal(posts, 2);
 });
 
