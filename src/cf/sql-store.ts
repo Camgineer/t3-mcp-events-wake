@@ -43,6 +43,40 @@ export type SubscriptionRow = {
   updatedAt: string;
 };
 
+export type SetupOverrides = {
+  t3McpUrl?: string;
+  publicBaseUrl?: string;
+  environmentId?: string;
+  environmentLabel?: string;
+  webhookUrl?: string;
+  webhookSecret?: string;
+  autoEnrollAll?: "true" | "false";
+  enableMcpProxy?: boolean;
+  mcpProxySecret?: string;
+  mcpProxyDenyTools?: string[];
+};
+
+const SETUP_T3_MCP_URL = "setup:t3_mcp_url";
+const SETUP_PUBLIC_BASE_URL = "setup:public_base_url";
+const SETUP_ENVIRONMENT_ID = "setup:environment_id";
+const SETUP_ENVIRONMENT_LABEL = "setup:environment_label";
+const SETUP_WEBHOOK_URL = "setup:webhook_url";
+const SETUP_WEBHOOK_SECRET = "setup:webhook_secret";
+const SETUP_AUTO_ENROLL_ALL = "setup:auto_enroll_all";
+const SETUP_ENABLE_MCP_PROXY = "setup:enable_mcp_proxy";
+const SETUP_MCP_PROXY_SECRET = "setup:mcp_proxy_secret";
+const SETUP_MCP_PROXY_DENY_TOOLS = "setup:mcp_proxy_deny_tools";
+
+function parseDenyTools(raw: string): string[] | undefined {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -627,5 +661,51 @@ export class SqlStore {
 
   deleteKv(key: string): void {
     this.run("DELETE FROM oauth_kv WHERE key = ?", key);
+  }
+
+  getSetupOverrides(): SetupOverrides {
+    const result: SetupOverrides = {};
+    const t3McpUrl = this.getMeta(SETUP_T3_MCP_URL);
+    if (t3McpUrl !== null) result.t3McpUrl = t3McpUrl;
+    const publicBaseUrl = this.getMeta(SETUP_PUBLIC_BASE_URL);
+    if (publicBaseUrl !== null) result.publicBaseUrl = publicBaseUrl;
+    const environmentId = this.getMeta(SETUP_ENVIRONMENT_ID);
+    if (environmentId !== null) result.environmentId = environmentId;
+    const environmentLabel = this.getMeta(SETUP_ENVIRONMENT_LABEL);
+    if (environmentLabel !== null) result.environmentLabel = environmentLabel;
+    const webhookUrl = this.getMeta(SETUP_WEBHOOK_URL);
+    if (webhookUrl !== null) result.webhookUrl = webhookUrl;
+    const webhookSecret = this.getMeta(SETUP_WEBHOOK_SECRET);
+    if (webhookSecret !== null) result.webhookSecret = webhookSecret;
+    const autoEnrollAll = this.getMeta(SETUP_AUTO_ENROLL_ALL);
+    if (autoEnrollAll === "true" || autoEnrollAll === "false") result.autoEnrollAll = autoEnrollAll;
+    const enableMcpProxy = this.getMeta(SETUP_ENABLE_MCP_PROXY);
+    if (enableMcpProxy === "true") result.enableMcpProxy = true;
+    else if (enableMcpProxy === "false") result.enableMcpProxy = false;
+    const mcpProxySecret = this.getMeta(SETUP_MCP_PROXY_SECRET);
+    if (mcpProxySecret !== null) result.mcpProxySecret = mcpProxySecret;
+    const denyRaw = this.getMeta(SETUP_MCP_PROXY_DENY_TOOLS);
+    if (denyRaw !== null) {
+      const denyTools = parseDenyTools(denyRaw);
+      if (denyTools) result.mcpProxyDenyTools = denyTools;
+    }
+    return result;
+  }
+
+  setSetupOverrides(patch: SetupOverrides): void {
+    if (patch.t3McpUrl !== undefined) this.setMeta(SETUP_T3_MCP_URL, patch.t3McpUrl);
+    if (patch.publicBaseUrl !== undefined) this.setMeta(SETUP_PUBLIC_BASE_URL, patch.publicBaseUrl);
+    if (patch.environmentId !== undefined) this.setMeta(SETUP_ENVIRONMENT_ID, patch.environmentId);
+    if (patch.environmentLabel !== undefined) this.setMeta(SETUP_ENVIRONMENT_LABEL, patch.environmentLabel);
+    if (patch.webhookUrl !== undefined) this.setMeta(SETUP_WEBHOOK_URL, patch.webhookUrl);
+    if (patch.webhookSecret !== undefined) this.setMeta(SETUP_WEBHOOK_SECRET, patch.webhookSecret);
+    if (patch.autoEnrollAll !== undefined) this.setMeta(SETUP_AUTO_ENROLL_ALL, patch.autoEnrollAll);
+    if (patch.enableMcpProxy !== undefined) {
+      this.setMeta(SETUP_ENABLE_MCP_PROXY, patch.enableMcpProxy ? "true" : "false");
+    }
+    if (patch.mcpProxySecret !== undefined) this.setMeta(SETUP_MCP_PROXY_SECRET, patch.mcpProxySecret);
+    if (patch.mcpProxyDenyTools !== undefined) {
+      this.setMeta(SETUP_MCP_PROXY_DENY_TOOLS, JSON.stringify(patch.mcpProxyDenyTools));
+    }
   }
 }

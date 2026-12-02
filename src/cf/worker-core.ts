@@ -54,8 +54,14 @@ import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } fr
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
 import { handleMcpProxy, type McpProxyRegistration } from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
-import { SEND_WINDOW_MS, SqlStore, type SubscriptionRow } from "./sql-store.ts";
+import { renderSetupHtml } from "./setup-ui.ts";
+import { SEND_WINDOW_MS, SqlStore, type SetupOverrides, type SubscriptionRow } from "./sql-store.ts";
 
+const PLACEHOLDER_ENVIRONMENT_ID = "00000000-0000-4000-8000-000000000000";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const SETUP_COOKIE_NAME = "t3_wake_session";
+export const SETUP_SESSION_PURPOSE = "setup_session";
+export const SETUP_SESSION_TTL_SEC = 43_200;
 const REAUTH_ALERT_WINDOW_MS = 86_400_000;
 const OUTBOX_LEASE_MS = 300_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
@@ -81,12 +87,22 @@ export type BridgeSession = {
   }): Promise<
     { available: false } | { available: true; threads: Parameters<typeof enrollmentMatches>[1][] }
   >;
+  readEnvironment?: () => Promise<{
+    available: boolean;
+    environmentId?: string;
+    label?: string;
+    serverVersion?: string;
+  }>;
   close(): Promise<void>;
 };
 
-export type SessionFactory = (provider: OAuthClientProvider) => Promise<BridgeSession>;
+export type SessionFactory = (provider: OAuthClientProvider, config?: CfConfig) => Promise<BridgeSession>;
 
-export type FinishAuth = (provider: OAuthClientProvider, params: URLSearchParams) => Promise<void>;
+export type FinishAuth = (
+  provider: OAuthClientProvider,
+  params: URLSearchParams,
+  config?: CfConfig,
+) => Promise<void>;
 
 export type SyncResult = {
   ingress: "webhook" | "poll" | "skipped";
@@ -111,11 +127,83 @@ type ReplayItem = {
   action: "dry-run" | "accepted" | "failed" | "unresolved";
 };
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+function json(body: unknown, status = 200, extra?: HeadersInit): Response {
+  const headers = new Headers(extra);
+  headers.set("content-type", "application/json; charset=utf-8");
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+export function isPlaceholderUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (trimmed.length === 0) return true;
+  try {
+    return new URL(trimmed).hostname.endsWith(".example.invalid");
+  } catch {
+    return false;
+  }
+}
+
+export function isPlaceholderUuid(id: string): boolean {
+  const trimmed = id.trim();
+  if (trimmed.length === 0) return true;
+  return trimmed.toLowerCase() === PLACEHOLDER_ENVIRONMENT_ID;
+}
+
+function stripPlaceholderUrl(value: string): string {
+  return isPlaceholderUrl(value) ? "" : value;
+}
+
+function stripPlaceholderUuid(value: string): string {
+  return isPlaceholderUuid(value) ? "" : value;
+}
+
+function present(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  return value;
+}
+
+function isHttpsNoUserinfo(value: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
+}
+
+function randomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+function setupCookie(token: string, maxAge: number): string {
+  return `${SETUP_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+}
+
+function clearSetupCookie(): string {
+  return `${SETUP_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
+}
+
+function readCookie(request: Request, name: string): string | undefined {
+  const header = request.headers.get("cookie");
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq) !== name) continue;
+    const raw = trimmed.slice(eq + 1);
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return undefined;
 }
 
 function html(message: string, status = 200): Response {
@@ -283,7 +371,12 @@ export class WakeBridgeRuntime {
 
   private logLine(line: string): void {
     const signing = this.store.getSigningSecret();
-    const secrets = signing ? [...this.redactions, signing] : this.redactions;
+    const saved = this.store.getSetupOverrides();
+    const secrets = [...this.redactions];
+    for (const value of [saved.webhookUrl, saved.webhookSecret, saved.mcpProxySecret]) {
+      if (value && value.length >= 4) secrets.push(value);
+    }
+    if (signing) secrets.push(signing);
     this.sink.log(redact(line, secrets));
   }
 
@@ -296,13 +389,13 @@ export class WakeBridgeRuntime {
       registrationTarget: registration.webhookTarget,
       projectId: projectId ?? registration.projectId,
       environmentId: registration.environmentId,
-      byProject: this.config.webhookTargetByProject,
-      byEnvironment: this.config.webhookTargetByEnvironment,
+      byProject: this.live().webhookTargetByProject,
+      byEnvironment: this.live().webhookTargetByEnvironment,
     });
   }
 
   private retireIfDone(registration: Registration, watch: PollSelection["watch"], retiredAt: string): void {
-    if (!shouldAutoUnregister({ enabled: this.config.autoUnregister, registration, watch })) return;
+    if (!shouldAutoUnregister({ enabled: this.live().autoUnregister, registration, watch })) return;
     this.store.removeRegistration(registration.environmentId, registration.threadId, registration.runId);
     this.store.recordRetiredThread(
       registration.environmentId,
@@ -330,6 +423,13 @@ export class WakeBridgeRuntime {
   async fetch(request: Request, waitUntil?: (promise: Promise<unknown>) => void): Promise<Response> {
     const url = new URL(request.url);
     try {
+      if (request.method === "GET" && url.pathname === "/") {
+        return new Response(null, { status: 302, headers: { location: "/setup" } });
+      }
+      if (request.method === "GET" && url.pathname === "/setup") return await this.setupPage(request, url);
+      if (url.pathname === "/setup/api" || url.pathname.startsWith("/setup/api/")) {
+        return await this.setupApi(request, url);
+      }
       if (request.method === "POST" && url.pathname === "/webhook") return await this.webhook(request);
       if (request.method === "GET" && url.pathname === "/admin/status") return await this.adminStatus(request);
       if (request.method === "POST" && url.pathname === "/admin/register") return await this.adminRegister(request);
@@ -340,7 +440,7 @@ export class WakeBridgeRuntime {
       if (request.method === "GET" && url.pathname === "/oauth/start") return await this.oauthStart(request, url);
       if (request.method === "GET" && url.pathname === "/oauth/callback") return await this.oauthCallback(url);
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
-        if (!this.config.enableMcpProxy) return json({ error: "not found" }, 404);
+        if (!this.live().enableMcpProxy) return json({ error: "not found" }, 404);
         return await this.mcpProxy(request, url, waitUntil);
       }
       return json({ error: "not found" }, 404);
@@ -354,11 +454,67 @@ export class WakeBridgeRuntime {
     }
   }
 
+  effectiveConfig(): CfConfig {
+    const base = this.config;
+    const saved = this.store.getSetupOverrides();
+    const t3McpUrl = present(saved.t3McpUrl) ?? stripPlaceholderUrl(base.t3McpUrl);
+    const publicBaseUrl = present(saved.publicBaseUrl) ?? stripPlaceholderUrl(base.publicBaseUrl);
+    const environmentId = present(saved.environmentId) ?? stripPlaceholderUuid(base.environmentId);
+    const webhookUrl = present(saved.webhookUrl) ?? stripPlaceholderUrl(base.webhookUrl);
+    const webhookSecret = present(saved.webhookSecret) ?? base.webhookSecret;
+    const enableMcpProxy = saved.enableMcpProxy ?? base.enableMcpProxy;
+    const mcpProxySecret = present(saved.mcpProxySecret) ?? base.mcpProxySecret;
+    const mcpProxyDenyTools = saved.mcpProxyDenyTools ?? base.mcpProxyDenyTools;
+    const environmentIds = [...base.enrollment.environmentIds];
+    const savedEnvironment = present(saved.environmentId);
+    const savedEnvironmentValid = savedEnvironment !== undefined && !isPlaceholderUuid(savedEnvironment);
+    const shouldEnroll = saved.autoEnrollAll !== "false" && (savedEnvironmentValid || saved.autoEnrollAll === "true");
+    const candidate = savedEnvironmentValid && savedEnvironment ? savedEnvironment : environmentId;
+    if (shouldEnroll && candidate.length > 0 && !isPlaceholderUuid(candidate) && !environmentIds.includes(candidate)) {
+      environmentIds.push(candidate);
+    }
+    return {
+      ...base,
+      t3McpUrl,
+      publicBaseUrl,
+      environmentId,
+      webhookUrl,
+      webhookSecret,
+      enableMcpProxy,
+      mcpProxySecret,
+      mcpProxyDenyTools,
+      enrollment: {
+        projectIds: base.enrollment.projectIds,
+        titlePrefixes: base.enrollment.titlePrefixes,
+        environmentIds,
+      },
+    };
+  }
+
+  private live(): CfConfig {
+    return this.effectiveConfig();
+  }
+
+  private notePublicBase(url: URL): void {
+    if (url.protocol !== "https:") return;
+    const host = url.hostname;
+    if (host.endsWith(".internal") || host.endsWith(".example.invalid")) return;
+    const current = this.live().publicBaseUrl;
+    if (current.length > 0 && !isPlaceholderUrl(current)) return;
+    this.store.setSetupOverrides({ publicBaseUrl: url.origin });
+  }
+
+  private async guardAdmin(request: Request): Promise<Response | undefined> {
+    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(new URL(request.url));
+    return undefined;
+  }
+
   private async requireAdmin(request: Request): Promise<boolean> {
-    if (this.config.adminSecret.length === 0) return false;
+    if (this.live().adminSecret.length === 0) return false;
     const token = bearerToken(request);
     if (!token) return false;
-    return secretEqual(token, this.config.adminSecret);
+    return secretEqual(token, this.live().adminSecret);
   }
 
   private async webhook(request: Request): Promise<Response> {
@@ -412,8 +568,8 @@ export class WakeBridgeRuntime {
       claimedType: name,
       event,
       registrations: this.store.listRegistrations(),
-      whitelist: this.config.whitelist,
-      includeSubagentChildren: this.config.includeSubagentChildren,
+      whitelist: this.live().whitelist,
+      includeSubagentChildren: this.live().includeSubagentChildren,
     });
     if (ingress.disposition === "unknown") {
       this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
@@ -435,11 +591,12 @@ export class WakeBridgeRuntime {
   }
 
   private async adminStatus(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const now = this.clock.now();
     return json({
       schemaVersion: 1,
-      ingressMode: this.config.ingressMode,
+      ingressMode: this.live().ingressMode,
       activeIngress: this.store.getMeta("active_ingress") ?? "idle",
       cursors: this.store.cursorViews().map((view) => ({
         eventType: view.eventType,
@@ -458,16 +615,17 @@ export class WakeBridgeRuntime {
         expiresAt: row.expiresAt,
         updatedAt: row.updatedAt,
       })),
-      mcpProxyEnabled: this.config.enableMcpProxy,
+      mcpProxyEnabled: this.live().enableMcpProxy,
     });
   }
 
   private async adminRegister(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const threadId = stringField(body, "threadId");
-    const environmentId = stringField(body, "environmentId") ?? this.config.environmentId;
+    const environmentId = stringField(body, "environmentId") ?? this.live().environmentId;
     if (!threadId || !environmentId) return json({ error: "threadId and environmentId are required" }, 400);
     const runId = nullableString(body, "runId") ?? null;
     const now = iso(this.clock);
@@ -514,7 +672,7 @@ export class WakeBridgeRuntime {
     return handleMcpProxy({
       request,
       url,
-      config: this.config,
+      config: this.live(),
       fetchImpl: this.fetchImpl,
       upstreamAccessToken: typeof accessToken === "string" && accessToken.length > 0 ? accessToken : undefined,
       onUpstreamReauth: (status) => this.noteReauth(status),
@@ -570,11 +728,12 @@ export class WakeBridgeRuntime {
   }
 
   private async adminUnregister(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const threadId = stringField(body, "threadId");
-    const environmentId = stringField(body, "environmentId") ?? this.config.environmentId;
+    const environmentId = stringField(body, "environmentId") ?? this.live().environmentId;
     if (!threadId || !environmentId) return json({ error: "threadId and environmentId are required" }, 400);
     const runId = nullableString(body, "runId") ?? null;
     const removed = this.store.removeRegistration(environmentId, threadId, runId);
@@ -583,7 +742,8 @@ export class WakeBridgeRuntime {
   }
 
   private async adminReplay(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const limit = body.limit === undefined ? 20 : body.limit;
@@ -603,11 +763,11 @@ export class WakeBridgeRuntime {
         items.push({ id: row.id, target, action: "dry-run" });
         continue;
       }
-      if (!this.store.canSend(this.config.maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
+      if (!this.store.canSend(this.live().maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
         this.logLine("rate limit reached, replay left failed");
         return json({ items, stoppedForRateLimit: true });
       }
-      const delivery = resolveCfWebhook(this.config, row.webhookTarget);
+      const delivery = resolveCfWebhook(this.live(), row.webhookTarget);
       if (!delivery) {
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
         items.push({ id: row.id, target, action: "unresolved" });
@@ -629,7 +789,7 @@ export class WakeBridgeRuntime {
         fetchImpl: this.fetchImpl,
         clock: this.clock,
         log: this.logger(),
-        timeoutMs: this.config.webhookTimeoutMs,
+        timeoutMs: this.live().webhookTimeoutMs,
       });
       const now = iso(this.clock);
       this.store.transaction(() => {
@@ -642,47 +802,57 @@ export class WakeBridgeRuntime {
   }
 
   private async adminSync(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const result = await this.syncTick();
     return json({ ok: true, ingress: result.ingress, auth: result.auth });
   }
 
   private async adminPing(request: Request): Promise<Response> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
+    const denied = await this.guardAdmin(request);
+    if (denied) return denied;
     const target = await readPingTarget(request);
     if (target instanceof Response) return target;
     const label = targetLabel(target);
-    const delivery = resolveCfWebhook(this.config, target);
-    if (!delivery) return json({ error: "webhook target unresolved", target: label }, 400);
+    const outcome = await this.deliverPing(target);
+    if (outcome === "unresolved") return json({ error: "webhook target unresolved", target: label }, 400);
+    if (outcome === "accepted") return json({ ok: true, target: label, outcome: "accepted" });
+    return json({ ok: false, target: label, outcome: "failed" }, 502);
+  }
+
+  private async deliverPing(target: string | null): Promise<"accepted" | "failed" | "unresolved"> {
+    const config = this.live();
+    const delivery = resolveCfWebhook(config, target);
+    if (!delivery) return "unresolved";
     const body: DaemonPingBody = {
       schemaVersion: 1,
       source: "daemon",
       eventType: "daemon.ping",
       occurredAt: iso(this.clock),
-      environmentId: this.config.environmentId,
+      environmentId: config.environmentId,
       untrusted: true,
     };
+    this.logLine(`daemon.ping target=${targetLabel(target)}`);
     try {
       const result = await postWake({
         url: delivery.url,
         secret: delivery.secret,
         body,
         dedupKey: `ping:${this.clock.now()}`,
-        timeoutMs: this.config.webhookTimeoutMs,
+        timeoutMs: config.webhookTimeoutMs,
         fetchImpl: this.fetchImpl,
         clock: this.clock,
         log: this.logger(),
       });
-      if (result.outcome === "accepted") return json({ ok: true, target: label, outcome: "accepted" });
-      return json({ ok: false, target: label, outcome: "failed" }, 502);
+      return result.outcome === "accepted" ? "accepted" : "failed";
     } catch {
-      return json({ ok: false, target: label, outcome: "failed" }, 502);
+      return "failed";
     }
   }
 
   private oauthMetadata(): OAuthClientMetadata {
-    const base = this.config.publicBaseUrl.startsWith("https://")
-      ? this.config.publicBaseUrl
+    const base = this.live().publicBaseUrl.startsWith("https://")
+      ? this.live().publicBaseUrl
       : "https://wake-bridge.invalid";
     return {
       client_name: "t3-mcp-events-wake",
@@ -698,13 +868,12 @@ export class WakeBridgeRuntime {
   }
 
   private async authorizedStart(request: Request, url: URL): Promise<boolean> {
-    if (this.config.adminSecret.length === 0) return false;
-    const token = bearerToken(request);
-    if (token && (await secretEqual(token, this.config.adminSecret))) return true;
+    if (await this.isSetupAuthorized(request)) return true;
+    if (this.live().adminSecret.length === 0) return false;
     const link = url.searchParams.get("token");
     if (!link) return false;
     return verifySignedLinkToken({
-      secret: this.config.adminSecret,
+      secret: this.live().adminSecret,
       token: link,
       purpose: REAUTH_LINK_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
@@ -713,13 +882,14 @@ export class WakeBridgeRuntime {
 
   private async oauthStart(request: Request, url: URL): Promise<Response> {
     if (!(await this.authorizedStart(request, url))) return json({ error: "unauthorized" }, 401);
-    if (!this.config.publicBaseUrl.startsWith("https://")) return json({ error: "PUBLIC_BASE_URL must be https" }, 400);
+    this.notePublicBase(url);
+    if (!this.live().publicBaseUrl.startsWith("https://")) return json({ error: "PUBLIC_BASE_URL must be https" }, 400);
     let captured: URL | undefined;
     const provider = this.provider((target) => {
       captured = target;
     });
     try {
-      const session = await this.sessionFactory(provider);
+      const session = await this.sessionFactory(provider, this.live());
       await session.close().catch(() => undefined);
     } catch (error) {
       if (!captured) {
@@ -729,7 +899,13 @@ export class WakeBridgeRuntime {
         throw error;
       }
     }
-    if (!captured) return html("Already signed in. You can close this tab.");
+    if (!captured) {
+      await this.syncTick();
+      return new Response(
+        '<!doctype html><title>Sign-in</title><p>Already signed in. You can close this tab.</p><meta http-equiv="refresh" content="1;url=/setup?oauth=ok"><a href="/setup?oauth=ok">Return to Setup</a>',
+        { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
+      );
+    }
     const wantsJson = request.headers.get("accept")?.includes("application/json") === true;
     if (wantsJson) return json({ authorizationUrl: captured.toString() });
     return new Response(null, { status: 302, headers: { location: captured.toString() } });
@@ -744,13 +920,16 @@ export class WakeBridgeRuntime {
     }
     if (!this.finishAuth) return json({ error: "oauth unavailable" }, 501);
     try {
-      await this.finishAuth(provider, url.searchParams);
+      await this.finishAuth(provider, url.searchParams, this.live());
     } catch {
       return html("The sign-in request was rejected.", 400);
     }
     this.store.clearAuthStatus();
     await this.syncTick();
-    return html("Signed in. You can close this tab.");
+    return new Response(
+      '<!doctype html><title>Sign-in</title><p>Signed in. You can close this tab.</p><meta http-equiv="refresh" content="1;url=/setup?oauth=ok"><a href="/setup?oauth=ok">Return to Setup</a>',
+      { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+    );
   }
 
   async syncTick(): Promise<SyncResult> {
@@ -758,7 +937,8 @@ export class WakeBridgeRuntime {
     try {
       this.pruneIfDue();
       await this.drain();
-      session = await this.sessionFactory(this.provider(() => undefined));
+      session = await this.sessionFactory(this.provider(() => undefined), this.live());
+      await this.discoverEnvironment(session);
       await this.autoEnroll(session);
       const listed = await session.listEvents();
       if (this.webhookReady(listed)) {
@@ -786,8 +966,8 @@ export class WakeBridgeRuntime {
   }
 
   private webhookReady(listed: readonly ListedEventType[]): boolean {
-    if (this.config.ingressMode === "poll") return false;
-    if (!this.config.publicBaseUrl.startsWith("https://")) return false;
+    if (this.live().ingressMode === "poll") return false;
+    if (!this.live().publicBaseUrl.startsWith("https://")) return false;
     return selectWebhookTypes(listed).requiredReady;
   }
 
@@ -802,7 +982,7 @@ export class WakeBridgeRuntime {
   private async subscribeAll(session: BridgeSession, listed: readonly ListedEventType[]): Promise<void> {
     const selection = selectWebhookTypes(listed);
     const secret = this.ensureSigningSecret();
-    const args = subscriptionArguments(this.config, this.store.listRegistrations());
+    const args = subscriptionArguments(this.live(), this.store.listRegistrations());
     const now = iso(this.clock);
     let truncated = false;
     for (const name of selection.webhookTypes) {
@@ -810,10 +990,10 @@ export class WakeBridgeRuntime {
         await session.subscribe(
           subscribeParams({
             name,
-            url: `${this.config.publicBaseUrl}/webhook`,
+            url: `${this.live().publicBaseUrl}/webhook`,
             secret,
             cursor: this.store.getCursor(name),
-            ttlMs: this.config.subscriptionTtlMs,
+            ttlMs: this.live().subscriptionTtlMs,
             arguments: args,
           }),
         ),
@@ -845,7 +1025,7 @@ export class WakeBridgeRuntime {
       return;
     }
     if (this.store.listRegistrations().length === 0) return;
-    const args = subscriptionArguments(this.config, this.store.listRegistrations());
+    const args = subscriptionArguments(this.live(), this.store.listRegistrations());
     for (const name of selection.pollTypes) {
       let cursor = this.store.getCursor(name);
       let page: PollPage;
@@ -854,7 +1034,7 @@ export class WakeBridgeRuntime {
           name,
           arguments: args,
           cursor,
-          maxEvents: this.config.pollMaxEvents,
+          maxEvents: this.live().pollMaxEvents,
         });
       } catch (error) {
         if (!(error instanceof StaleCursorError)) throw error;
@@ -864,7 +1044,7 @@ export class WakeBridgeRuntime {
           name,
           arguments: args,
           cursor,
-          maxEvents: this.config.pollMaxEvents,
+          maxEvents: this.live().pollMaxEvents,
         });
       }
       if (page.truncated) {
@@ -886,8 +1066,8 @@ export class WakeBridgeRuntime {
         claimedType: name,
         event,
         registrations: current,
-        whitelist: this.config.whitelist,
-        includeSubagentChildren: this.config.includeSubagentChildren,
+        whitelist: this.live().whitelist,
+        includeSubagentChildren: this.live().includeSubagentChildren,
       });
       if (ingress.disposition === "unknown") {
         this.logLine(`unknown event type=${ingress.eventType} thread=${ingress.threadId} not forwarded`);
@@ -925,7 +1105,7 @@ export class WakeBridgeRuntime {
     const updates: Registration[] = [];
     for (const registration of this.store.listRegistrations()) {
       if (onlyUnsnapshotted && registration.snapshotted) continue;
-      if (!allowsSnapshot(this.config.whitelist, registration)) continue;
+      if (!allowsSnapshot(this.live().whitelist, registration)) continue;
       const read = await session.readThread({
         environmentId: registration.environmentId,
         threadId: registration.threadId,
@@ -935,7 +1115,7 @@ export class WakeBridgeRuntime {
         continue;
       }
       const found = wakesFromSnapshot(registration, read.view, now);
-      const visible = found.filter((wake) => allows(this.config.whitelist, registration, wake.body.runId));
+      const visible = found.filter((wake) => allows(this.live().whitelist, registration, wake.body.runId));
       if (visible.length === 0) {
         if (found.length === 0) updates.push(runningRegistration(registration, read.view));
         continue;
@@ -960,7 +1140,7 @@ export class WakeBridgeRuntime {
 
   private async armPoll(): Promise<void> {
     if (!this.scheduleAlarm) return;
-    const delay = this.config.pollIntervalMs > 0 ? this.config.pollIntervalMs : 1000;
+    const delay = this.live().pollIntervalMs > 0 ? this.live().pollIntervalMs : 1000;
     await this.scheduleAlarm(this.clock.now() + delay);
   }
 
@@ -968,19 +1148,19 @@ export class WakeBridgeRuntime {
     const now = this.clock.now();
     if (this.lastPruneAt !== undefined && now - this.lastPruneAt < PRUNE_INTERVAL_MS) return;
     this.lastPruneAt = now;
-    const before = new Date(now - this.config.retentionDays * 86_400_000).toISOString();
+    const before = new Date(now - this.live().retentionDays * 86_400_000).toISOString();
     this.store.pruneHistory(before);
   }
 
   private async autoEnroll(session: BridgeSession): Promise<void> {
-    const rules = this.config.enrollment;
+    const rules = this.live().enrollment;
     if (!enrollmentConfigured(rules)) return;
     const nowMs = this.clock.now();
     if (this.lastAutoEnrollAt !== undefined && nowMs - this.lastAutoEnrollAt < AUTO_ENROLL_INTERVAL_MS) return;
     this.lastAutoEnrollAt = nowMs;
     try {
       const listed = await session.listThreads({
-        environmentId: this.config.environmentId,
+        environmentId: this.live().environmentId,
         projectIds: rules.projectIds,
       });
       if (!listed.available) {
@@ -992,10 +1172,10 @@ export class WakeBridgeRuntime {
       let added = 0;
       this.store.transaction(() => {
         for (const thread of listed.threads) {
-          const environmentId = thread.environmentId || this.config.environmentId;
+          const environmentId = thread.environmentId || this.live().environmentId;
           const candidate = { ...thread, environmentId };
           if (!environmentId || !candidate.threadId) continue;
-          if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(this.config.whitelist, candidate)) continue;
+          if (!enrollmentMatches(rules, candidate) || !enrollmentVisible(this.live().whitelist, candidate)) continue;
           const already = existing.some(
             (row) => row.environmentId === environmentId && row.threadId === candidate.threadId,
           );
@@ -1039,7 +1219,7 @@ export class WakeBridgeRuntime {
     const at = iso(this.clock);
     this.store.setAuthFailure(status, at);
     this.logLine(`auth_status=reauth_required auth_error_status=${status}`);
-    if (!this.config.reauthAlertEnabled) return;
+    if (!this.live().reauthAlertEnabled) return;
     const previous = this.store.reauthAlertSentAt();
     if (previous !== null) {
       const then = Date.parse(previous);
@@ -1048,15 +1228,15 @@ export class WakeBridgeRuntime {
         return;
       }
     }
-    if (!this.config.webhookUrl || !this.config.webhookSecret) return;
+    if (!this.live().webhookUrl || !this.live().webhookSecret) return;
     let reauthUrl: string | undefined;
-    if (this.config.publicBaseUrl.startsWith("https://") && this.config.adminSecret.length > 0) {
+    if (this.live().publicBaseUrl.startsWith("https://") && this.live().adminSecret.length > 0) {
       const token = await signedLinkToken({
-        secret: this.config.adminSecret,
+        secret: this.live().adminSecret,
         purpose: REAUTH_LINK_PURPOSE,
         expSec: Math.floor(this.clock.now() / 1000) + REAUTH_LINK_TTL_SEC,
       });
-      const url = new URL(`${this.config.publicBaseUrl}/oauth/start`);
+      const url = new URL(`${this.live().publicBaseUrl}/oauth/start`);
       url.searchParams.set("token", token);
       reauthUrl = url.toString();
     }
@@ -1065,7 +1245,7 @@ export class WakeBridgeRuntime {
       source: "daemon",
       eventType: "daemon.reauth_required",
       occurredAt: at,
-      environmentId: this.config.environmentId,
+      environmentId: this.live().environmentId,
       httpStatus: status,
       hint: REAUTH_HINT,
       untrusted: true,
@@ -1073,14 +1253,14 @@ export class WakeBridgeRuntime {
     };
     try {
       const result = await postWake({
-        url: this.config.webhookUrl,
-        secret: this.config.webhookSecret,
+        url: this.live().webhookUrl,
+        secret: this.live().webhookSecret,
         body,
-        dedupKey: `reauth:${this.config.environmentId}`,
+        dedupKey: `reauth:${this.live().environmentId}`,
         fetchImpl: this.fetchImpl,
         clock: this.clock,
         log: this.logger(),
-        timeoutMs: this.config.webhookTimeoutMs,
+        timeoutMs: this.live().webhookTimeoutMs,
       });
       if (result.outcome === "accepted") this.store.markReauthAlertSent(at);
       else this.logLine("reauth alert failed");
@@ -1095,7 +1275,7 @@ export class WakeBridgeRuntime {
     for (let index = 0; index < claimed.length; index += 1) {
       const row = claimed[index];
       if (!row) continue;
-      if (!this.store.canSend(this.config.maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
+      if (!this.store.canSend(this.live().maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
         this.logLine("rate limit reached, outbox left pending");
         for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
         break;
@@ -1107,7 +1287,7 @@ export class WakeBridgeRuntime {
         this.store.markOutbox(row.id, "failed", iso(this.clock), "bad outbox json");
         continue;
       }
-      const delivery = resolveCfWebhook(this.config, row.webhookTarget);
+      const delivery = resolveCfWebhook(this.live(), row.webhookTarget);
       if (!delivery) {
         const label = targetLabel(row.webhookTarget);
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${label}`);
@@ -1123,7 +1303,7 @@ export class WakeBridgeRuntime {
           fetchImpl: this.fetchImpl,
           clock: this.clock,
           log: this.logger(),
-          timeoutMs: this.config.webhookTimeoutMs,
+          timeoutMs: this.live().webhookTimeoutMs,
         });
       } catch (error) {
         for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
@@ -1131,7 +1311,7 @@ export class WakeBridgeRuntime {
       }
       const now = iso(this.clock);
       const retrying =
-        result.outcome === "failed" && result.retryable && row.attempts + 1 < this.config.outboxMaxAttempts;
+        result.outcome === "failed" && result.retryable && row.attempts + 1 < this.live().outboxMaxAttempts;
       this.store.transaction(() => {
         this.store.recordSend(this.clock.now());
         if (result.outcome === "accepted") {
@@ -1151,5 +1331,224 @@ export class WakeBridgeRuntime {
     if (earliestRetryAt !== undefined && this.scheduleAlarm) {
       await this.scheduleAlarm(earliestRetryAt);
     }
+  }
+
+  private async discoverEnvironment(session: BridgeSession): Promise<void> {
+    if (!isPlaceholderUuid(this.live().environmentId)) return;
+    if (!session.readEnvironment) return;
+    const found = await session.readEnvironment();
+    if (!found.available) return;
+    const environmentId = found.environmentId?.trim() ?? "";
+    if (environmentId.length === 0 || isPlaceholderUuid(environmentId)) return;
+    const patch: SetupOverrides = { environmentId };
+    const label = found.label?.trim();
+    if (label) patch.environmentLabel = label;
+    this.store.setSetupOverrides(patch);
+  }
+
+  private async isSetupAuthorized(request: Request): Promise<boolean> {
+    const secret = this.live().adminSecret;
+    if (secret.length === 0) return false;
+    const token = bearerToken(request);
+    if (token && (await secretEqual(token, secret))) return true;
+    const cookie = readCookie(request, SETUP_COOKIE_NAME);
+    if (!cookie) return false;
+    return verifySignedLinkToken({
+      secret,
+      token: cookie,
+      purpose: SETUP_SESSION_PURPOSE,
+      nowSec: Math.floor(this.clock.now() / 1000),
+    });
+  }
+
+  private rejectCsrf(request: Request, url: URL): Response | undefined {
+    const type = request.headers.get("content-type") ?? "";
+    if (!type.trim().toLowerCase().startsWith("application/json")) return json({ error: "content type" }, 415);
+    const origin = request.headers.get("origin");
+    if (origin !== null && origin !== url.origin) return json({ error: "origin mismatch" }, 403);
+    return undefined;
+  }
+
+  private async setupPage(request: Request, url: URL): Promise<Response> {
+    if (await this.isSetupAuthorized(request)) this.notePublicBase(url);
+    return new Response(renderSetupHtml({ adminSecretConfigured: this.live().adminSecret.length > 0 }), {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy":
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  }
+
+  private async setupApi(request: Request, url: URL): Promise<Response> {
+    const path = url.pathname;
+    const post =
+      request.method === "POST" &&
+      (path === "/setup/api/login" ||
+        path === "/setup/api/logout" ||
+        path === "/setup/api/t3" ||
+        path === "/setup/api/webhook" ||
+        path === "/setup/api/proxy");
+    if (post) {
+      const blocked = this.rejectCsrf(request, url);
+      if (blocked) return blocked;
+    }
+    let response: Response;
+    if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
+    else if (request.method === "POST" && path === "/setup/api/logout") response = this.setupLogout();
+    else if (request.method === "GET" && path === "/setup/api/state") response = await this.setupState(request, url);
+    else if (request.method === "POST" && path === "/setup/api/t3") response = await this.setupT3(request, url);
+    else if (request.method === "POST" && path === "/setup/api/webhook") response = await this.setupWebhook(request, url);
+    else if (request.method === "POST" && path === "/setup/api/proxy") response = await this.setupProxy(request, url);
+    else response = json({ error: "not found" }, 404);
+    const headers = new Headers(response.headers);
+    headers.set("cache-control", "no-store");
+    return new Response(response.body, { status: response.status, headers });
+  }
+
+  private async setupLogin(request: Request, url: URL): Promise<Response> {
+    const secret = this.live().adminSecret;
+    if (secret.length === 0) return json({ error: "unauthorized" }, 401);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const presented = typeof body.secret === "string" ? body.secret : "";
+    if (!(await secretEqual(presented, secret))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const token = await signedLinkToken({
+      secret,
+      purpose: SETUP_SESSION_PURPOSE,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+    });
+    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+  }
+
+  private setupLogout(): Response {
+    return json({ ok: true }, 200, { "set-cookie": clearSetupCookie() });
+  }
+
+  private async setupState(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const config = this.live();
+    const saved = this.store.getSetupOverrides();
+    return json({
+      authenticated: true,
+      t3McpUrl: config.t3McpUrl,
+      publicBaseUrl: config.publicBaseUrl,
+      environmentId: config.environmentId,
+      environmentLabel: saved.environmentLabel ?? "",
+      autoEnrollAll: saved.autoEnrollAll !== "false",
+      webhookConfigured: config.webhookUrl.length > 0 && config.webhookSecret.length > 0,
+      webhookSecretSet: config.webhookSecret.length > 0,
+      mcpProxyEnabled: config.enableMcpProxy,
+      mcpProxySecretSet: config.mcpProxySecret.length > 0,
+      mcpProxyDenyTools: config.mcpProxyDenyTools,
+      activeIngress: this.store.getMeta("active_ingress") ?? "idle",
+      auth: this.store.authView(),
+      subscriptions: this.store.listSubscriptions().map((row) => ({
+        eventType: row.eventType,
+        id: row.subscriptionId,
+        expiresAt: row.expiresAt,
+        updatedAt: row.updatedAt,
+      })),
+      outbox: this.store.counts(),
+      registrationCount: this.store.listRegistrations().length,
+    });
+  }
+
+  private async setupT3(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const t3McpUrl = typeof body.t3McpUrl === "string" ? body.t3McpUrl.trim() : "";
+    if (!isHttpsNoUserinfo(t3McpUrl)) return json({ error: "t3McpUrl must be https" }, 400);
+    if (Object.prototype.hasOwnProperty.call(body, "autoEnrollAll") && typeof body.autoEnrollAll !== "boolean") {
+      return json({ error: "autoEnrollAll must be a boolean" }, 400);
+    }
+    let environmentId: string | undefined;
+    if (body.environmentId !== undefined && body.environmentId !== null && body.environmentId !== "") {
+      if (typeof body.environmentId !== "string" || !UUID.test(body.environmentId)) {
+        return json({ error: "environmentId must be a UUID" }, 400);
+      }
+      environmentId = body.environmentId;
+    }
+    const patch: SetupOverrides = { t3McpUrl };
+    if (typeof body.autoEnrollAll === "boolean") patch.autoEnrollAll = body.autoEnrollAll ? "true" : "false";
+    if (environmentId) patch.environmentId = environmentId;
+    this.store.setSetupOverrides(patch);
+    return json({ ok: true, oauthStartUrl: "/oauth/start" });
+  }
+
+  private async setupWebhook(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const current = this.live();
+    const already = current.webhookUrl.length > 0 && current.webhookSecret.length > 0;
+    const urlField = typeof body.webhookUrl === "string" ? body.webhookUrl.trim() : undefined;
+    const secretField = typeof body.webhookSecret === "string" ? body.webhookSecret : undefined;
+    if (urlField !== undefined && urlField.length > 0 && !isHttpsNoUserinfo(urlField)) {
+      return json({ error: "webhookUrl must be https" }, 400);
+    }
+    if (secretField !== undefined && secretField.trim().length === 0) {
+      return json({ error: "webhookSecret must be a non-empty string" }, 400);
+    }
+    const nextUrl = urlField && urlField.length > 0 ? urlField : undefined;
+    const nextSecret = secretField && secretField.length > 0 ? secretField : undefined;
+    if (!nextUrl && !current.webhookUrl) return json({ error: "webhookUrl must be https" }, 400);
+    if (!nextSecret && current.webhookSecret.length === 0) {
+      return json({ error: "webhookSecret must be a non-empty string" }, 400);
+    }
+    if (!already && (!nextUrl || !nextSecret)) {
+      return json({ error: "webhookUrl and webhookSecret are required" }, 400);
+    }
+    const patch: SetupOverrides = {};
+    if (nextUrl) patch.webhookUrl = nextUrl;
+    if (nextSecret) patch.webhookSecret = nextSecret;
+    if (patch.webhookUrl !== undefined || patch.webhookSecret !== undefined) this.store.setSetupOverrides(patch);
+    if (body.test !== true) return json({ ok: true });
+    const outcome = await this.deliverPing(null);
+    return json({ ok: true, ping: { outcome: outcome === "accepted" ? "accepted" : "failed" } });
+  }
+
+  private async setupProxy(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    if (typeof body.enableMcpProxy !== "boolean") return json({ error: "enableMcpProxy must be a boolean" }, 400);
+    if (body.denyTools !== undefined) {
+      if (!Array.isArray(body.denyTools) || body.denyTools.some((item) => typeof item !== "string")) {
+        return json({ error: "denyTools must be an array of strings" }, 400);
+      }
+    }
+    if (body.rotateSecret !== undefined && typeof body.rotateSecret !== "boolean") {
+      return json({ error: "rotateSecret must be a boolean" }, 400);
+    }
+    const denyTools = Array.isArray(body.denyTools)
+      ? [...new Set(body.denyTools.map((item) => item.trim()).filter((item) => item.length > 0))]
+      : undefined;
+    const saved = this.store.getSetupOverrides();
+    const envSecret = this.config.mcpProxySecret;
+    const envIsAdminFallback =
+      envSecret.length > 0 && envSecret === this.config.adminSecret && this.config.enableMcpProxy === false;
+    const existingDedicated = (saved.mcpProxySecret?.length ?? 0) > 0 || (envSecret.length > 0 && !envIsAdminFallback);
+    const patch: SetupOverrides = { enableMcpProxy: body.enableMcpProxy };
+    if (denyTools) patch.mcpProxyDenyTools = denyTools;
+    let generated: string | undefined;
+    if ((body.enableMcpProxy && !existingDedicated) || body.rotateSecret === true) {
+      generated = randomHex(32);
+      patch.mcpProxySecret = generated;
+    }
+    this.store.setSetupOverrides(patch);
+    if (!generated) return json({ ok: true });
+    const base = this.live().publicBaseUrl.replace(/\/+$/, "");
+    return json({ ok: true, generatedSecret: generated, mcpUrl: `${base}/mcp` });
   }
 }
