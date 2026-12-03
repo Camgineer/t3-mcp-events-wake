@@ -6,7 +6,7 @@ The daemon in this repository is also read-only toward T3. It polls MCP Events (
 
 ## Daemon setup
 
-Copy `.env.example` to `.env`. Point the default webhook at this routine:
+Copy `deploy/node.env.example` to `.env`. Point the default webhook at this routine:
 
 ```sh
 GROK_BOT_WEBHOOK_URL=https://example.invalid/hooks/routine

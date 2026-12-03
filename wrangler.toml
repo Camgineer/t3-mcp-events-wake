@@ -46,9 +46,9 @@ OUTBOX_MAX_ATTEMPTS = "5"
 REAUTH_ALERT_ENABLED = "false"
 RETENTION_DAYS = "30"
 AUTO_UNREGISTER = "false"
-# Placeholder. `cf-init` sets this to your environment id unless you pass --no-auto-enroll.
-AUTO_ENROLL_ENVIRONMENT_IDS = ""
+# Optional. Leave unset so Deploy to Cloudflare has no empty fields; /setup auto-enrolls on OAuth.
+# AUTO_ENROLL_ENVIRONMENT_IDS = ""
 # Optional. "true", "1", or "yes" enables /mcp. Any other value, including "false", leaves those routes at 404.
 ENABLE_MCP_PROXY = "false"
-# Comma-separated tool names removed from tools/list and rejected on tools/call. Empty denies nothing.
-MCP_PROXY_DENY_TOOLS = ""
+# Optional comma-separated tool names removed from tools/list and rejected on tools/call. Configurable in /setup.
+# MCP_PROXY_DENY_TOOLS = ""

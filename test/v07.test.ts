@@ -829,3 +829,18 @@ test("switching channel kind never leaks env bearer secret to ntfy or reuses old
   assert.equal(state.webhookConfigured, true);
   assert.equal(state.webhookSecretSet, false);
 });
+
+test("Deploy to Cloudflare stays zero-prompt: no root .env/.dev.vars example and no empty wrangler.toml vars", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const rootEntries = await readdir(rootDir);
+  assert.equal(rootEntries.includes(".env.example"), false);
+  assert.equal(rootEntries.includes(".dev.vars.example"), false);
+
+  const wranglerToml = await readFile(join(rootDir, "wrangler.toml"), "utf8");
+  const varsSection = wranglerToml.split("[vars]")[1] ?? "";
+  for (const line of varsSection.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    assert.equal(trimmed.endsWith('= ""'), false, `wrangler.toml [vars] must not contain empty value: ${trimmed}`);
+  }
+});

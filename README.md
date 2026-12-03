@@ -111,7 +111,7 @@ Node.js 22.6 or newer. Install dependencies with `npm install`.
 
 ## Configure
 
-Copy `.env.example` to `.env` and replace the placeholders. `CONFIG_PATH` may point at a JSON file with the same settings. Environment variables win over the file. Copy `config.example.json` to `config.json` when you want that file. `config.json` is gitignored.
+Copy `deploy/node.env.example` to `.env` and replace the placeholders. `CONFIG_PATH` may point at a JSON file with the same settings. Environment variables win over the file. Copy `config.example.json` to `config.json` when you want that file. `config.json` is gitignored.
 
 The process does not read `.env` by itself. When the values live in `.env`, start with `node --env-file=.env --experimental-strip-types src/cli.ts`. `npm start` does not add `--env-file`. systemd `EnvironmentFile`, launchd `EnvironmentVariables`, and Compose `env_file` inject real environment variables, which the process does read.
 

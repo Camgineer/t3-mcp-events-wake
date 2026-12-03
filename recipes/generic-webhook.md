@@ -56,7 +56,7 @@ Any other status, including 400 and 401, fails the row immediately. Fix the rece
 
 A row left in `sending` because the process stopped is claimed again after 300000 milliseconds.
 
-`MAX_SENDS_PER_HOUR` defaults to 60. When the cap is reached, pending rows stay pending until the next hour window has room. The Grok Bot routine limits cited in `.env.example` (about 200 an hour for one routine and 300 an hour for all routines) are why the default cap is 60. A generic receiver can raise the cap. The daemon still counts each delivery against it.
+`MAX_SENDS_PER_HOUR` defaults to 60. When the cap is reached, pending rows stay pending until the next hour window has room. The Grok Bot routine limits cited in `deploy/node.env.example` (about 200 an hour for one routine and 300 an hour for all routines) are why the default cap is 60. A generic receiver can raise the cap. The daemon still counts each delivery against it.
 
 The inbox and the outbox each store one row per dedup key. When a delivery is accepted, fails with a non-retryable status, or exhausts its attempts, the process also cools that key down for one hour and keeps at most 4096 keys. A later claim of a cooled key is returned to `pending` and is not posted.
 
