@@ -4,6 +4,8 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
 
+> Tip: GitHub strips `target="_blank"` from Markdown links. Hold **Cmd** (macOS) or **Ctrl** (Windows/Linux) — or middle-click — to open Deploy to Cloudflare in a new tab while keeping this guide open.
+
 Click **Deploy to Cloudflare**. Set one secret, `ADMIN_SECRET`. Open `https://<your-worker>.workers.dev`. `GET /` is `302` to `/setup`. Sign in and finish the three-step card. This path does not install Node, does not run Wrangler, and does not ask for a Cloudflare API Token, `PUBLIC_BASE_URL`, or an environment UUID.
 
 The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.

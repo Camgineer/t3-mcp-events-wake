@@ -2,6 +2,8 @@
 
 # t3-mcp-events-wake
 
+**English** | [简体中文](README.zh-CN.md)
+
 Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake for **Grok Bot Routines, Cursor Automations, or any Bearer JSON webhook receiver**. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only. v0.6 adds a built-in `/setup` page on that Worker: **Deploy to Cloudflare**, set `ADMIN_SECRET`, and finish connect, webhook, and the optional proxy in the browser.
 
 The repository is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install from the `repository` URL in `package.json`.
@@ -20,6 +22,8 @@ Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon
 ## 60-second zero-terminal quick start (Cloudflare Workers + built-in `/setup` web UI)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
+
+> Tip: GitHub strips `target="_blank"` from README links. Hold **Cmd** (macOS) or **Ctrl** (Windows/Linux) — or middle-click — to open Deploy to Cloudflare in a new tab while keeping this guide open.
 
 No terminal, no Node 22+, no `wrangler`, no `PUBLIC_BASE_URL`, and no `ENVIRONMENT_ID` UUID. Placeholder `[vars]` in [`wrangler.toml`](wrangler.toml) stay as published. `/setup` and auto-discovery override them in the Worker. Route headers and status codes are in [deploy/cloudflare.md](deploy/cloudflare.md).
 
