@@ -2,6 +2,7 @@ import { isOutcome, isPollEventType, type PollEventType, type Registration, type
 import { isNoticeClass } from "../notice.ts";
 import { readActivity } from "../registration-state.ts";
 import type { CfSqlCursor, CfSqlStorage, SqlValue } from "./cf-types.ts";
+import { isReceiverKind, type ReceiverKind } from "./channels.ts";
 
 type Row = Record<string, unknown>;
 
@@ -43,6 +44,18 @@ export type SubscriptionRow = {
   updatedAt: string;
 };
 
+export type RecentOutboxRow = {
+  id: number;
+  eventType: string;
+  status: string;
+  attempts: number;
+  webhookTarget: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastError: string | null;
+  bodyJson: string;
+};
+
 export type SetupOverrides = {
   t3McpUrl?: string;
   publicBaseUrl?: string;
@@ -50,6 +63,8 @@ export type SetupOverrides = {
   environmentLabel?: string;
   webhookUrl?: string;
   webhookSecret?: string;
+  webhookKind?: ReceiverKind;
+  webhookChatId?: string;
   autoEnrollAll?: "true" | "false";
   enableMcpProxy?: boolean;
   mcpProxySecret?: string;
@@ -62,10 +77,14 @@ const SETUP_ENVIRONMENT_ID = "setup:environment_id";
 const SETUP_ENVIRONMENT_LABEL = "setup:environment_label";
 const SETUP_WEBHOOK_URL = "setup:webhook_url";
 const SETUP_WEBHOOK_SECRET = "setup:webhook_secret";
+const SETUP_WEBHOOK_KIND = "setup:webhook_kind";
+const SETUP_WEBHOOK_CHAT_ID = "setup:webhook_chat_id";
 const SETUP_AUTO_ENROLL_ALL = "setup:auto_enroll_all";
 const SETUP_ENABLE_MCP_PROXY = "setup:enable_mcp_proxy";
 const SETUP_MCP_PROXY_SECRET = "setup:mcp_proxy_secret";
 const SETUP_MCP_PROXY_DENY_TOOLS = "setup:mcp_proxy_deny_tools";
+const SETUP_PASSWORD_HASH = "setup:password_hash";
+const SETUP_SESSION_KEY = "setup:session_key";
 
 function parseDenyTools(raw: string): string[] | undefined {
   try {
@@ -441,6 +460,38 @@ export class SqlStore {
     this.run("DELETE FROM send_log WHERE sent_at < ?", epochMs - 86_400_000);
   }
 
+  recentOutbox(limit = 10): RecentOutboxRow[] {
+    const rowLimit = Number.isInteger(limit) && limit > 0 && limit <= 100 ? limit : 10;
+    return this.query(
+      `SELECT id, body_json, state, attempts, webhook_target, created_at, updated_at, last_error
+       FROM outbox ORDER BY id DESC LIMIT ?`,
+      rowLimit,
+    ).map((row) => {
+      const bodyJson = text(row, "body_json") ?? "{}";
+      let eventType = "";
+      try {
+        const parsed = JSON.parse(bodyJson) as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const value = (parsed as Record<string, unknown>).eventType;
+          if (typeof value === "string") eventType = value;
+        }
+      } catch {
+        eventType = "";
+      }
+      return {
+        id: numberValue(row, "id"),
+        eventType,
+        status: text(row, "state") ?? "",
+        attempts: numberValue(row, "attempts"),
+        webhookTarget: text(row, "webhook_target"),
+        createdAt: text(row, "created_at") ?? "",
+        updatedAt: text(row, "updated_at") ?? "",
+        lastError: text(row, "last_error"),
+        bodyJson,
+      };
+    });
+  }
+
   counts(): OutboxCounts {
     const counts = { pending: 0, sending: 0, accepted: 0, failed: 0 };
     for (const row of this.query("SELECT state, COUNT(*) AS n FROM outbox GROUP BY state")) {
@@ -677,6 +728,10 @@ export class SqlStore {
     if (webhookUrl !== null) result.webhookUrl = webhookUrl;
     const webhookSecret = this.getMeta(SETUP_WEBHOOK_SECRET);
     if (webhookSecret !== null) result.webhookSecret = webhookSecret;
+    const webhookKind = this.getMeta(SETUP_WEBHOOK_KIND);
+    if (webhookKind !== null && isReceiverKind(webhookKind)) result.webhookKind = webhookKind;
+    const webhookChatId = this.getMeta(SETUP_WEBHOOK_CHAT_ID);
+    if (webhookChatId !== null) result.webhookChatId = webhookChatId;
     const autoEnrollAll = this.getMeta(SETUP_AUTO_ENROLL_ALL);
     if (autoEnrollAll === "true" || autoEnrollAll === "false") result.autoEnrollAll = autoEnrollAll;
     const enableMcpProxy = this.getMeta(SETUP_ENABLE_MCP_PROXY);
@@ -699,6 +754,8 @@ export class SqlStore {
     if (patch.environmentLabel !== undefined) this.setMeta(SETUP_ENVIRONMENT_LABEL, patch.environmentLabel);
     if (patch.webhookUrl !== undefined) this.setMeta(SETUP_WEBHOOK_URL, patch.webhookUrl);
     if (patch.webhookSecret !== undefined) this.setMeta(SETUP_WEBHOOK_SECRET, patch.webhookSecret);
+    if (patch.webhookKind !== undefined) this.setMeta(SETUP_WEBHOOK_KIND, patch.webhookKind);
+    if (patch.webhookChatId !== undefined) this.setMeta(SETUP_WEBHOOK_CHAT_ID, patch.webhookChatId);
     if (patch.autoEnrollAll !== undefined) this.setMeta(SETUP_AUTO_ENROLL_ALL, patch.autoEnrollAll);
     if (patch.enableMcpProxy !== undefined) {
       this.setMeta(SETUP_ENABLE_MCP_PROXY, patch.enableMcpProxy ? "true" : "false");
@@ -707,5 +764,23 @@ export class SqlStore {
     if (patch.mcpProxyDenyTools !== undefined) {
       this.setMeta(SETUP_MCP_PROXY_DENY_TOOLS, JSON.stringify(patch.mcpProxyDenyTools));
     }
+  }
+
+  getSetupPasswordHash(): string | null {
+    return this.getMeta(SETUP_PASSWORD_HASH);
+  }
+
+  getSetupSessionKey(): string | null {
+    return this.getMeta(SETUP_SESSION_KEY);
+  }
+
+  claimSetupPassword(passwordHash: string, sessionKey: string): boolean {
+    return this.transaction(() => {
+      const existing = this.getMeta(SETUP_PASSWORD_HASH);
+      if (existing !== null && existing.length > 0) return false;
+      this.setMeta(SETUP_PASSWORD_HASH, passwordHash);
+      this.setMeta(SETUP_SESSION_KEY, sessionKey);
+      return true;
+    });
   }
 }

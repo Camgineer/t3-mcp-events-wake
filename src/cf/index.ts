@@ -20,16 +20,37 @@ function runtimeFor(state: CfDurableObjectState, env: CfEnv): WakeBridgeRuntime 
   });
 }
 
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
 export class WakeBridgeDO {
   private readonly runtime: WakeBridgeRuntime;
   private readonly state: CfDurableObjectState;
+  private readonly env: CfEnv;
 
   constructor(state: CfDurableObjectState, env: CfEnv) {
     this.state = state;
+    this.env = env;
     this.runtime = runtimeFor(state, env);
   }
 
-  fetch(request: Request): Promise<Response> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const secret = this.env.ADMIN_SECRET;
+    if (
+      request.method === "POST" &&
+      url.hostname === "wake-bridge.internal" &&
+      url.pathname === "/admin/sync" &&
+      (typeof secret !== "string" || secret.length === 0) &&
+      this.runtime.hasBootstrapPassword()
+    ) {
+      const result = await this.runtime.syncTick();
+      return json({ ok: true, ingress: result.ingress, auth: result.auth });
+    }
     return this.runtime.fetch(request, (promise) => {
       this.state.waitUntil?.(promise);
     });
@@ -53,6 +74,7 @@ async function sync(env: CfEnv): Promise<Response> {
 
 export default {
   fetch(request: Request, env: CfEnv, _ctx: CfExecutionContext): Promise<Response> {
+    if (new URL(request.url).hostname.endsWith(".internal")) return Promise.resolve(json({ error: "not found" }, 404));
     return env.WAKE_BRIDGE.get(env.WAKE_BRIDGE.idFromName("default")).fetch(request);
   },
   async scheduled(_controller: CfScheduledController, env: CfEnv, _ctx: CfExecutionContext): Promise<void> {

@@ -50,12 +50,23 @@ import {
   verifyStandardWebhook,
 } from "../standard-webhooks.ts";
 import { outboxDelayMs, postWake, type FetchLike } from "../webhook.ts";
+import {
+  isChannelConfigured,
+  isReceiverKind,
+  normalizeNtfyUrl,
+  normalizeT3McpUrl,
+  normalizeWebhookSecret,
+  postChannelWake,
+  type ChannelConfig,
+  type DeliveryResult,
+  type ReceiverKind,
+} from "./channels.ts";
 import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
 import { handleMcpProxy, type McpProxyRegistration } from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
 import { renderSetupHtml } from "./setup-ui.ts";
-import { SEND_WINDOW_MS, SqlStore, type SetupOverrides, type SubscriptionRow } from "./sql-store.ts";
+import { SEND_WINDOW_MS, SqlStore, type RecentOutboxRow, type SetupOverrides, type SubscriptionRow } from "./sql-store.ts";
 
 const PLACEHOLDER_ENVIRONMENT_ID = "00000000-0000-4000-8000-000000000000";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -172,12 +183,75 @@ function isHttpsNoUserinfo(value: string): boolean {
   return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
 }
 
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
+function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
   for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
   return hex;
+}
+
+function hexToBytes(hex: string): Uint8Array | undefined {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return undefined;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    const parsed = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    if (!Number.isInteger(parsed)) return undefined;
+    bytes[index] = parsed;
+  }
+  return bytes;
+}
+
+function bufferOf(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function randomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_BITS = 256;
+
+async function derivePbkdf2(password: string, salt: Uint8Array, iterations: number, bits: number): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", bufferOf(new TextEncoder().encode(password)), "PBKDF2", false, ["deriveBits"]);
+  const derived = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: bufferOf(salt), iterations },
+    key,
+    bits,
+  );
+  return new Uint8Array(derived);
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const hash = await derivePbkdf2(password, salt, PBKDF2_ITERATIONS, PBKDF2_BITS);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(hash)}`;
+}
+
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4) return false;
+  const algorithm = parts[0];
+  const iterationsRaw = parts[1];
+  const saltHex = parts[2];
+  const hashHex = parts[3];
+  if (algorithm !== "pbkdf2_sha256" || iterationsRaw === undefined || saltHex === undefined || hashHex === undefined) {
+    return false;
+  }
+  if (!/^[0-9]+$/.test(iterationsRaw)) return false;
+  const iterations = Number(iterationsRaw);
+  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1_000_000) return false;
+  const salt = hexToBytes(saltHex);
+  const expected = hexToBytes(hashHex);
+  if (!salt || !expected || salt.byteLength < 8 || salt.byteLength > 64 || expected.byteLength < 16 || expected.byteLength > 64) {
+    return false;
+  }
+  const actual = await derivePbkdf2(password, salt, iterations, expected.byteLength * 8);
+  return constantTimeEqual(actual, expected);
 }
 
 function setupCookie(token: string, maxAge: number): string {
@@ -321,6 +395,49 @@ function targetLabel(name: string | null): string {
   return name && name.length > 0 ? name : "default";
 }
 
+function httpsOnly(value: unknown): string | null {
+  if (typeof value !== "string" || !value.startsWith("https://")) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function safeRecentEvent(row: RecentOutboxRow) {
+  let record: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(row.bodyJson) as unknown;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      record = parsed as Record<string, unknown>;
+    }
+  } catch {
+    record = undefined;
+  }
+  const titleValue = record?.title;
+  const title = typeof titleValue === "string" && titleValue.trim().length > 0 ? titleValue.trim() : null;
+  const notice = record && typeof record.notice === "object" && record.notice !== null ? (record.notice as Record<string, unknown>) : undefined;
+  const noticeClass = notice && typeof notice.class === "string" && notice.class.length > 0 ? notice.class : null;
+  const outcome = record && typeof record.outcome === "string" && record.outcome.length > 0 ? record.outcome : null;
+  const eventType =
+    record && typeof record.eventType === "string" && record.eventType.length > 0 ? record.eventType : row.eventType;
+  return {
+    id: row.id,
+    eventType,
+    status: row.status,
+    attempts: row.attempts,
+    target: targetLabel(row.webhookTarget),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    title,
+    link: record ? httpsOnly(record.link) : null,
+    noticeClass,
+    outcome,
+  };
+}
+
 function publicRegistration(row: Registration) {
   return {
     environmentId: row.environmentId,
@@ -373,11 +490,28 @@ export class WakeBridgeRuntime {
     const signing = this.store.getSigningSecret();
     const saved = this.store.getSetupOverrides();
     const secrets = [...this.redactions];
-    for (const value of [saved.webhookUrl, saved.webhookSecret, saved.mcpProxySecret]) {
+    for (const value of [saved.webhookUrl, saved.webhookSecret, saved.webhookChatId, saved.mcpProxySecret]) {
       if (value && value.length >= 4) secrets.push(value);
     }
     if (signing) secrets.push(signing);
+    const sessionKey = this.store.getSetupSessionKey();
+    if (sessionKey && sessionKey.length >= 4) secrets.push(sessionKey);
+    const passwordHash = this.store.getSetupPasswordHash();
+    if (passwordHash && passwordHash.length >= 4) secrets.push(passwordHash);
     this.sink.log(redact(line, secrets));
+  }
+
+  private sessionSigningSecret(): string {
+    if (this.live().adminSecret.length > 0) return this.live().adminSecret;
+    return this.store.getSetupSessionKey() ?? "";
+  }
+
+  hasBootstrapPassword(): boolean {
+    return (this.store.getSetupPasswordHash()?.length ?? 0) > 0;
+  }
+
+  private isSetupInitialized(): boolean {
+    return this.live().adminSecret.length > 0 || this.hasBootstrapPassword();
   }
 
   private logger(): Logger {
@@ -493,6 +627,53 @@ export class WakeBridgeRuntime {
 
   private live(): CfConfig {
     return this.effectiveConfig();
+  }
+
+  private defaultChannel(): ChannelConfig {
+    const saved = this.store.getSetupOverrides();
+    const config = this.live();
+    const kind = saved.webhookKind ?? "bearer";
+    if (kind === "bearer") {
+      return { kind, url: config.webhookUrl, secret: config.webhookSecret };
+    }
+    const rawUrl = saved.webhookUrl ?? "";
+    const url = kind === "ntfy" ? (normalizeNtfyUrl(rawUrl) ?? rawUrl) : rawUrl;
+    const channel: ChannelConfig = { kind, url, secret: saved.webhookSecret ?? "" };
+    if (saved.webhookChatId && saved.webhookChatId.length > 0) channel.chatId = saved.webhookChatId;
+    return channel;
+  }
+
+  private async deliverWake(
+    target: string | null,
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    dedupKey: string,
+  ): Promise<DeliveryResult | { outcome: "unresolved" }> {
+    const timeoutMs = this.live().webhookTimeoutMs;
+    if (target === null) {
+      const channel = this.defaultChannel();
+      if (!isChannelConfigured(channel)) return { outcome: "unresolved" };
+      return postChannelWake({
+        channel,
+        body,
+        dedupKey,
+        fetchImpl: this.fetchImpl,
+        clock: this.clock,
+        log: this.logger(),
+        timeoutMs,
+      });
+    }
+    const delivery = resolveCfWebhook(this.live(), target);
+    if (!delivery) return { outcome: "unresolved" };
+    return postWake({
+      url: delivery.url,
+      secret: delivery.secret,
+      body,
+      dedupKey,
+      fetchImpl: this.fetchImpl,
+      clock: this.clock,
+      log: this.logger(),
+      timeoutMs,
+    });
   }
 
   private notePublicBase(url: URL): void {
@@ -767,8 +948,13 @@ export class WakeBridgeRuntime {
         this.logLine("rate limit reached, replay left failed");
         return json({ items, stoppedForRateLimit: true });
       }
-      const delivery = resolveCfWebhook(this.live(), row.webhookTarget);
-      if (!delivery) {
+      if (row.webhookTarget === null) {
+        if (!isChannelConfigured(this.defaultChannel())) {
+          this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+          items.push({ id: row.id, target, action: "unresolved" });
+          continue;
+        }
+      } else if (!resolveCfWebhook(this.live(), row.webhookTarget)) {
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
         items.push({ id: row.id, target, action: "unresolved" });
         continue;
@@ -781,16 +967,12 @@ export class WakeBridgeRuntime {
         items.push({ id: row.id, target, action: "failed" });
         continue;
       }
-      const result = await postWake({
-        url: delivery.url,
-        secret: delivery.secret,
-        body: wakeBody,
-        dedupKey: row.dedupKey,
-        fetchImpl: this.fetchImpl,
-        clock: this.clock,
-        log: this.logger(),
-        timeoutMs: this.live().webhookTimeoutMs,
-      });
+      const result = await this.deliverWake(row.webhookTarget, wakeBody, row.dedupKey);
+      if (result.outcome === "unresolved") {
+        this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+        items.push({ id: row.id, target, action: "unresolved" });
+        continue;
+      }
       const now = iso(this.clock);
       this.store.transaction(() => {
         this.store.recordSend(this.clock.now());
@@ -822,8 +1004,11 @@ export class WakeBridgeRuntime {
 
   private async deliverPing(target: string | null): Promise<"accepted" | "failed" | "unresolved"> {
     const config = this.live();
-    const delivery = resolveCfWebhook(config, target);
-    if (!delivery) return "unresolved";
+    if (target === null) {
+      if (!isChannelConfigured(this.defaultChannel())) return "unresolved";
+    } else if (!resolveCfWebhook(config, target)) {
+      return "unresolved";
+    }
     const body: DaemonPingBody = {
       schemaVersion: 1,
       source: "daemon",
@@ -834,16 +1019,8 @@ export class WakeBridgeRuntime {
     };
     this.logLine(`daemon.ping target=${targetLabel(target)}`);
     try {
-      const result = await postWake({
-        url: delivery.url,
-        secret: delivery.secret,
-        body,
-        dedupKey: `ping:${this.clock.now()}`,
-        timeoutMs: config.webhookTimeoutMs,
-        fetchImpl: this.fetchImpl,
-        clock: this.clock,
-        log: this.logger(),
-      });
+      const result = await this.deliverWake(target, body, `ping:${this.clock.now()}`);
+      if (result.outcome === "unresolved") return "unresolved";
       return result.outcome === "accepted" ? "accepted" : "failed";
     } catch {
       return "failed";
@@ -869,11 +1046,12 @@ export class WakeBridgeRuntime {
 
   private async authorizedStart(request: Request, url: URL): Promise<boolean> {
     if (await this.isSetupAuthorized(request)) return true;
-    if (this.live().adminSecret.length === 0) return false;
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return false;
     const link = url.searchParams.get("token");
     if (!link) return false;
     return verifySignedLinkToken({
-      secret: this.live().adminSecret,
+      secret: signing,
       token: link,
       purpose: REAUTH_LINK_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
@@ -1228,11 +1406,12 @@ export class WakeBridgeRuntime {
         return;
       }
     }
-    if (!this.live().webhookUrl || !this.live().webhookSecret) return;
+    if (!isChannelConfigured(this.defaultChannel())) return;
     let reauthUrl: string | undefined;
-    if (this.live().publicBaseUrl.startsWith("https://") && this.live().adminSecret.length > 0) {
+    const signing = this.sessionSigningSecret();
+    if (this.live().publicBaseUrl.startsWith("https://") && signing.length > 0) {
       const token = await signedLinkToken({
-        secret: this.live().adminSecret,
+        secret: signing,
         purpose: REAUTH_LINK_PURPOSE,
         expSec: Math.floor(this.clock.now() / 1000) + REAUTH_LINK_TTL_SEC,
       });
@@ -1252,16 +1431,7 @@ export class WakeBridgeRuntime {
       ...(reauthUrl ? { reauthUrl } : {}),
     };
     try {
-      const result = await postWake({
-        url: this.live().webhookUrl,
-        secret: this.live().webhookSecret,
-        body,
-        dedupKey: `reauth:${this.live().environmentId}`,
-        fetchImpl: this.fetchImpl,
-        clock: this.clock,
-        log: this.logger(),
-        timeoutMs: this.live().webhookTimeoutMs,
-      });
+      const result = await this.deliverWake(null, body, `reauth:${this.live().environmentId}`);
       if (result.outcome === "accepted") this.store.markReauthAlertSent(at);
       else this.logLine("reauth alert failed");
     } catch {
@@ -1287,27 +1457,17 @@ export class WakeBridgeRuntime {
         this.store.markOutbox(row.id, "failed", iso(this.clock), "bad outbox json");
         continue;
       }
-      const delivery = resolveCfWebhook(this.live(), row.webhookTarget);
-      if (!delivery) {
-        const label = targetLabel(row.webhookTarget);
-        this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${label}`);
-        continue;
-      }
       let result;
       try {
-        result = await postWake({
-          url: delivery.url,
-          secret: delivery.secret,
-          body,
-          dedupKey: row.dedupKey,
-          fetchImpl: this.fetchImpl,
-          clock: this.clock,
-          log: this.logger(),
-          timeoutMs: this.live().webhookTimeoutMs,
-        });
+        result = await this.deliverWake(row.webhookTarget, body, row.dedupKey);
       } catch (error) {
         for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
         throw error;
+      }
+      if (result.outcome === "unresolved") {
+        const label = targetLabel(row.webhookTarget);
+        this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${label}`);
+        continue;
       }
       const now = iso(this.clock);
       const retrying =
@@ -1347,14 +1507,15 @@ export class WakeBridgeRuntime {
   }
 
   private async isSetupAuthorized(request: Request): Promise<boolean> {
-    const secret = this.live().adminSecret;
-    if (secret.length === 0) return false;
+    const admin = this.live().adminSecret;
     const token = bearerToken(request);
-    if (token && (await secretEqual(token, secret))) return true;
+    if (admin.length > 0 && token && (await secretEqual(token, admin))) return true;
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return false;
     const cookie = readCookie(request, SETUP_COOKIE_NAME);
     if (!cookie) return false;
     return verifySignedLinkToken({
-      secret,
+      secret: signing,
       token: cookie,
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
@@ -1371,17 +1532,23 @@ export class WakeBridgeRuntime {
 
   private async setupPage(request: Request, url: URL): Promise<Response> {
     if (await this.isSetupAuthorized(request)) this.notePublicBase(url);
-    return new Response(renderSetupHtml({ adminSecretConfigured: this.live().adminSecret.length > 0 }), {
-      status: 200,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy":
-          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
+    return new Response(
+      renderSetupHtml({
+        initialized: this.isSetupInitialized(),
+        adminSecretConfigured: this.live().adminSecret.length > 0,
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy":
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+        },
       },
-    });
+    );
   }
 
   private async setupApi(request: Request, url: URL): Promise<Response> {
@@ -1390,6 +1557,7 @@ export class WakeBridgeRuntime {
       request.method === "POST" &&
       (path === "/setup/api/login" ||
         path === "/setup/api/logout" ||
+        path === "/setup/api/bootstrap" ||
         path === "/setup/api/t3" ||
         path === "/setup/api/webhook" ||
         path === "/setup/api/proxy");
@@ -1398,7 +1566,8 @@ export class WakeBridgeRuntime {
       if (blocked) return blocked;
     }
     let response: Response;
-    if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
+    if (request.method === "POST" && path === "/setup/api/bootstrap") response = await this.setupBootstrap(request, url);
+    else if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
     else if (request.method === "POST" && path === "/setup/api/logout") response = this.setupLogout();
     else if (request.method === "GET" && path === "/setup/api/state") response = await this.setupState(request, url);
     else if (request.method === "POST" && path === "/setup/api/t3") response = await this.setupT3(request, url);
@@ -1410,16 +1579,48 @@ export class WakeBridgeRuntime {
     return new Response(response.body, { status: response.status, headers });
   }
 
+  private async setupBootstrap(request: Request, url: URL): Promise<Response> {
+    if (this.isSetupInitialized()) return json({ error: "already initialized" }, 409);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const password = body.password;
+    if (
+      typeof password !== "string" ||
+      password.length < 8 ||
+      password.length > 256 ||
+      password.trim().length === 0
+    ) {
+      return json({ error: "password must be at least 8 characters" }, 400);
+    }
+    const hash = await hashPassword(password);
+    const sessionKey = randomHex(32);
+    if (!this.store.claimSetupPassword(hash, sessionKey)) return json({ error: "already initialized" }, 409);
+    this.notePublicBase(url);
+    const token = await signedLinkToken({
+      secret: sessionKey,
+      purpose: SETUP_SESSION_PURPOSE,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+    });
+    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+  }
+
   private async setupLogin(request: Request, url: URL): Promise<Response> {
-    const secret = this.live().adminSecret;
-    if (secret.length === 0) return json({ error: "unauthorized" }, 401);
+    if (!this.isSetupInitialized()) return json({ error: "unauthorized" }, 401);
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const presented = typeof body.secret === "string" ? body.secret : "";
-    if (!(await secretEqual(presented, secret))) return json({ error: "unauthorized" }, 401);
+    const admin = this.live().adminSecret;
+    let accepted = admin.length > 0 && (await secretEqual(presented, admin));
+    if (!accepted) {
+      const hash = this.store.getSetupPasswordHash();
+      if (hash && hash.length > 0 && presented.length > 0) accepted = await verifyPassword(presented, hash);
+    }
+    if (!accepted) return json({ error: "unauthorized" }, 401);
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return json({ error: "unauthorized" }, 401);
     this.notePublicBase(url);
     const token = await signedLinkToken({
-      secret,
+      secret: signing,
       purpose: SETUP_SESSION_PURPOSE,
       expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
     });
@@ -1435,6 +1636,7 @@ export class WakeBridgeRuntime {
     this.notePublicBase(url);
     const config = this.live();
     const saved = this.store.getSetupOverrides();
+    const channel = this.defaultChannel();
     return json({
       authenticated: true,
       t3McpUrl: config.t3McpUrl,
@@ -1442,8 +1644,10 @@ export class WakeBridgeRuntime {
       environmentId: config.environmentId,
       environmentLabel: saved.environmentLabel ?? "",
       autoEnrollAll: saved.autoEnrollAll !== "false",
-      webhookConfigured: config.webhookUrl.length > 0 && config.webhookSecret.length > 0,
-      webhookSecretSet: config.webhookSecret.length > 0,
+      webhookConfigured: isChannelConfigured(channel),
+      webhookKind: channel.kind,
+      webhookChatIdSet: (saved.webhookChatId ?? "").trim().length > 0,
+      webhookSecretSet: channel.secret.length > 0,
       mcpProxyEnabled: config.enableMcpProxy,
       mcpProxySecretSet: config.mcpProxySecret.length > 0,
       mcpProxyDenyTools: config.mcpProxyDenyTools,
@@ -1457,6 +1661,7 @@ export class WakeBridgeRuntime {
       })),
       outbox: this.store.counts(),
       registrationCount: this.store.listRegistrations().length,
+      recentEvents: this.store.recentOutbox(10).map((row) => safeRecentEvent(row)),
     });
   }
 
@@ -1465,8 +1670,9 @@ export class WakeBridgeRuntime {
     this.notePublicBase(url);
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
-    const t3McpUrl = typeof body.t3McpUrl === "string" ? body.t3McpUrl.trim() : "";
-    if (!isHttpsNoUserinfo(t3McpUrl)) return json({ error: "t3McpUrl must be https" }, 400);
+    const rawT3 = typeof body.t3McpUrl === "string" ? body.t3McpUrl : "";
+    const t3McpUrl = normalizeT3McpUrl(rawT3);
+    if (!t3McpUrl) return json({ error: "t3McpUrl must be https" }, 400);
     if (Object.prototype.hasOwnProperty.call(body, "autoEnrollAll") && typeof body.autoEnrollAll !== "boolean") {
       return json({ error: "autoEnrollAll must be a boolean" }, 400);
     }
@@ -1481,7 +1687,12 @@ export class WakeBridgeRuntime {
     if (typeof body.autoEnrollAll === "boolean") patch.autoEnrollAll = body.autoEnrollAll ? "true" : "false";
     if (environmentId) patch.environmentId = environmentId;
     this.store.setSetupOverrides(patch);
-    return json({ ok: true, oauthStartUrl: "/oauth/start" });
+    const response: { ok: true; oauthStartUrl: "/oauth/start"; t3McpUrl?: string } = {
+      ok: true,
+      oauthStartUrl: "/oauth/start",
+    };
+    if (t3McpUrl !== rawT3.trim()) response.t3McpUrl = t3McpUrl;
+    return json(response);
   }
 
   private async setupWebhook(request: Request, url: URL): Promise<Response> {
@@ -1489,14 +1700,23 @@ export class WakeBridgeRuntime {
     this.notePublicBase(url);
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
+    if (body.kind !== undefined && !isReceiverKind(body.kind)) return json({ error: "invalid kind" }, 400);
+    if (body.chatId !== undefined && typeof body.chatId !== "string") return json({ error: "chatId must be a string" }, 400);
+    const saved = this.store.getSetupOverrides();
+    const kind: ReceiverKind = body.kind === undefined ? (saved.webhookKind ?? "bearer") : body.kind;
+    if (kind === "bearer") return this.saveBearerWebhook(body);
+    return this.savePresetWebhook(body, kind, saved);
+  }
+
+  private async saveBearerWebhook(body: Record<string, unknown>): Promise<Response> {
     const current = this.live();
     const already = current.webhookUrl.length > 0 && current.webhookSecret.length > 0;
     const urlField = typeof body.webhookUrl === "string" ? body.webhookUrl.trim() : undefined;
-    const secretField = typeof body.webhookSecret === "string" ? body.webhookSecret : undefined;
+    const secretField = typeof body.webhookSecret === "string" ? normalizeWebhookSecret(body.webhookSecret) : undefined;
     if (urlField !== undefined && urlField.length > 0 && !isHttpsNoUserinfo(urlField)) {
       return json({ error: "webhookUrl must be https" }, 400);
     }
-    if (secretField !== undefined && secretField.trim().length === 0) {
+    if (secretField !== undefined && secretField.length === 0) {
       return json({ error: "webhookSecret must be a non-empty string" }, 400);
     }
     const nextUrl = urlField && urlField.length > 0 ? urlField : undefined;
@@ -1508,11 +1728,90 @@ export class WakeBridgeRuntime {
     if (!already && (!nextUrl || !nextSecret)) {
       return json({ error: "webhookUrl and webhookSecret are required" }, 400);
     }
-    const patch: SetupOverrides = {};
+    const patch: SetupOverrides = { webhookKind: "bearer" };
     if (nextUrl) patch.webhookUrl = nextUrl;
     if (nextSecret) patch.webhookSecret = nextSecret;
-    if (patch.webhookUrl !== undefined || patch.webhookSecret !== undefined) this.store.setSetupOverrides(patch);
-    if (body.test !== true) return json({ ok: true });
+    this.store.setSetupOverrides(patch);
+    return this.finishWebhookSave(body.test === true);
+  }
+
+  private async savePresetWebhook(
+    body: Record<string, unknown>,
+    kind: Exclude<ReceiverKind, "bearer">,
+    saved: SetupOverrides,
+  ): Promise<Response> {
+    const current = this.live();
+    const rawUrl = typeof body.webhookUrl === "string" ? body.webhookUrl : undefined;
+    const rawSecret = typeof body.webhookSecret === "string" ? body.webhookSecret : undefined;
+    const rawChat = typeof body.chatId === "string" ? body.chatId : undefined;
+    let nextUrl: string | undefined;
+    if (rawUrl !== undefined && rawUrl.trim().length > 0 && kind !== "telegram") {
+      if (kind === "ntfy") {
+        const normalized = normalizeNtfyUrl(rawUrl);
+        if (!normalized) return json({ error: "webhookUrl must be https" }, 400);
+        nextUrl = normalized;
+      } else {
+        const trimmed = rawUrl.trim();
+        if (!isHttpsNoUserinfo(trimmed)) return json({ error: "webhookUrl must be https" }, 400);
+        nextUrl = trimmed;
+      }
+    }
+    let nextSecret: string | undefined;
+    if (rawSecret !== undefined) {
+      const normalized = normalizeWebhookSecret(rawSecret);
+      if (normalized.length === 0) {
+        if (kind === "telegram") return json({ error: "webhookSecret must be a non-empty string" }, 400);
+      } else {
+        nextSecret = normalized;
+      }
+    }
+    let nextChat: string | undefined;
+    if (rawChat !== undefined) {
+      const trimmed = rawChat.trim();
+      if (trimmed.length === 0) {
+        if (kind === "telegram") return json({ error: "chatId is required" }, 400);
+      } else {
+        nextChat = trimmed;
+      }
+    }
+    const kindChanged = (saved.webhookKind ?? "bearer") !== kind;
+    const existingUrl = kindChanged ? "" : (saved.webhookUrl ?? "");
+    const existingSecret = kindChanged ? "" : (saved.webhookSecret ?? "");
+    const existingChat = kindChanged ? "" : (saved.webhookChatId ?? "");
+    const secret = nextSecret ?? existingSecret;
+    const chatId = nextChat ?? existingChat;
+    const channelUrl = nextUrl ?? (kind === "ntfy" ? (normalizeNtfyUrl(existingUrl) ?? existingUrl) : existingUrl);
+    const channel: ChannelConfig = {
+      kind,
+      url: channelUrl,
+      secret,
+      ...(chatId.length > 0 ? { chatId } : {}),
+    };
+    if (!isChannelConfigured(channel)) {
+      if (kind === "telegram") {
+        if (channel.secret.trim().length === 0) return json({ error: "webhookSecret must be a non-empty string" }, 400);
+        return json({ error: "chatId is required" }, 400);
+      }
+      return json({ error: "webhookUrl must be https" }, 400);
+    }
+    const patch: SetupOverrides = { webhookKind: kind };
+    if (nextUrl) patch.webhookUrl = nextUrl;
+    else if (kindChanged) patch.webhookUrl = "";
+    if (kind === "telegram") {
+      if (nextSecret) patch.webhookSecret = nextSecret;
+      if (nextChat) patch.webhookChatId = nextChat;
+    } else if (nextSecret) {
+      patch.webhookSecret = nextSecret;
+    } else if (kindChanged) {
+      patch.webhookSecret = "";
+    }
+    if (kindChanged && kind !== "telegram") patch.webhookChatId = "";
+    this.store.setSetupOverrides(patch);
+    return this.finishWebhookSave(body.test === true);
+  }
+
+  private async finishWebhookSave(test: boolean): Promise<Response> {
+    if (!test) return json({ ok: true });
     const outcome = await this.deliverPing(null);
     return json({ ok: true, ping: { outcome: outcome === "accepted" ? "accepted" : "failed" } });
   }

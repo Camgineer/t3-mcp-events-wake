@@ -1,4 +1,6 @@
-# Click Deploy to Cloudflare, set only ADMIN_SECRET, then open /setup.
+# Deploy to Cloudflare needs zero secrets and zero env vars.
+# Open the worker and create a setup password on the first visit to /setup.
+# ADMIN_SECRET is optional: CLI /admin/* calls, `cf-init`, or a forgot-password override.
 # Placeholder [vars] below are overridden by /setup and by auto-discovery.
 # Local CLI users can still run `npm start -- cf-init`.
 # That command writes gitignored wrangler.local.toml. Leave this tracked file as the template.
@@ -20,7 +22,8 @@ new_sqlite_classes = ["WakeBridgeDO"]
 crons = ["*/40 * * * *"]
 
 # Placeholder vars only. Do not put real secrets in this file.
-# Set secrets out of band:
+# The Deploy to Cloudflare button does not need these secrets.
+# CLI /admin/*, `cf-init`, and an optional forgot-password override use:
 #   wrangler secret put ADMIN_SECRET
 #   wrangler secret put GROK_BOT_WEBHOOK_SECRET
 #   wrangler secret put WEBHOOK_SECRET

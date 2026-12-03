@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { readdir, readFile } from "node:fs/promises";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
@@ -8,7 +9,8 @@ import { join } from "node:path";
 import type { OAuthClientMetadata } from "@modelcontextprotocol/client";
 
 import type { CfConfig } from "../src/cf/config.ts";
-import type { CfSqlCursor, CfSqlStorage, SqlValue } from "../src/cf/cf-types.ts";
+import type { CfDurableObjectNamespace, CfEnv, CfSqlCursor, CfSqlStorage, SqlValue } from "../src/cf/cf-types.ts";
+import worker, { WakeBridgeDO } from "../src/cf/index.ts";
 import { SqlOAuthClientProvider } from "../src/cf/oauth-sql.ts";
 import { renderSetupHtml } from "../src/cf/setup-ui.ts";
 import {
@@ -336,15 +338,24 @@ test("GET / redirects to /setup and the setup page is a locked-down document", a
   assert.match(html, /Save & Send Test Wake/);
   assert.match(html, /pull_request_merge/);
   assert.match(html, /data-admin-configured="true"/);
+  assert.match(html, /data-setup-mode="login"/);
+  assert.match(html, /Setup password/);
+  assert.match(html, /Enter your setup password \(stays signed in for 12 hours\)\./);
   assert.equal(html.includes(ADMIN), false);
+  assert.equal(html.includes("ADMIN_SECRET"), false);
   assert.equal(html.includes("fonts.googleapis"), false);
   assert.equal(html.includes("cdn.jsdelivr"), false);
 
   const bare = harness({ config: { adminSecret: "" } }).runtime;
   const closed = await bare.fetch(new Request("https://wake.example/setup"));
-  assert.match(await closed.text(), /data-admin-configured="false"/);
+  const closedHtml = await closed.text();
+  assert.match(closedHtml, /data-admin-configured="false"/);
+  assert.match(closedHtml, /data-setup-mode="bootstrap"/);
+  assert.match(closedHtml, /Create a setup password/);
+  assert.match(closedHtml, /Choose a password \(at least 8 characters\) to lock this setup page\. You only set this once\./);
+  assert.equal(closedHtml.includes("ADMIN_SECRET"), false);
 
-  const rendered = renderSetupHtml({ adminSecretConfigured: true });
+  const rendered = renderSetupHtml({ initialized: true, adminSecretConfigured: true });
   const script = rendered.match(/<script>([\s\S]*)<\/script>/)?.[1];
   assert.ok(script);
   new Function(script);
@@ -390,12 +401,171 @@ test("setup login is fail-closed and the session cookie authorizes state", async
   assert.match(cleared, /Secure/);
   assert.match(cleared, /SameSite=Strict/);
   assert.equal((await runtime.fetch(new Request("https://wake.example.invalid/setup/api/state"))).status, 401);
+
+  const password = "correct-horse-battery";
+  const hits: Hit[] = [];
+  const fresh = harness({
+    hits,
+    config: {
+      adminSecret: "",
+      publicBaseUrl: PLACEHOLDER_BASE,
+      environmentId: ENV,
+      webhookUrl: "",
+      webhookSecret: "",
+      t3McpUrl: T3,
+      enableMcpProxy: false,
+      mcpProxySecret: "",
+    },
+  }).runtime;
+  const freshPage = await fresh.fetch(new Request(`${PUBLIC_BASE}/setup`));
+  assert.match(await freshPage.text(), /data-setup-mode="bootstrap"/);
+  const short = await fresh.fetch(postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password: "short" }));
+  assert.equal(short.status, 400);
+  assert.equal(short.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await short.json(), { error: "password must be at least 8 characters" });
+  assert.equal(fresh.store.getSetupPasswordHash(), null);
+  const blank = await fresh.fetch(postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password: "        " }));
+  assert.equal(blank.status, 400);
+  const invalid = await fresh.fetch(
+    new Request(`${PUBLIC_BASE}/setup/api/bootstrap`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: PUBLIC_BASE },
+      body: "{",
+    }),
+  );
+  assert.equal(invalid.status, 400);
+  const csrf = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password }, { origin: "https://evil.example" }),
+  );
+  assert.equal(csrf.status, 403);
+  assert.deepEqual(await csrf.json(), { error: "origin mismatch" });
+  assert.equal(fresh.store.getSetupPasswordHash(), null);
+
+  const created = await fresh.fetch(postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password }, { origin: PUBLIC_BASE }));
+  assert.equal(created.status, 200);
+  assert.equal(created.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await created.json(), { ok: true });
+  const createdCookie = created.headers.get("set-cookie") ?? "";
+  assert.match(createdCookie, /HttpOnly/);
+  assert.match(createdCookie, /Secure/);
+  assert.match(createdCookie, /SameSite=Strict/);
+  assert.match(createdCookie, /Path=\//);
+  assert.match(createdCookie, /Max-Age=43200/);
+  assert.equal(createdCookie.includes(password), false);
+  const bootstrapPair = cookiePair(created);
+  const hash = fresh.store.getSetupPasswordHash() ?? "";
+  const sessionKey = fresh.store.getSetupSessionKey() ?? "";
+  assert.match(hash, /^pbkdf2_sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
+  assert.equal(hash.includes(password), false);
+  assert.match(sessionKey, /^[0-9a-f]{64}$/);
+  assert.equal(sessionKey.includes(password), false);
+  assert.equal(fresh.store.claimSetupPassword("other-hash", "other-key"), false);
+  assert.equal(fresh.store.getSetupPasswordHash(), hash);
+  assert.equal(fresh.store.getSetupSessionKey(), sessionKey);
+  assert.equal(fresh.store.getMeta("setup:public_base_url"), PUBLIC_BASE);
+  assert.equal(
+    await verifySignedLinkToken({
+      secret: sessionKey,
+      token: cookieToken(bootstrapPair),
+      purpose: SETUP_SESSION_PURPOSE,
+      nowSec: Math.floor(NOW / 1000),
+    }),
+    true,
+  );
+
+  const again = await fresh.fetch(postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password }, { origin: PUBLIC_BASE }));
+  assert.equal(again.status, 409);
+  assert.deepEqual(await again.json(), { error: "already initialized" });
+  assert.equal(fresh.store.getSetupPasswordHash(), hash);
+
+  const lockedPage = await fresh.fetch(new Request(`${PUBLIC_BASE}/setup`));
+  const lockedHtml = await lockedPage.text();
+  assert.match(lockedHtml, /data-setup-mode="login"/);
+  assert.match(lockedHtml, /data-admin-configured="false"/);
+  assert.equal(lockedHtml.includes("ADMIN_SECRET"), false);
+
+  const wrongPassword = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/login`, { secret: "not-the-password" }, { origin: PUBLIC_BASE }),
+  );
+  assert.equal(wrongPassword.status, 401);
+  assert.equal(wrongPassword.headers.get("set-cookie"), null);
+  const signedIn = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/login`, { secret: password }, { origin: PUBLIC_BASE }),
+  );
+  assert.equal(signedIn.status, 200);
+  const loginPair = cookiePair(signedIn);
+  assert.equal(
+    await verifySignedLinkToken({
+      secret: sessionKey,
+      token: cookieToken(loginPair),
+      purpose: SETUP_SESSION_PURPOSE,
+      nowSec: Math.floor(NOW / 1000),
+    }),
+    true,
+  );
+
+  const stateResponse = await fresh.fetch(new Request(`${PUBLIC_BASE}/setup/api/state`, { headers: authHeaders(loginPair) }));
+  assert.equal(stateResponse.status, 200);
+  const state = (await stateResponse.json()) as { authenticated?: boolean; publicBaseUrl?: string; t3McpUrl?: string };
+  assert.equal(state.authenticated, true);
+  assert.equal(state.publicBaseUrl, PUBLIC_BASE);
+  assert.equal(state.t3McpUrl, T3);
+  const headers = authHeaders(loginPair, { origin: PUBLIC_BASE });
+  const savedT3 = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/t3`, { t3McpUrl: LIVE_T3, autoEnrollAll: true }, headers),
+  );
+  assert.equal(savedT3.status, 200);
+  assert.deepEqual(await savedT3.json(), { ok: true, oauthStartUrl: "/oauth/start" });
+  const savedHook = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/webhook`, { webhookUrl: HOOK, webhookSecret: HOOK_SECRET, test: true }, headers),
+  );
+  assert.equal(savedHook.status, 200);
+  assert.deepEqual(await savedHook.json(), { ok: true, ping: { outcome: "accepted" } });
+  assert.equal(hits[0]?.headers.authorization, `Bearer ${HOOK_SECRET}`);
+  const savedProxy = await fresh.fetch(
+    postJson(`${PUBLIC_BASE}/setup/api/proxy`, { enableMcpProxy: true, denyTools: ["pull_request_merge"] }, headers),
+  );
+  assert.equal(savedProxy.status, 200);
+  const proxyBody = (await savedProxy.json()) as { ok?: boolean; generatedSecret?: string; mcpUrl?: string };
+  assert.equal(proxyBody.ok, true);
+  assert.match(proxyBody.generatedSecret ?? "", /^[0-9a-f]{64}$/);
+  assert.equal(proxyBody.mcpUrl, `${PUBLIC_BASE}/mcp`);
+  assert.equal((await fresh.fetch(new Request(`${PUBLIC_BASE}/admin/status`))).status, 401);
+  assert.equal((await fresh.fetch(new Request(`${PUBLIC_BASE}/admin/sync`, { method: "POST" }))).status, 401);
+
+  const configured = harness().runtime;
+  const blockedBootstrap = await configured.fetch(
+    postJson("https://wake.example/setup/api/bootstrap", { password }, { origin: "https://wake.example" }),
+  );
+  assert.equal(blockedBootstrap.status, 409);
+  assert.deepEqual(await blockedBootstrap.json(), { error: "already initialized" });
+  assert.equal(configured.store.getSetupPasswordHash(), null);
+  const adminLogin = await configured.fetch(
+    postJson("https://wake.example/setup/api/login", { secret: ADMIN }, { origin: "https://wake.example" }),
+  );
+  assert.equal(adminLogin.status, 200);
+  assert.equal(
+    await verifySignedLinkToken({
+      secret: ADMIN,
+      token: cookieToken(cookiePair(adminLogin)),
+      purpose: SETUP_SESSION_PURPOSE,
+      nowSec: Math.floor(NOW / 1000),
+    }),
+    true,
+  );
 });
 
 test("setup posts reject a mismatched origin and a non-JSON content type", async () => {
   const { runtime } = harness();
   const pair = await login(runtime);
-  const paths = ["/setup/api/login", "/setup/api/logout", "/setup/api/t3", "/setup/api/webhook", "/setup/api/proxy"];
+  const paths = [
+    "/setup/api/login",
+    "/setup/api/logout",
+    "/setup/api/bootstrap",
+    "/setup/api/t3",
+    "/setup/api/webhook",
+    "/setup/api/proxy",
+  ];
   for (const path of paths) {
     const rejected = await runtime.fetch(
       postJson(`https://my-worker.example${path}`, { secret: ADMIN }, { origin: "https://evil.example", cookie: pair }),
@@ -921,6 +1091,80 @@ test("step 3 generates a proxy secret once and enforces the deny list", async ()
   saveUpstreamToken(dedicated);
   assert.equal((await dedicated.fetch(mcpCall(ENV_PROXY, "t3_thread_read"))).status, 200);
   assert.equal(dedicatedHits[0]?.headers.authorization, `Bearer ${UPSTREAM}`);
+});
+
+test("external internal hostnames are rejected and cron sync works after password bootstrap", async () => {
+  const seen: Request[] = [];
+  const bridge: CfDurableObjectNamespace = {
+    idFromName: (name) => ({ toString: () => name }),
+    get: () => ({
+      fetch: async (request: Request) => {
+        seen.push(request);
+        return new Response("forwarded", { status: 500 });
+      },
+    }),
+  };
+  const ctx = { waitUntil: () => undefined, passThroughOnException: () => undefined };
+  const env = { WAKE_BRIDGE: bridge } as CfEnv;
+  const external = await worker.fetch(new Request("https://wake-bridge.internal/admin/sync", { method: "POST" }), env, ctx);
+  assert.equal(external.status, 404);
+  assert.deepEqual(await external.json(), { error: "not found" });
+  const nested = await worker.fetch(new Request("https://evil.example.internal/setup"), env, ctx);
+  assert.equal(nested.status, 404);
+  assert.equal(seen.length, 0);
+  const forwarded = await worker.fetch(new Request("https://my-worker.example/setup"), env, ctx);
+  assert.equal(forwarded.status, 500);
+  assert.equal(seen.length, 1);
+
+  const server = createServer((_request, response) => {
+    response.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" });
+    response.end('{"error":"unauthorized"}');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("mcp mock has no port");
+  try {
+    const sql = new NodeSqlStorage(new DatabaseSync(":memory:"));
+    let durable: WakeBridgeDO;
+    const cronEnv = {
+      WAKE_BRIDGE: {
+        idFromName: (name: string) => {
+          assert.equal(name, "default");
+          return { toString: () => name };
+        },
+        get: () => durable,
+      },
+      T3_MCP_URL: `http://127.0.0.1:${address.port}/mcp`,
+    } as CfEnv;
+    durable = new WakeBridgeDO(
+      { storage: { sql, setAlarm: async () => undefined }, id: { toString: () => "default" } },
+      cronEnv,
+    );
+    await assert.rejects(
+      () => worker.scheduled({ scheduledTime: NOW, cron: "*/40 * * * *" }, cronEnv, ctx),
+      /sync failed status=401/,
+    );
+    const boot = await durable.fetch(
+      postJson(`${PUBLIC_BASE}/setup/api/bootstrap`, { password: "bootstrap-password" }),
+    );
+    assert.equal(boot.status, 200);
+    assert.equal((await durable.fetch(new Request(`${PUBLIC_BASE}/admin/sync`, { method: "POST" }))).status, 401);
+    await worker.scheduled({ scheduledTime: NOW, cron: "*/40 * * * *" }, cronEnv, ctx);
+    const internal = await durable.fetch(
+      new Request("https://wake-bridge.internal/admin/sync", { method: "POST" }),
+    );
+    assert.equal(internal.status, 200);
+    const body = (await internal.json()) as { ok?: boolean; ingress?: string; auth?: string };
+    assert.equal(body.ok, true);
+    assert.equal(body.auth, "reauth_required");
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
 });
 
 test("cloudflare runtime sources do not import node builtins", async () => {
