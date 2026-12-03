@@ -2,7 +2,7 @@ node_modules/
 data/
 .env
 .env.*
-!.env.example
+# Node CLI env template lives at deploy/node.env.example so Deploy to Cloudflare does not prompt for root .env.example keys.
 wrangler.local.toml
 *.local.toml
 *.sqlite
