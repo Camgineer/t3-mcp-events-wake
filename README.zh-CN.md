@@ -4,13 +4,14 @@
 
 [English](README.md) | **简体中文**
 
-一个默认只读的异步唤醒桥：将 **T3 Code MCP Events** 转换为唤醒通知。Cloudflare Workers 上的 `/setup` 可选 **ntfy.sh、Discord、Slack、飞书 / Lark、Telegram**，以及 **Grok Bot Routines、Cursor Automations 和任何 Bearer JSON Webhook**。Node CLI 仍发送 Bearer JSON。
+一个默认只读的异步唤醒桥：将 **T3 Code MCP Events** 转换为唤醒通知。Cloudflare Workers 的 `/setup` 与 Node CLI 都支持 **ntfy.sh、Discord、Slack、飞书 / Lark、Telegram**，以及 **Grok Bot Routines、Cursor Automations 和任何 Bearer JSON Webhook**。Node 侧通过 `WEBHOOK_KIND`（`bearer` | `ntfy` | `discord` | `slack` | `feishu` | `telegram`）和 `WEBHOOK_CHAT_ID` 选择渠道。
 
-- **Node CLI / Docker / systemd / launchd**：通过 `events/poll` 持续轮询。
-- **Cloudflare Workers（免费版即可运行，内置 Durable Object SQLite）**：优先协商 **SEP-3415 `events/subscribe`**（Standard Webhooks 实时推送、零轮询、40 分钟 Cron 自动续约）；当服务端仅支持轮询时自动回退到 `events/poll`。
+- **Node CLI / Docker / systemd / launchd**：通过 `events/poll` 持续轮询，渠道与 `/setup` 的 6 种预设相同。
+- **Cloudflare Workers（免费版即可运行，内置 Durable Object SQLite）**：优先协商 **SEP-3415 `events/subscribe`**（Standard Webhooks 实时推送、零轮询）；当服务端仅支持轮询时自动回退到 `events/poll`。
 - **v0.4 可选 `/mcp` 代理模式**：默认关闭（`ENABLE_MCP_PROXY=false`），开启后可作为统一 MCP 入口自动绑定线程并拦截指定高危工具。
 - **v0.6.1 内置 `/setup` 网页向导**：点击 **Deploy to Cloudflare** 时**不填任何 Secret、不填任何环境变量**。第一次打开页面时自己创建访问密码，全程在浏览器内完成 T3 连接、通知渠道校验与可选代理配置，**0 终端、0 Node 环境、0 `wrangler`**。
 - **v0.7.0 多渠道与双语**：6 种 1-URL / 少字段预设、按浏览器语言切换 **简体中文 / English**、最近事件面板，以及输入自动修正（补 `/mcp`、去掉 `Bearer ` 前缀、把 ntfy 主题名展开成 URL）。
+- **v0.8.0**：登录防爆破锁定、`*/25` Cron 双保险续约、多渠道同时推送，以及页面上的一键静音、修改密码、失败重发、立即同步。Deploy to Cloudflare 仍是零提示：所有 Secret 与环境变量都不要填。
 
 本仓库采用 MIT 开源协议。`package.json` 保留 `"private": true`（不发布到 npm），直接从 GitHub 仓库部署或安装即可。
 
@@ -21,7 +22,7 @@
 | **控制面** | Grok Bot（或其他连接 T3 Code MCP 的客户端） | 通过 `t3_thread_launch`、`t3_thread_send`、`t3_thread_wait`、`t3_thread_read` 发起和操控任务 |
 | **异步唤醒桥（本仓库）** | Cloudflare Workers / 本机 Node / Docker（见[部署方式](#部署方式)） | 监听 MCP Events 规范 `2026-07-28`（`io.modelcontextprotocol/events`），在任务结束、等待审批/输入或 CI 变化时向你的 Webhook 发送唤醒通知 |
 
-Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专门补齐这块缺口。本仓库不调用任何私有 Grok Bot API，只发送标准 Bearer JSON Webhook。
+Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专门补齐这块缺口。本仓库不调用任何私有 Grok Bot API。事件字段、去重与安全模型见 [docs/protocol.md](docs/protocol.md)。
 
 ---
 
@@ -32,6 +33,8 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
 
 > 提示：GitHub 渲染 Markdown 时会统一过滤 `target="_blank"`。建议按住 **Cmd**（macOS）或 **Ctrl**（Windows/Linux）点击按钮（或鼠标中键点击），在新标签页打开部署页，方便保留本页对照步骤。
+
+![/setup 完成态：已连接 T3、测试唤醒已接受](assets/setup-preview.svg)
 
 无需终端、无需安装 Node 22+、无需 `wrangler`、无需在 Cloudflare 填写任何 Secret 或环境变量，也无需手填 `PUBLIC_BASE_URL` 或 36 位 `ENVIRONMENT_ID` UUID。[`wrangler.toml`](wrangler.toml) 里的占位符保留原样即可，`/setup` 与自动发现会在 Worker 内部自动覆盖。完整路由与安全头细节见 [deploy/cloudflare.md](deploy/cloudflare.md)。
 
@@ -51,6 +54,7 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
    - **顶部总状态横幅**：完成第 1 步和第 2 步后，页面最顶部会亮起绿色 **「全部配置完成！」** 横幅。勾选 **监听全部线程** 时，新开启的 T3 线程会在收到首条实时推送时自动纳管，无需等待 Cron。
    - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 单入口调用 T3 并在发任务时自动绑定线程，展开此项开启 **启用 /mcp 代理**（**Enable /mcp proxy**），可勾选拦截高危工具（`pull_request_merge`、`pull_request_create`、`t3_project_delete` 或自定义工具名），保存后复制 MCP URL 和仅展示一次的 Bearer Token（点 **轮换 / Rotate** 可随时轮换）。
    - **最近事件**：同一页直接列出最近 10 条唤醒和投递状态。点 **刷新** 重新加载。
+   - **v0.8.0 控件**：同一页可一键静音、修改密码、失败重发、立即同步。连续输错访问密码会触发防爆破锁定。多渠道扇出会把同一次唤醒推到每个选中的渠道。Worker 用 `*/25` Cron 为订阅续约再加一层定时器。
 
 `ADMIN_SECRET` 只是可选退路。只有忘记页面密码、要用 CLI 调 `/admin/*`，或运行 `cf-init` 时，才在 Cloudflare Settings 里设置它。普通上手不要填。
 
@@ -141,7 +145,7 @@ npm start -- service install --apply
 - `npm start -- replay`（别名 `retry-failed`）：重放失败的 outbox 通知，支持 `--dry-run` 与 `--id`。
 - `npm start -- doctor --offline --json`：离线自检配置、Token 文件权限、单实例 PID 锁和 SQLite 存储。
 
-完整环境变量表、Webhook JSON 字段与重试退避策略、去重键设计（`settled:`、`input:`、`watch:`）及注册表生命周期规则，请参见英文主文档 [README.md](README.md) 与 [recipes/generic-webhook.md](recipes/generic-webhook.md)。
+`init`、`doctor`、`service`、`cf-init`、`register`、`replay`、`status`、systemd、launchd、Docker Compose 与 [`deploy/node.env.example`](deploy/node.env.example) 见 [docs/node-cli.md](docs/node-cli.md)。Webhook JSON、通知分类（`coding_round_finished`、`ci_succeeded`、`user_question` 等）、去重键（`settled:`、`input:`、`watch:`）、冷却与限流、安全模型见 [docs/protocol.md](docs/protocol.md)。接收端字段仍见 [recipes/generic-webhook.md](recipes/generic-webhook.md)。
 
 ---
 
@@ -167,7 +171,7 @@ npm start -- service install --apply
 
 | 运行时 | 配置文件 / 指南 | 事件接入方式 |
 | --- | --- | --- |
-| **Cloudflare Workers + Durable Object SQLite（推荐）** | [`wrangler.toml`](wrangler.toml)、[deploy/cloudflare.md](deploy/cloudflare.md) | SEP-3415 `events/subscribe` + Standard Webhooks 实时推送 + 40 分钟 Cron 自动续约；自动降级 `events/poll`；内置 `/setup` 网页与可选 `/mcp` 代理 |
+| **Cloudflare Workers + Durable Object SQLite（推荐）** | [`wrangler.toml`](wrangler.toml)、[deploy/cloudflare.md](deploy/cloudflare.md) | SEP-3415 `events/subscribe` + Standard Webhooks 实时推送 + `*/25` Cron 双保险续约；自动降级 `events/poll`；内置 `/setup` 网页与可选 `/mcp` 代理 |
 | **Linux 主机（systemd）** | [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service)、`npm start -- service install` | `events/poll` |
 | **macOS（launchd）** | [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist)、`npm start -- service install` | `events/poll` |
 | **Docker / PaaS** | [`Dockerfile`](Dockerfile)、[`docker-compose.yml`](docker-compose.yml) | `events/poll` |
@@ -176,7 +180,7 @@ npm start -- service install --apply
 
 | 模式 | 适用位置 | 调用方式 |
 | --- | --- | --- |
-| **默认只读唤醒旁路** | Node CLI、systemd、launchd、Docker 或 Cloudflare Workers 默认配置 | 客户端继续直连 T3 MCP；本桥只读事件并推送 Bearer JSON 唤醒 |
+| **默认只读唤醒旁路** | Node CLI、systemd、launchd、Docker 或 Cloudflare Workers 默认配置 | 客户端继续直连 T3 MCP；本桥只读事件并按所选渠道推送唤醒 |
 | **可选统一 MCP 代理** | 仅 Cloudflare Worker（`https://<worker>/mcp` 与 `/mcp/:target`） | 客户端把 MCP 指向 Worker；Worker 注入上游 T3 Token 转发、按 `MCP_PROXY_DENY_TOOLS` 拦截工具，并在调用 `t3_thread_launch`/`t3_thread_send` 时自动注册并绑定对应目标 |
 
 ---
@@ -189,7 +193,7 @@ npm test
 ```
 
 - `npm test` 通过进程内 Mock（含 SQLite shim）覆盖全部运行时逻辑，包含 Node 守护、CLI 向导、Workers `events/subscribe`、可选 `/mcp` 代理、`POST /admin/ping`、`cf-init`、零密钥 `/setup` 首启密码，以及 v0.7.0 的 6 种通知渠道、双语页面和最近事件（182 项测试全绿，不访问外网）。
-- Cloudflare Workers 免费版 + T3 Code `v0.1.13` 已完成实机端到端冒烟验证（OAuth PKCE 动态注册、SEP-3415 `events/subscribe` + Standard Webhooks challenge 握手、40 分钟 Cron 自动续约、真实 `thread.run_settled` 推送投递、可选 `/mcp` 代理拦截与转发、以及 `/setup` 网页登录与 CSRF 防护）。部署到你自己的账号后，建议仍通过 `/setup` 的 **Save & Send Test Wake** 或 `POST /admin/ping` 做一次自检。
+- Cloudflare Workers 免费版 + T3 Code `v0.1.13` 已完成实机端到端冒烟验证（OAuth PKCE 动态注册、SEP-3415 `events/subscribe` + Standard Webhooks challenge 握手、Cron 自动续约、真实 `thread.run_settled` 推送投递、可选 `/mcp` 代理拦截与转发、以及 `/setup` 网页登录与 CSRF 防护）。v0.8.0 起续约定时器为 `*/25`。部署到你自己的账号后，建议仍通过 `/setup` 的 **Save & Send Test Wake** 或 `POST /admin/ping` 做一次自检。
 
 ## 安全
 

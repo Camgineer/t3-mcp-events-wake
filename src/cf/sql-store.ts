@@ -85,6 +85,29 @@ const SETUP_MCP_PROXY_SECRET = "setup:mcp_proxy_secret";
 const SETUP_MCP_PROXY_DENY_TOOLS = "setup:mcp_proxy_deny_tools";
 const SETUP_PASSWORD_HASH = "setup:password_hash";
 const SETUP_SESSION_KEY = "setup:session_key";
+const SETUP_LOGIN_FAILURES = "setup:login_failures";
+const SETUP_LOGIN_LOCKED_UNTIL = "setup:login_locked_until";
+const LAST_SYNC_AT = "last_sync_at";
+const LAST_SYNC_ERROR = "last_sync_error";
+
+function metaNonNegativeInt(value: string | null): number {
+  if (value === null || !/^[0-9]+$/.test(value)) return 0;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return 0;
+  return parsed;
+}
+
+// 5 consecutive failures lock for 60s, then the window doubles, capped at 15 minutes.
+function setupLoginLockoutSeconds(failures: number): number {
+  if (!Number.isSafeInteger(failures) || failures < 5) return 0;
+  if (failures >= 9) return 900;
+  return 60 * 2 ** (failures - 5);
+}
+
+function safeSyncError(value: string | null): string | null {
+  if (value === "reauth_required" || value === "sync_failed") return value;
+  return null;
+}
 
 function parseDenyTools(raw: string): string[] | undefined {
   try {
@@ -782,5 +805,47 @@ export class SqlStore {
       this.setMeta(SETUP_SESSION_KEY, sessionKey);
       return true;
     });
+  }
+
+  loginLock(): { failures: number; lockedUntil: number } {
+    return {
+      failures: metaNonNegativeInt(this.getMeta(SETUP_LOGIN_FAILURES)),
+      lockedUntil: metaNonNegativeInt(this.getMeta(SETUP_LOGIN_LOCKED_UNTIL)),
+    };
+  }
+
+  recordLoginFailure(nowMs: number): { failures: number; retryAfterSec: number; lockedUntil: number } {
+    return this.transaction(() => {
+      const failures = metaNonNegativeInt(this.getMeta(SETUP_LOGIN_FAILURES)) + 1;
+      this.setMeta(SETUP_LOGIN_FAILURES, String(failures));
+      const retryAfterSec = setupLoginLockoutSeconds(failures);
+      if (retryAfterSec === 0) {
+        return {
+          failures,
+          retryAfterSec: 0,
+          lockedUntil: metaNonNegativeInt(this.getMeta(SETUP_LOGIN_LOCKED_UNTIL)),
+        };
+      }
+      const lockedUntil = Math.trunc(nowMs) + retryAfterSec * 1000;
+      this.setMeta(SETUP_LOGIN_LOCKED_UNTIL, String(lockedUntil));
+      return { failures, retryAfterSec, lockedUntil };
+    });
+  }
+
+  clearLoginLock(): void {
+    this.deleteMeta([SETUP_LOGIN_FAILURES, SETUP_LOGIN_LOCKED_UNTIL]);
+  }
+
+  recordLastSync(at: string, errorCode: string): void {
+    this.setMeta(LAST_SYNC_AT, at);
+    this.setMeta(LAST_SYNC_ERROR, safeSyncError(errorCode) ?? "");
+  }
+
+  lastSyncView(): { lastSyncAt: string | null; lastSyncError: string | null } {
+    const at = this.getMeta(LAST_SYNC_AT);
+    return {
+      lastSyncAt: at !== null && at.length > 0 ? at : null,
+      lastSyncError: safeSyncError(this.getMeta(LAST_SYNC_ERROR)),
+    };
   }
 }

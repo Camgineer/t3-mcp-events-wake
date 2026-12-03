@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
+import {
+  isReceiverKind,
+  normalizeNtfyUrl,
+  normalizeWebhookSecret,
+  type ChannelConfig,
+  type ReceiverKind,
+} from "./channels.ts";
 import type { Whitelist } from "./domain.ts";
 import type { EnrollmentRules } from "./policy.ts";
 
@@ -17,6 +24,8 @@ export type Config = {
   oauthTimeoutMs: number;
   webhookUrl: string;
   webhookSecret: string;
+  webhookKind?: ReceiverKind;
+  webhookChatId?: string;
   databasePath: string;
   registryPath: string;
   environmentId: string;
@@ -104,6 +113,8 @@ type FileConfig = {
   webhookUrl?: string;
   webhookSecret?: string;
   webhookSecretFile?: string | null;
+  webhookKind?: unknown;
+  webhookChatId?: unknown;
   databasePath?: string;
   registryPath?: string;
   environmentId?: string;
@@ -255,7 +266,16 @@ function firstString(
 export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
   const cwd = options?.cwd ?? process.cwd();
   const file = readFileConfig(cwd, env.CONFIG_PATH);
-  const webhookSecret = readWebhookSecret(cwd, env, file);
+  const webhookKind = readWebhookKind(env, file);
+  let webhookSecret = readWebhookSecret(cwd, env, file);
+  if (webhookKind !== "bearer") webhookSecret = normalizeWebhookSecret(webhookSecret);
+  let webhookUrl = pickString([env.GROK_BOT_WEBHOOK_URL, env.WEBHOOK_URL, file.webhookUrl], "");
+  if (webhookKind !== "bearer") webhookUrl = webhookUrl.trim();
+  if (webhookKind === "ntfy" && webhookUrl !== "") {
+    const normalized = normalizeNtfyUrl(webhookUrl);
+    if (normalized !== undefined) webhookUrl = normalized;
+  }
+  const webhookChatId = readWebhookChatId(env, file);
   const environmentFromFile = file.whitelistEnvironmentIds ?? [];
   const threadsFromFile = file.whitelistThreadIds ?? [];
   const runsFromFile = file.whitelistRunIds ?? [];
@@ -280,8 +300,10 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
       `http://127.0.0.1:${integer(env.OAUTH_CALLBACK_PORT, file.oauthCallbackPort ?? 8787)}/callback`,
     ),
     oauthTimeoutMs: integer(env.OAUTH_TIMEOUT_MS, file.oauthTimeoutMs ?? 600_000),
-    webhookUrl: pickString([env.GROK_BOT_WEBHOOK_URL, env.WEBHOOK_URL, file.webhookUrl], ""),
+    webhookUrl,
     webhookSecret,
+    webhookKind,
+    webhookChatId,
     databasePath: resolvePath(
       cwd,
       firstString(env.DATABASE_PATH, file.databasePath, join("data", "wake.sqlite")),
@@ -385,8 +407,7 @@ export function assertAuthConfig(config: Config): void {
 
 export function assertRuntimeConfig(config: Config): void {
   assertAuthConfig(config);
-  if (!config.webhookUrl) throw new Error("GROK_BOT_WEBHOOK_URL is required");
-  if (!config.webhookSecret) throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
+  assertChannelConfig(config);
   if (!config.environmentId) throw new Error("ENVIRONMENT_ID is required");
 }
 
@@ -394,19 +415,125 @@ export function resolveWebhookDelivery(
   config: Config,
   name: string | null,
 ): { url: string; secret: string } | undefined {
-  if (name === null || name.trim() === "") {
-    if (!config.webhookUrl || !config.webhookSecret) return undefined;
-    return { url: config.webhookUrl, secret: config.webhookSecret };
+  if (name !== null && name.trim() !== "") {
+    const target = config.webhookTargets[name];
+    if (!target || !target.url || !target.secret) return undefined;
+    return { url: target.url, secret: target.secret };
   }
-  const target = config.webhookTargets[name];
-  if (!target || !target.url || !target.secret) return undefined;
-  return { url: target.url, secret: target.secret };
+  return resolveDefaultDelivery(config);
+}
+
+export function defaultChannelConfig(
+  config: Config,
+  delivery: { url: string; secret: string },
+): ChannelConfig | undefined {
+  const kind = config.webhookKind ?? "bearer";
+  if (kind === "bearer") return undefined;
+  const chatId = (config.webhookChatId ?? "").trim();
+  return {
+    kind,
+    url: delivery.url,
+    secret: delivery.secret,
+    ...(chatId.length > 0 ? { chatId } : {}),
+  };
 }
 
 export function redactionSecrets(config: Config): string[] {
   const values = [config.webhookSecret, config.webhookUrl];
+  if ((config.webhookKind ?? "bearer") === "telegram" && config.webhookSecret.length > 0) {
+    const encoded = encodeURIComponent(config.webhookSecret);
+    if (encoded !== config.webhookSecret) values.push(encoded);
+  }
   for (const target of Object.values(config.webhookTargets)) {
     values.push(target.secret, target.url);
   }
   return values.filter((value) => value.length >= 4);
+}
+
+const WEBHOOK_KIND_ERROR = "WEBHOOK_KIND must be bearer, ntfy, discord, slack, feishu, or telegram";
+
+function optionalStringField(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error(`${label} must be a string`);
+  return value;
+}
+
+function readWebhookKind(env: ConfigEnv, file: FileConfig): ReceiverKind {
+  const fromFile = optionalStringField(file.webhookKind, "webhookKind");
+  const raw =
+    env.WEBHOOK_KIND !== undefined && env.WEBHOOK_KIND !== ""
+      ? env.WEBHOOK_KIND
+      : fromFile !== undefined && fromFile !== ""
+        ? fromFile
+        : undefined;
+  if (raw === undefined) return "bearer";
+  const trimmed = raw.trim();
+  if (!isReceiverKind(trimmed)) throw new Error(WEBHOOK_KIND_ERROR);
+  return trimmed;
+}
+
+function readWebhookChatId(env: ConfigEnv, file: FileConfig): string {
+  const fromFile = optionalStringField(file.webhookChatId, "webhookChatId");
+  if (env.WEBHOOK_CHAT_ID !== undefined && env.WEBHOOK_CHAT_ID !== "") return env.WEBHOOK_CHAT_ID.trim();
+  return (fromFile ?? "").trim();
+}
+
+function isHttpsNoUserinfo(value: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
+}
+
+function assertChannelConfig(config: Config): void {
+  const kind = config.webhookKind ?? "bearer";
+  switch (kind) {
+    case "bearer":
+      if (!config.webhookUrl) throw new Error("GROK_BOT_WEBHOOK_URL is required");
+      if (!config.webhookSecret) throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
+      return;
+    case "ntfy":
+      if (config.webhookUrl.trim() === "") throw new Error("GROK_BOT_WEBHOOK_URL is required");
+      if (!normalizeNtfyUrl(config.webhookUrl)) throw new Error("GROK_BOT_WEBHOOK_URL must be https");
+      return;
+    case "discord":
+    case "slack":
+    case "feishu":
+      if (config.webhookUrl.trim() === "") throw new Error("GROK_BOT_WEBHOOK_URL is required");
+      if (!isHttpsNoUserinfo(config.webhookUrl.trim())) throw new Error("GROK_BOT_WEBHOOK_URL must be https");
+      return;
+    case "telegram":
+      if (config.webhookSecret.trim() === "") throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
+      if ((config.webhookChatId ?? "").trim() === "") throw new Error("WEBHOOK_CHAT_ID is required");
+      return;
+    default: {
+      const unreachable: never = kind;
+      throw new Error(`${WEBHOOK_KIND_ERROR}: ${String(unreachable)}`);
+    }
+  }
+}
+
+function resolveDefaultDelivery(config: Config): { url: string; secret: string } | undefined {
+  const kind = config.webhookKind ?? "bearer";
+  if (kind === "bearer") {
+    if (!config.webhookUrl || !config.webhookSecret) return undefined;
+    return { url: config.webhookUrl, secret: config.webhookSecret };
+  }
+  if (kind === "telegram") {
+    const secret = config.webhookSecret.trim();
+    const chatId = (config.webhookChatId ?? "").trim();
+    if (secret.length === 0 || chatId.length === 0) return undefined;
+    return { url: config.webhookUrl.trim(), secret };
+  }
+  if (kind === "ntfy") {
+    const url = normalizeNtfyUrl(config.webhookUrl);
+    if (!url) return undefined;
+    return { url, secret: config.webhookSecret };
+  }
+  const url = config.webhookUrl.trim();
+  if (!isHttpsNoUserinfo(url)) return undefined;
+  return { url, secret: config.webhookSecret };
 }

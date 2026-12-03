@@ -847,6 +847,7 @@ export class WakeBridgeRuntime {
         updatedAt: row.updatedAt,
       })),
       mcpProxyEnabled: this.live().enableMcpProxy,
+      ...this.store.lastSyncView(),
     });
   }
 
@@ -1167,6 +1168,7 @@ export class WakeBridgeRuntime {
 
   async syncTick(): Promise<SyncResult> {
     let session: BridgeSession | undefined;
+    let syncError = "";
     try {
       this.pruneIfDue();
       await this.drain();
@@ -1185,16 +1187,23 @@ export class WakeBridgeRuntime {
       return { ingress: "poll", auth: "ok" };
     } catch (error) {
       if (error instanceof ReauthRequiredError) {
+        syncError = "reauth_required";
         await this.noteReauth(error.status);
         return { ingress: "skipped", auth: "reauth_required" };
       }
       if (UnauthorizedError.isInstance(error)) {
+        syncError = "reauth_required";
         await this.noteReauth(401);
         return { ingress: "skipped", auth: "reauth_required" };
       }
+      syncError = "sync_failed";
       throw error;
     } finally {
-      await session?.close().catch(() => undefined);
+      try {
+        this.store.recordLastSync(iso(this.clock), syncError);
+      } finally {
+        await session?.close().catch(() => undefined);
+      }
     }
   }
 
@@ -1659,8 +1668,23 @@ export class WakeBridgeRuntime {
     return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
   }
 
+  private loginLockedResponse(retryAfterSec: number): Response {
+    const seconds = Math.max(1, Math.trunc(retryAfterSec));
+    return json(
+      { error: "too many failed attempts", retryAfterSec: seconds },
+      429,
+      { "retry-after": String(seconds), "cache-control": "no-store" },
+    );
+  }
+
   private async setupLogin(request: Request, url: URL): Promise<Response> {
     if (!this.isSetupInitialized()) return json({ error: "unauthorized" }, 401);
+    const nowMs = this.clock.now();
+    const { lockedUntil } = this.store.loginLock();
+    // Reject before PBKDF2 (and before the admin-secret compare) while the window is open.
+    if (nowMs < lockedUntil) {
+      return this.loginLockedResponse(Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)));
+    }
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const presented = typeof body.secret === "string" ? body.secret : "";
@@ -1670,9 +1694,14 @@ export class WakeBridgeRuntime {
       const hash = this.store.getSetupPasswordHash();
       if (hash && hash.length > 0 && presented.length > 0) accepted = await verifyPassword(presented, hash);
     }
-    if (!accepted) return json({ error: "unauthorized" }, 401);
+    if (!accepted) {
+      const failure = this.store.recordLoginFailure(nowMs);
+      if (failure.retryAfterSec > 0) return this.loginLockedResponse(failure.retryAfterSec);
+      return json({ error: "unauthorized" }, 401);
+    }
     const signing = this.sessionSigningSecret();
     if (signing.length === 0) return json({ error: "unauthorized" }, 401);
+    this.store.clearLoginLock();
     this.notePublicBase(url);
     const token = await signedLinkToken({
       secret: signing,
@@ -1717,6 +1746,7 @@ export class WakeBridgeRuntime {
       outbox: this.store.counts(),
       registrationCount: this.store.listRegistrations().length,
       recentEvents: this.store.recentOutbox(10).map((row) => safeRecentEvent(row)),
+      ...this.store.lastSyncView(),
     });
   }
 

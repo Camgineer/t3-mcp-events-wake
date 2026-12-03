@@ -260,7 +260,9 @@ details .field:first-of-type { margin-block-start: 1rem; }
       authWord: "auth",
       registrations: "registrations",
       outboxPending: "outbox pending",
-      failedWord: "failed"
+      failedWord: "failed",
+      tooManyAttempts: "Too many failed attempts. Try again in {seconds}s.",
+      lastSync: "Last sync"
     },
     zh: {
       kicker: "T3 Wake Bridge",
@@ -373,7 +375,9 @@ details .field:first-of-type { margin-block-start: 1rem; }
       authWord: "登录状态",
       registrations: "登记",
       outboxPending: "待发送",
-      failedWord: "失败"
+      failedWord: "失败",
+      tooManyAttempts: "登录失败次数过多，请 {seconds} 秒后再试。",
+      lastSync: "上次同步"
     }
   };
 
@@ -713,6 +717,18 @@ details .field:first-of-type { margin-block-start: 1rem; }
       password.input.removeAttribute("aria-invalid");
       api("/setup/api/login", { secret: password.input.value }).then(function (result) {
         submit.disabled = false;
+        if (result.status === 429) {
+          var seconds = result.data && Number(result.data.retryAfterSec);
+          if (!Number.isFinite(seconds) || seconds < 1) seconds = 1;
+          seconds = Math.ceil(seconds);
+          var locked = t("tooManyAttempts").replace("{seconds}", String(seconds));
+          password.input.setAttribute("aria-invalid", "true");
+          error.hidden = false;
+          error.textContent = locked;
+          say(locked);
+          password.input.focus();
+          return;
+        }
         if (!result.ok) {
           password.input.setAttribute("aria-invalid", "true");
           error.hidden = false;
@@ -1050,6 +1066,19 @@ details .field:first-of-type { margin-block-start: 1rem; }
       eventsBox.replaceChildren(renderEvents(data));
     }
     paintEvents(state);
+    var footerP = el("p", { id: "setup-status" });
+    function paintStatus(data) {
+      var counts = (data && data.outbox) || {};
+      var at = data && typeof data.lastSyncAt === "string" ? data.lastSyncAt : "";
+      var line = t("ingress") + " " + ((data && data.activeIngress) || "idle") +
+        " · " + t("authWord") + " " + ((data && data.auth && data.auth.status) || "unknown") +
+        " · " + t("registrations") + " " + String((data && data.registrationCount) || 0) +
+        " · " + t("outboxPending") + " " + String(counts.pending || 0) +
+        " · " + t("failedWord") + " " + String(counts.failed || 0);
+      if (at) line += " · " + t("lastSync") + " " + at;
+      footerP.textContent = line;
+    }
+    paintStatus(state);
     var refresh = el("button", { type: "button", id: "events-refresh", className: "ghost", text: t("refresh") });
     refresh.addEventListener("click", function () {
       refresh.disabled = true;
@@ -1060,6 +1089,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
           return;
         }
         paintEvents(result.data || {});
+        paintStatus(result.data || {});
         say(t("refreshed"));
       }).catch(function () {
         refresh.disabled = false;
@@ -1075,7 +1105,6 @@ details .field:first-of-type { margin-block-start: 1rem; }
         renderLogin();
       });
     });
-    var counts = state.outbox || {};
     app.append(
       el("header", { className: "mast" },
         el("p", { className: "kicker", text: t("kicker") }),
@@ -1091,13 +1120,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
         el("div", { className: "actions" }, el("h2", { id: "events-title", text: t("eventsTitle") }), refresh),
         eventsBox
       ),
-      el("footer", {}, el("p", {
-        text: t("ingress") + " " + ingress +
-          " · " + t("authWord") + " " + ((state.auth && state.auth.status) || "unknown") +
-          " · " + t("registrations") + " " + String(state.registrationCount || 0) +
-          " · " + t("outboxPending") + " " + String(counts.pending || 0) +
-          " · " + t("failedWord") + " " + String(counts.failed || 0)
-      }))
+      el("footer", {}, footerP)
     );
   }
 

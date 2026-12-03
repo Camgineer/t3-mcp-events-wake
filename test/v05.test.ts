@@ -459,7 +459,7 @@ test("renderWranglerToml is valid, escaped, and free of secrets", () => {
   assert.match(rendered, /class_name = "WakeBridgeDO"/);
   assert.match(rendered, /tag = "v1"/);
   assert.match(rendered, /new_sqlite_classes = \["WakeBridgeDO"\]/);
-  assert.match(rendered, /crons = \["\*\/40 \* \* \* \*"\]/);
+  assert.match(rendered, /crons = \["\*\/25 \* \* \* \*"\]/);
   assert.match(rendered, /\[vars\]/);
   assert.equal(rendered.includes(String.raw`T3_MCP_URL = "https://mcp.example.invalid/a\"b\\c"`), true);
   assert.equal(rendered.includes(String.raw`MCP_PROXY_DENY_TOOLS = "say \"no\""`), true);

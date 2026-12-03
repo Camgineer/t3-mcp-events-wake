@@ -1,6 +1,7 @@
+import { postChannelWake } from "./channels.ts";
 import type { Clock } from "./clock.ts";
 import { iso } from "./clock.ts";
-import { resolveWebhookDelivery, type Config } from "./config.ts";
+import { defaultChannelConfig, resolveWebhookDelivery, type Config } from "./config.ts";
 import type { Wake } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { SEND_WINDOW_MS, type Store } from "./store.ts";
@@ -58,16 +59,28 @@ export async function replayFailed(input: {
       items.push({ id: row.id, target, action: "failed" });
       continue;
     }
-    const result = await postWake({
-      url: delivery.url,
-      secret: delivery.secret,
-      body,
-      dedupKey: row.dedupKey,
-      fetchImpl: input.fetchImpl,
-      clock: input.clock,
-      log: input.log,
-      timeoutMs: input.config.webhookTimeoutMs,
-    });
+    const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
+    const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
+    const result = channel
+      ? await postChannelWake({
+          channel,
+          body,
+          dedupKey: row.dedupKey,
+          fetchImpl: input.fetchImpl,
+          clock: input.clock,
+          log: input.log,
+          timeoutMs: input.config.webhookTimeoutMs,
+        })
+      : await postWake({
+          url: delivery.url,
+          secret: delivery.secret,
+          body,
+          dedupKey: row.dedupKey,
+          fetchImpl: input.fetchImpl,
+          clock: input.clock,
+          log: input.log,
+          timeoutMs: input.config.webhookTimeoutMs,
+        });
     const now = iso(input.clock);
     const action = result.outcome;
     input.store.transaction(() => {

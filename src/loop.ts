@@ -1,6 +1,7 @@
 import { noteAuth } from "./auth-state.ts";
+import { postChannelWake } from "./channels.ts";
 import { iso, type Clock } from "./clock.ts";
-import { resolveWebhookDelivery, type Config } from "./config.ts";
+import { defaultChannelConfig, resolveWebhookDelivery, type Config } from "./config.ts";
 import {
   allows,
   ingestEvent,
@@ -27,7 +28,7 @@ import {
   type EventsSession,
 } from "./session.ts";
 import { emptyRegistration, nextRegistration, runningRegistration, SEND_WINDOW_MS, type Store } from "./store.ts";
-import { outboxDelayMs, postWake, type FetchLike } from "./webhook.ts";
+import { outboxDelayMs, postWake, type FetchLike, type PostWakeResult } from "./webhook.ts";
 
 type LoopInput = {
   config: Config;
@@ -573,19 +574,33 @@ async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
       input.store.markOutbox(row.id, "failed", iso(input.clock), `webhook target unresolved: ${label}`);
       continue;
     }
-    let result;
+    const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
+    const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
+    let result: PostWakeResult;
     try {
-      result = await postWake({
-        url: delivery.url,
-        secret: delivery.secret,
-        body,
-        dedupKey: row.dedupKey,
-        fetchImpl: input.fetchImpl,
-        clock: input.clock,
-        log: input.log,
-        timeoutMs: input.config.webhookTimeoutMs,
-        signal: input.signal,
-      });
+      if (channel) {
+        result = await postChannelWake({
+          channel,
+          body,
+          dedupKey: row.dedupKey,
+          fetchImpl: input.fetchImpl,
+          clock: input.clock,
+          log: input.log,
+          timeoutMs: input.config.webhookTimeoutMs,
+        });
+      } else {
+        result = await postWake({
+          url: delivery.url,
+          secret: delivery.secret,
+          body,
+          dedupKey: row.dedupKey,
+          fetchImpl: input.fetchImpl,
+          clock: input.clock,
+          log: input.log,
+          timeoutMs: input.config.webhookTimeoutMs,
+          signal: input.signal,
+        });
+      }
     } catch (error) {
       releaseClaimed(input.store, claimed.slice(index));
       throw error;

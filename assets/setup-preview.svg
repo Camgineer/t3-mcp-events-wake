@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="560" viewBox="0 0 920 560" role="img" aria-labelledby="setupTitle setupDesc">
+  <title id="setupTitle">T3 Wake Bridge — Setup</title>
+  <desc id="setupDesc">Setup page after connect: green completion banner, T3 webhook connection, six notification channels with fan-out, and two accepted deliveries.</desc>
+  <rect width="920" height="560" fill="#f6f7f5"/>
+  <g font-family="ui-sans-serif, system-ui, sans-serif">
+    <text x="40" y="40" fill="#10241c" font-size="22" font-weight="700">T3 Wake Bridge — Setup</text>
+    <rect x="742" y="14" width="138" height="34" rx="17" fill="#ffffff" stroke="#c9d5d0"/>
+    <text x="770" y="36" fill="#52615c" font-size="13">中文</text>
+    <rect x="816" y="18" width="58" height="26" rx="13" fill="#115e4b"/>
+    <text x="845" y="36" fill="#ffffff" font-size="13" font-weight="700" text-anchor="middle">EN</text>
+
+    <rect x="40" y="60" width="840" height="46" rx="12" fill="#e7f5ef" stroke="#115e4b" stroke-width="1.5"/>
+    <text x="58" y="89" fill="#115e4b" font-size="15" font-weight="700">✅ Setup complete! Connected to T3 (webhook) and receiver saved</text>
+
+    <rect x="40" y="120" width="840" height="140" rx="14" fill="#ffffff" stroke="#d7e0db"/>
+    <text x="60" y="148" fill="#14202b" font-size="16" font-weight="700">Step 1 · Connect T3 Code</text>
+    <circle cx="500" cy="143" r="5" fill="#115e4b"/>
+    <text x="514" y="148" fill="#115e4b" font-size="13" font-weight="700">Connected · my-workstation · webhook</text>
+    <text x="60" y="174" fill="#52615c" font-size="12">T3 MCP URL</text>
+    <rect x="60" y="182" width="800" height="34" rx="8" fill="#f6f7f5" stroke="#d7e0db"/>
+    <text x="74" y="204" fill="#14202b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">https://t3.example.invalid/mcp</text>
+    <rect x="60" y="228" width="18" height="18" rx="4" fill="#115e4b"/>
+    <path d="M64 237 l4 4 l8 -9" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="88" y="242" fill="#14202b" font-size="14">Watch all threads</text>
+
+    <rect x="40" y="272" width="840" height="164" rx="14" fill="#ffffff" stroke="#d7e0db"/>
+    <text x="60" y="300" fill="#14202b" font-size="16" font-weight="700">Step 2 · Notification channel</text>
+    <rect x="60" y="312" width="800" height="34" rx="8" fill="#ffffff" stroke="#d7e0db"/>
+    <text x="74" y="334" fill="#14202b" font-size="13">ntfy.sh / Discord / Slack / Feishu / Telegram / Grok Bot</text>
+    <path d="M824 323 l6 6 l6 -6" fill="none" stroke="#115e4b" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="68" cy="366" r="4.5" fill="#115e4b"/>
+    <text x="82" y="371" fill="#115e4b" font-size="14" font-weight="700">Test wake accepted.</text>
+    <text x="60" y="394" fill="#52615c" font-size="12">Multi-channel fan-out</text>
+    <g fill="#e7f5ef" stroke="#115e4b">
+      <rect x="60" y="404" width="78" height="22" rx="11"/>
+      <rect x="146" y="404" width="78" height="22" rx="11"/>
+      <rect x="232" y="404" width="64" height="22" rx="11"/>
+      <rect x="304" y="404" width="70" height="22" rx="11"/>
+      <rect x="382" y="404" width="86" height="22" rx="11"/>
+      <rect x="476" y="404" width="86" height="22" rx="11"/>
+    </g>
+    <g fill="#115e4b" font-size="11" font-weight="700" text-anchor="middle">
+      <text x="99" y="419">ntfy.sh</text>
+      <text x="185" y="419">Discord</text>
+      <text x="264" y="419">Slack</text>
+      <text x="339" y="419">Feishu</text>
+      <text x="425" y="419">Telegram</text>
+      <text x="519" y="419">Grok Bot</text>
+    </g>
+
+    <rect x="40" y="448" width="840" height="92" rx="14" fill="#ffffff" stroke="#d7e0db"/>
+    <text x="60" y="472" fill="#14202b" font-size="16" font-weight="700">Recent events</text>
+    <circle cx="68" cy="496" r="4" fill="#115e4b"/>
+    <text x="84" y="501" fill="#14202b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">coding_round_finished</text>
+    <rect x="748" y="484" width="92" height="22" rx="11" fill="#115e4b"/>
+    <text x="794" y="499" fill="#ffffff" font-size="12" font-weight="700" text-anchor="middle">accepted</text>
+    <circle cx="68" cy="522" r="4" fill="#115e4b"/>
+    <text x="84" y="527" fill="#14202b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">daemon.ping</text>
+    <rect x="748" y="510" width="92" height="22" rx="11" fill="#115e4b"/>
+    <text x="794" y="525" fill="#ffffff" font-size="12" font-weight="700" text-anchor="middle">accepted</text>
+  </g>
+</svg>
