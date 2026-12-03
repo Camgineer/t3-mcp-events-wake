@@ -11,7 +11,7 @@
 - **v0.4 可选 `/mcp` 代理模式**：默认关闭（`ENABLE_MCP_PROXY=false`），开启后可作为统一 MCP 入口自动绑定线程并拦截指定高危工具。
 - **v0.6.1 内置 `/setup` 网页向导**：点击 **Deploy to Cloudflare** 时**不填任何 Secret、不填任何环境变量**。第一次打开页面时自己创建访问密码，全程在浏览器内完成 T3 连接、通知渠道校验与可选代理配置，**0 终端、0 Node 环境、0 `wrangler`**。
 - **v0.7.0 多渠道与双语**：6 种 1-URL / 少字段预设、按浏览器语言切换 **简体中文 / English**、最近事件面板，以及输入自动修正（补 `/mcp`、去掉 `Bearer ` 前缀、把 ntfy 主题名展开成 URL）。
-- **v0.8.0**：登录防爆破锁定、`*/25` Cron 双保险续约、多渠道同时推送，以及页面上的一键静音、修改密码、失败重发、立即同步。Deploy to Cloudflare 仍是零提示：所有 Secret 与环境变量都不要填。
+- **v0.8.0**：登录防爆破锁定、`*/25` Cron 双保险续约、多渠道同时推送（最多 16 个额外渠道）、页面上的一键静音、修改密码、失败重发、立即同步，以及子机器人在共享 `/mcp` 上自助登记。Deploy to Cloudflare 仍是零提示：所有 Secret 与环境变量都不要填。
 
 本仓库采用 MIT 开源协议。`package.json` 保留 `"private": true`（不发布到 npm），直接从 GitHub 仓库部署或安装即可。
 
@@ -52,7 +52,7 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
      - **Telegram**：填写 Bot Token 和 Chat ID。
      - **Grok Bot Routine / Cursor Automations / Bearer Webhook**：填写 URL 和 Bearer Secret。误粘贴的 `Authorization: Bearer ` 或 `Bearer ` 前缀会自动去掉；若测试失败会直接显示具体状态码（如 `HTTP 401`）。
    - **顶部总状态横幅**：完成第 1 步和第 2 步后，页面最顶部会亮起绿色 **「全部配置完成！」** 横幅。勾选 **监听全部线程** 时，新开启的 T3 线程会在收到首条实时推送时自动纳管，无需等待 Cron。
-   - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 单入口调用 T3 并在发任务时自动绑定线程，展开此项开启 **启用 /mcp 代理**（**Enable /mcp proxy**），可勾选拦截高危工具（`pull_request_merge`、`pull_request_create`、`t3_project_delete` 或自定义工具名），保存后复制 MCP URL 和仅展示一次的 Bearer Token（点 **轮换 / Rotate** 可随时轮换）。
+   - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 单入口调用 T3 并在发任务时自动绑定线程，展开此项开启 **启用 /mcp 代理**（**Enable /mcp proxy**），可勾选拦截高危工具（`pull_request_merge`、`pull_request_create`、`t3_project_delete` 或自定义工具名），保存后复制 MCP URL 和仅展示一次的 Bearer Token（点 **轮换 / Rotate** 可随时轮换）。多个子机器人共用这一个 `/mcp` URL 和代理 Bearer：每个子机器人自己创建 Webhook Routine，调用 `t3_wake_register_channel` 登记（最多 16 个额外渠道，`fanOut` 默认 false，只收回自己的线程），再用 `t3_wake_bind_thread` 绑定线程，或改用返回的 `/mcp/<name>`。不用把 URL 和 Secret 粘贴进 `/setup`。`MCP_PROXY_DENY_TOOLS` 可以隐藏这两个工具。
    - **最近事件**：同一页直接列出最近 10 条唤醒和投递状态。点 **刷新** 重新加载。
    - **v0.8.0 控件**：同一页可一键静音、修改密码、失败重发、立即同步。连续输错访问密码会触发防爆破锁定。多渠道扇出会把同一次唤醒推到每个选中的渠道。Worker 用 `*/25` Cron 为订阅续约再加一层定时器。
 
@@ -181,7 +181,7 @@ npm start -- service install --apply
 | 模式 | 适用位置 | 调用方式 |
 | --- | --- | --- |
 | **默认只读唤醒旁路** | Node CLI、systemd、launchd、Docker 或 Cloudflare Workers 默认配置 | 客户端继续直连 T3 MCP；本桥只读事件并按所选渠道推送唤醒 |
-| **可选统一 MCP 代理** | 仅 Cloudflare Worker（`https://<worker>/mcp` 与 `/mcp/:target`） | 客户端把 MCP 指向 Worker；Worker 注入上游 T3 Token 转发、按 `MCP_PROXY_DENY_TOOLS` 拦截工具，并在调用 `t3_thread_launch`/`t3_thread_send` 时自动注册并绑定对应目标 |
+| **可选统一 MCP 代理** | 仅 Cloudflare Worker（`https://<worker>/mcp` 与 `/mcp/:target`） | 客户端把 MCP 指向 Worker；Worker 注入上游 T3 Token 转发、按 `MCP_PROXY_DENY_TOOLS` 拦截工具，在 `tools/list` 中追加 `t3_wake_register_channel` 与 `t3_wake_bind_thread`，并在调用 `t3_thread_launch`/`t3_thread_send`/`t3_wake_bind_thread` 时自动注册并绑定对应目标 |
 
 ---
 

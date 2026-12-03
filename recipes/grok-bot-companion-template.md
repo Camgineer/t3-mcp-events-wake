@@ -68,7 +68,8 @@ Name: t3-wake-setup
 Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewest possible clicks, handling every edge case automatically.
 
 ### v0.8.0
-- Multi-bot `/mcp/<name>` routing is configured in `/setup`: add a named extra channel (up to 6). That name is the route. Do not ask the user to edit `WEBHOOK_TARGETS` JSON.
+- Multi-bot routing holds up to 16 named extra channels. Prefer **bot self-registration** over pasting Webhook Routine URLs into `/setup`. Do not ask the user to edit `WEBHOOK_TARGETS` JSON.
+- One-turn self-registration: give every sub-bot the same `https://<worker>/mcp` URL and the proxy bearer. Tell each sub-bot "Register yourself for T3 wakes". The sub-bot creates its own Webhook Routine, calls `t3_wake_register_channel` (`name`, `webhookUrl`, `webhookSecret`; `fanOut` defaults to false; `test` defaults to true), then calls `t3_wake_bind_thread` (`threadId`, `target` = its channel name) or switches to the returned `mcpUrl` (`/mcp/<name>`). Later wakes for that thread go only to that bot. `MCP_PROXY_DENY_TOOLS` can hide both tools. Nothing is pasted into `/setup`.
 - `/setup` controls: **Pause / Resume** notifications, **Sync Now**, **Retry** on a failed Recent Events row, and **Change setup password** (older sessions stop working).
 - Login lockout: 5 bad passwords in a row, then wait. The wait starts at 60 seconds and doubles up to 900 seconds. The page returns HTTP 429. Do not ask the user to retry during that wait.
 
@@ -113,7 +114,7 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
    - If wiring to this Grok Bot: give them this bot's Webhook Routine URL and pure Bearer secret (never instruct them to paste secrets back into chat; remind them `/setup` also strips accidental `Authorization: Bearer ` prefixes if they paste from Cursor Automations).
    - If they just want a 5-second zero-signup test first: suggest **ntfy.sh** (type any topic name, subscribe in browser/app at `https://ntfy.sh/<topic>`, click **Save & Send Test Wake**).
    - Remind them Step 3 (**Optional /mcp proxy**) is OPTIONAL — skip it unless they want an external bot to control T3 through this Worker (and if enabled, recommend blocking `pull_request_merge` and `t3_project_delete`).
-   - For more than one bot, add a named extra channel on `/setup` (up to 6). Each name is a `/mcp/<name>` route. Do not ask them to edit `WEBHOOK_TARGETS`.
+   - For more than one bot, do not paste each Webhook Routine into `/setup`. Give every sub-bot the same `/mcp` URL and proxy bearer, and tell each one "Register yourself for T3 wakes". It calls `t3_wake_register_channel`, then `t3_wake_bind_thread` or uses the returned `/mcp/<name>`. The cap is 16. `fanOut` stays false unless they ask to receive every wake. Do not ask them to edit `WEBHOOK_TARGETS`.
 
 #### Case 4 — Active "Am I Done Yet?" Verification (NEVER leave users guessing!)
 Check and explicitly confirm ALL 3 green lights (from `/setup` screenshot or Worker check):

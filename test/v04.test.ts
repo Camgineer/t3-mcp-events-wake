@@ -409,7 +409,18 @@ test("tools/list, t3_thread_read, GET, and DELETE pass through session headers",
   assert.equal(listed.status, 200);
   assert.equal(listed.headers.get("mcp-session-id"), "sess-list");
   assert.equal(listed.headers.get("mcp-protocol-version"), "2025-06-18");
-  assert.deepEqual(await listed.json(), listBody);
+  const listedJson = (await listed.json()) as {
+    jsonrpc: string;
+    id: number;
+    result: { tools: Array<{ name: string }> };
+  };
+  assert.equal(listedJson.jsonrpc, listBody.jsonrpc);
+  assert.equal(listedJson.id, listBody.id);
+  assert.deepEqual(listedJson.result.tools.slice(0, listBody.result.tools.length), listBody.result.tools);
+  assert.deepEqual(
+    listedJson.result.tools.slice(listBody.result.tools.length).map((tool) => tool.name),
+    ["t3_wake_register_channel", "t3_wake_bind_thread"],
+  );
 
   const read = await runtime.fetch(
     mcpRequest("/mcp", PROXY, {
@@ -879,7 +890,7 @@ test("deny list strips tools/list entries and blocks tools/call before upstream"
   const tools = (await listed.json()) as { result: { tools: Array<{ name: string }> } };
   assert.deepEqual(
     tools.result.tools.map((tool) => tool.name),
-    ["t3_thread_launch", "t3_thread_read"],
+    ["t3_thread_launch", "t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread"],
   );
   assert.equal(hits.length, 1);
 

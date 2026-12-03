@@ -79,7 +79,13 @@ import {
   removeExtraChannel,
   type ExtraChannel,
 } from "./extra-channels.ts";
-import { handleMcpProxy, type McpProxyRegistration } from "./mcp-proxy.ts";
+import {
+  handleMcpProxy,
+  WAKE_BIND_THREAD_TOOL,
+  WAKE_REGISTER_CHANNEL_TOOL,
+  type McpProxyRegistration,
+  type SyntheticToolOutcome,
+} from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
 import { renderSetupHtml } from "./setup-ui.ts";
 import { SEND_WINDOW_MS, SqlStore, type RecentOutboxRow, type SetupOverrides, type SubscriptionRow } from "./sql-store.ts";
@@ -218,6 +224,17 @@ function asString(value: unknown): string | undefined {
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function readOptionalText(
+  record: Record<string, unknown>,
+  key: string,
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return { ok: true, value: null };
+  const value = record[key];
+  if (typeof value !== "string") return { ok: false, error: `${key} must be a string` };
+  const trimmed = value.trim();
+  return { ok: true, value: trimmed.length > 0 ? trimmed : null };
 }
 
 function nullableString(record: Record<string, unknown>, key: string): string | null | undefined {
@@ -962,6 +979,7 @@ export class WakeBridgeRuntime {
       upstreamAccessToken: typeof accessToken === "string" && accessToken.length > 0 ? accessToken : undefined,
       onUpstreamReauth: (status) => this.noteReauth(status),
       onAutoRegister: (registration) => this.autoRegisterFromProxy(registration),
+      onSyntheticTool: (name, args) => this.syntheticMcpTool(name, args),
       extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
       ...(waitUntil ? { waitUntil } : {}),
       log: (line) => this.logLine(line),
@@ -1011,6 +1029,84 @@ export class WakeBridgeRuntime {
     } catch {
       this.logLine("mcp proxy refresh alarm failed");
     }
+  }
+
+  private async syntheticMcpTool(name: string, args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
+    if (name === WAKE_REGISTER_CHANNEL_TOOL) return this.registerChannelFromProxy(args);
+    if (name === WAKE_BIND_THREAD_TOOL) return this.bindThreadFromProxy(args);
+    return { isError: true, payload: { ok: false, error: "unknown tool" } };
+  }
+
+  private async registerChannelFromProxy(args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
+    if (Object.prototype.hasOwnProperty.call(args, "fanOut") && typeof args.fanOut !== "boolean") {
+      return { isError: true, payload: { ok: false, error: "fanOut must be a boolean" } };
+    }
+    if (Object.prototype.hasOwnProperty.call(args, "test") && typeof args.test !== "boolean") {
+      return { isError: true, payload: { ok: false, error: "test must be a boolean" } };
+    }
+    const body: Record<string, unknown> = {
+      name: args.name,
+      kind: args.kind === undefined ? "bearer" : args.kind,
+      fanOut: typeof args.fanOut === "boolean" ? args.fanOut : false,
+    };
+    if (Object.prototype.hasOwnProperty.call(args, "webhookUrl")) body.webhookUrl = args.webhookUrl;
+    if (Object.prototype.hasOwnProperty.call(args, "webhookSecret")) body.webhookSecret = args.webhookSecret;
+    if (Object.prototype.hasOwnProperty.call(args, "chatId")) body.chatId = args.chatId;
+    const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16));
+    if (!prepared.ok) return { isError: true, payload: { ok: false, error: prepared.error } };
+    this.store.setExtraChannels(prepared.channels);
+    const channel = extraChannelView(prepared.channel);
+    const payload: Record<string, unknown> = { ok: true, channel };
+    const base = this.live().publicBaseUrl.replace(/\/+$/, "");
+    if (base.startsWith("https://")) payload.mcpUrl = `${base}${channel.mcpPath}`;
+    const test = args.test === false ? false : true;
+    if (!test) return { isError: false, payload };
+    const result = await this.deliverPing(prepared.channel.name);
+    const ping: { outcome: "accepted" | "failed" | "unresolved"; status?: number } = { outcome: result.outcome };
+    if (result.outcome === "failed" && result.status !== undefined) ping.status = result.status;
+    payload.ping = ping;
+    return { isError: false, payload };
+  }
+
+  private async bindThreadFromProxy(args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
+    if (typeof args.threadId !== "string" || args.threadId.trim().length === 0) {
+      return { isError: true, payload: { ok: false, error: "threadId is required" } };
+    }
+    if (typeof args.target !== "string" || args.target.trim().length === 0) {
+      return { isError: true, payload: { ok: false, error: "target is required" } };
+    }
+    const threadId = args.threadId.trim();
+    const target = args.target.trim();
+    if (!this.knownProxyWakeTarget(target)) return { isError: true, payload: { ok: false, error: "unknown target" } };
+    let environmentId = this.live().environmentId;
+    if (Object.prototype.hasOwnProperty.call(args, "environmentId")) {
+      if (typeof args.environmentId !== "string") {
+        return { isError: true, payload: { ok: false, error: "environmentId must be a string" } };
+      }
+      const trimmed = args.environmentId.trim();
+      if (trimmed.length > 0) environmentId = trimmed;
+    }
+    if (environmentId.trim().length === 0) {
+      return { isError: true, payload: { ok: false, error: "environmentId is required" } };
+    }
+    const title = readOptionalText(args, "title");
+    if (!title.ok) return { isError: true, payload: { ok: false, error: title.error } };
+    const link = readOptionalText(args, "link");
+    if (!link.ok) return { isError: true, payload: { ok: false, error: link.error } };
+    await this.autoRegisterFromProxy({
+      environmentId,
+      threadId,
+      projectId: null,
+      title: title.value,
+      link: link.value,
+      webhookTarget: target,
+    });
+    return { isError: false, payload: { ok: true, threadId, environmentId, target } };
+  }
+
+  private knownProxyWakeTarget(target: string): boolean {
+    if (Object.hasOwn(this.live().webhookTargets, target)) return true;
+    return this.extraByName(target) !== undefined;
   }
 
   private async adminUnregister(request: Request): Promise<Response> {

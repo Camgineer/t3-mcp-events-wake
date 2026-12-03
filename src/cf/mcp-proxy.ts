@@ -4,6 +4,14 @@ import type { CfConfig } from "./config.ts";
 
 const TARGET_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 const WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
+export const WAKE_REGISTER_CHANNEL_TOOL = "t3_wake_register_channel";
+export const WAKE_BIND_THREAD_TOOL = "t3_wake_bind_thread";
+const SYNTHETIC_TOOL_NAMES = new Set<string>([WAKE_REGISTER_CHANNEL_TOOL, WAKE_BIND_THREAD_TOOL]);
+
+export type SyntheticToolOutcome = {
+  isError: boolean;
+  payload: Record<string, unknown>;
+};
 const REQUEST_HOP = new Set([
   "host",
   "connection",
@@ -36,6 +44,7 @@ export type McpProxyHandlerOptions = {
   upstreamAccessToken: string | undefined;
   onUpstreamReauth: (status: 401 | 403) => void | Promise<void>;
   onAutoRegister: (registration: McpProxyRegistration) => void | Promise<void>;
+  onSyntheticTool?: (name: string, args: Record<string, unknown>) => Promise<SyntheticToolOutcome>;
   extraTargets?: readonly string[];
   waitUntil?: (promise: Promise<unknown>) => void;
   log?: (line: string) => void;
@@ -76,10 +85,19 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
 
   let bodyText: string | undefined;
   let rpc: RpcCall | undefined;
+  let rewriteList = false;
+  let mergeUpstream: ((text: string) => string) | undefined;
   if (method === "POST") {
     bodyText = await options.request.text();
     const denied = deniedPolicyResponse(bodyText, options.config.mcpProxyDenyTools);
     if (denied) return denied;
+    rewriteList = bodyListsTools(bodyText);
+    const synthetic = await dispatchSynthetic(bodyText, options);
+    if (synthetic?.kind === "done") return synthetic.response;
+    if (synthetic?.kind === "forward") {
+      bodyText = synthetic.body;
+      mergeUpstream = synthetic.merge;
+    }
     rpc = parseRpc(bodyText);
   }
 
@@ -105,11 +123,10 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
 
   const watched =
     rpc?.method === "tools/call" && rpc.toolName !== undefined && WATCHED_TOOLS.has(rpc.toolName);
-  const filterTools = options.config.mcpProxyDenyTools.length > 0 && rpc?.method === "tools/list";
   const type = mediaType(upstream.headers.get("content-type"));
-  if (filterTools && type === "text/event-stream") {
+  if (rewriteList && type === "text/event-stream") {
     const text = await upstream.text();
-    const output = filterDeniedToolsSse(text, options.config.mcpProxyDenyTools);
+    const output = rewriteToolsListSse(text, options.config.mcpProxyDenyTools);
     return new Response(output, {
       status: upstream.status,
       headers: safeResponseHeaders(upstream.headers, { decoded: true, rewritten: output !== text }),
@@ -122,9 +139,8 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
   if (type === "application/json") {
     const text = await upstream.text();
     let output = text;
-    if (filterTools) {
-      output = filterDeniedTools(text, options.config.mcpProxyDenyTools) ?? text;
-    }
+    if (mergeUpstream) output = mergeUpstream(output);
+    if (rewriteList) output = rewriteToolsListMessage(output, options.config.mcpProxyDenyTools) ?? output;
     if (watched && rpc) await registerJson(output, rpc, route.target, options);
     return new Response(output, {
       status: upstream.status,
@@ -243,32 +259,99 @@ function payloadOf(result: unknown): Record<string, unknown> | undefined {
   return texts.find((item) => identifiedPayload(item)) ?? texts[0] ?? structured;
 }
 
-function filterDeniedTools(text: string, deny: readonly string[]): string | undefined {
+type ToolSchema = {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+};
+
+function syntheticToolSchemas(): ToolSchema[] {
+  return [
+    {
+      name: WAKE_REGISTER_CHANNEL_TOOL,
+      description:
+        "Register this bot as a named wake channel stored with the /setup extra channels. kind defaults to bearer. fanOut defaults to false so only this bot's threads are delivered here. test defaults to true and sends daemon.ping. webhookUrl is required for bearer, ntfy, discord, slack, and feishu. webhookSecret is required for bearer and telegram. chatId is required for telegram. The result never includes the webhook URL or secret.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", pattern: "^[a-zA-Z0-9._-]{1,64}$" },
+          kind: { type: "string", enum: ["bearer", "ntfy", "discord", "slack", "feishu", "telegram"] },
+          webhookUrl: { type: "string" },
+          webhookSecret: { type: "string" },
+          chatId: { type: "string" },
+          fanOut: { type: "boolean" },
+          test: { type: "boolean" },
+        },
+        required: ["name"],
+      },
+    },
+    {
+      name: WAKE_BIND_THREAD_TOOL,
+      description:
+        "Bind a thread so later wakes for that threadId route only to target. target is a registered extra channel name or a WEBHOOK_TARGETS key. environmentId defaults to the bridge environment.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          threadId: { type: "string" },
+          target: { type: "string" },
+          environmentId: { type: "string" },
+          title: { type: "string" },
+          link: { type: "string" },
+        },
+        required: ["threadId", "target"],
+      },
+    },
+  ];
+}
+
+function rewriteToolsListMessage(text: string, deny: readonly string[]): string | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
     return undefined;
   }
-  const record = asRecord(parsed);
+  if (!rewriteToolsListValue(parsed, deny)) return undefined;
+  return JSON.stringify(parsed);
+}
+
+function rewriteToolsListValue(value: unknown, deny: readonly string[]): boolean {
+  if (Array.isArray(value)) {
+    let changed = false;
+    for (const item of value) {
+      if (rewriteToolsListValue(item, deny)) changed = true;
+    }
+    return changed;
+  }
+  const record = asRecord(value);
   const result = record ? asRecord(record.result) : undefined;
-  if (!record || !result || !Array.isArray(result.tools)) return undefined;
+  if (!record || !result || !Array.isArray(result.tools)) return false;
   const blocked = new Set(deny);
-  result.tools = result.tools.filter((tool) => {
+  const tools = result.tools.filter((tool) => {
     const name = asRecord(tool)?.name;
     return typeof name !== "string" || !blocked.has(name);
   });
-  return JSON.stringify(record);
+  const present = new Set(
+    tools.map((tool) => asRecord(tool)?.name).filter((name): name is string => typeof name === "string"),
+  );
+  let changed = tools.length !== result.tools.length;
+  for (const tool of syntheticToolSchemas()) {
+    if (blocked.has(tool.name) || present.has(tool.name)) continue;
+    tools.push(tool);
+    changed = true;
+  }
+  result.tools = tools;
+  return changed;
 }
 
-function filterDeniedToolsSse(raw: string, deny: readonly string[]): string {
+function rewriteToolsListSse(raw: string, deny: readonly string[]): string {
   const parts = raw.split(/(\r?\n\r?\n)/);
   const out: string[] = [];
   for (let i = 0; i < parts.length; i += 2) {
     const block = parts[i] ?? "";
     const sep = parts[i + 1] ?? "";
     const data = sseData(block);
-    const filtered = data ? filterDeniedTools(data, deny) : undefined;
+    const filtered = data ? rewriteToolsListMessage(data, deny) : undefined;
     if (!filtered) {
       out.push(block, sep);
       continue;
@@ -278,6 +361,147 @@ function filterDeniedToolsSse(raw: string, deny: readonly string[]): string {
     out.push(nonData.join("\n"), sep);
   }
   return out.join("");
+}
+
+type SyntheticCall = { name: string; args: Record<string, unknown>; invalidArguments: boolean };
+
+function syntheticCall(record: Record<string, unknown> | undefined): SyntheticCall | undefined {
+  if (!record || record.method !== "tools/call") return undefined;
+  const params = asRecord(record.params);
+  if (!params || typeof params.name !== "string" || !SYNTHETIC_TOOL_NAMES.has(params.name)) return undefined;
+  if (params.arguments === undefined) return { name: params.name, args: {}, invalidArguments: false };
+  const args = asRecord(params.arguments);
+  if (!args) return { name: params.name, args: {}, invalidArguments: true };
+  return { name: params.name, args, invalidArguments: false };
+}
+
+function toolEnvelope(id: string | number | null, outcome: SyntheticToolOutcome): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    content: [{ type: "text", text: JSON.stringify(outcome.payload) }],
+    structuredContent: outcome.payload,
+  };
+  if (outcome.isError) result.isError = true;
+  return { jsonrpc: "2.0", id, result };
+}
+
+async function runSynthetic(
+  call: SyntheticCall,
+  options: McpProxyHandlerOptions,
+): Promise<SyntheticToolOutcome> {
+  if (call.invalidArguments) return { isError: true, payload: { ok: false, error: "arguments must be an object" } };
+  if (!options.onSyntheticTool) return { isError: true, payload: { ok: false, error: "tool unavailable" } };
+  try {
+    return await options.onSyntheticTool(call.name, call.args);
+  } catch {
+    options.log?.("mcp proxy synthetic tool failed");
+    return { isError: true, payload: { ok: false, error: "request failed" } };
+  }
+}
+
+type SyntheticDispatch =
+  | { kind: "done"; response: Response }
+  | { kind: "forward"; body: string; merge: (upstreamText: string) => string };
+
+async function dispatchSynthetic(raw: string, options: McpProxyHandlerOptions): Promise<SyntheticDispatch | undefined> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+  const batch = Array.isArray(parsed);
+  const items: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+  const syntheticAt: number[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    if (syntheticCall(asRecord(items[index]))) syntheticAt.push(index);
+  }
+  if (syntheticAt.length === 0) return undefined;
+  const localByIndex = new Map<number, Record<string, unknown>>();
+  for (const index of syntheticAt) {
+    const record = asRecord(items[index]);
+    const call = syntheticCall(record);
+    if (!record || !call) continue;
+    const id = record.id;
+    const rpcId = typeof id === "string" || typeof id === "number" ? id : null;
+    localByIndex.set(index, toolEnvelope(rpcId, await runSynthetic(call, options)));
+  }
+  if (syntheticAt.length === items.length) {
+    if (!batch) {
+      const only = localByIndex.get(0);
+      return {
+        kind: "done",
+        response: json(only ?? toolEnvelope(null, { isError: true, payload: { ok: false, error: "request failed" } }), 200),
+      };
+    }
+    const results: Record<string, unknown>[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const local = localByIndex.get(index);
+      if (local) results.push(local);
+    }
+    return { kind: "done", response: json(results, 200) };
+  }
+  const forwardItems = items.filter((_, index) => !localByIndex.has(index));
+  return {
+    kind: "forward",
+    body: JSON.stringify(forwardItems),
+    merge: (upstreamText) => mergeSyntheticBatch(items, localByIndex, upstreamText),
+  };
+}
+
+function mergeSyntheticBatch(
+  items: unknown[],
+  localByIndex: Map<number, Record<string, unknown>>,
+  upstreamText: string,
+): string {
+  let upstreamParsed: unknown;
+  try {
+    upstreamParsed = JSON.parse(upstreamText) as unknown;
+  } catch {
+    return upstreamText;
+  }
+  const upstreamItems = Array.isArray(upstreamParsed) ? upstreamParsed : [upstreamParsed];
+  const forwardedIndexes: number[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    if (!localByIndex.has(index)) forwardedIndexes.push(index);
+  }
+  const byForwardIndex = new Map<number, unknown>();
+  if (upstreamItems.length === forwardedIndexes.length) {
+    forwardedIndexes.forEach((index, offset) => {
+      byForwardIndex.set(index, upstreamItems[offset]);
+    });
+  } else {
+    const used = new Set<number>();
+    for (const index of forwardedIndexes) {
+      const id = asRecord(items[index])?.id;
+      let found = upstreamItems.findIndex((item, itemIndex) => !used.has(itemIndex) && asRecord(item)?.id === id);
+      if (found < 0) found = upstreamItems.findIndex((_, itemIndex) => !used.has(itemIndex));
+      if (found >= 0) {
+        used.add(found);
+        byForwardIndex.set(index, upstreamItems[found]);
+      }
+    }
+  }
+  const out: unknown[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const local = localByIndex.get(index);
+    if (local) {
+      out.push(local);
+      continue;
+    }
+    const upstream = byForwardIndex.get(index);
+    if (upstream !== undefined) out.push(upstream);
+  }
+  return JSON.stringify(out);
+}
+
+function bodyListsTools(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    return items.some((item) => asRecord(item)?.method === "tools/list");
+  } catch {
+    return false;
+  }
 }
 
 function rpcFromRecord(record: Record<string, unknown>): RpcCall {

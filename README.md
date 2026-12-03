@@ -6,7 +6,7 @@
 
 Read-only bridge that turns T3 Code MCP Events into a wake. `/setup` on Cloudflare Workers, and the Node CLI, deliver to **ntfy.sh, Discord, Slack, Feishu/Lark, Telegram, Grok Bot Routines, Cursor Automations, or any Bearer JSON webhook**. Node polls with `events/poll`. The Worker prefers SEP-3415 `events/subscribe` and falls back to poll. The optional `/mcp` proxy stays off unless you enable it.
 
-**v0.8.0** adds setup-password lockout, a `*/25` cron as a second subscription renewal, multi-channel fan-out, and `/setup` controls for mute, password change, failed-delivery retry, and sync now. Deploy to Cloudflare stays zero-prompt: leave every secret and env var untouched.
+**v0.8.0** adds setup-password lockout, a `*/25` cron as a second subscription renewal, multi-channel fan-out (up to 16 extra channels), `/setup` controls for mute, password change, failed-delivery retry, and sync now, and bot self-registration on the shared `/mcp` proxy. Deploy to Cloudflare stays zero-prompt: leave every secret and env var untouched.
 
 The repository is MIT. `package.json` keeps `"private": true`. Install from the GitHub repository URL.
 
@@ -38,7 +38,7 @@ No terminal, no Node, no `wrangler`, and no Cloudflare secrets. Leave every vari
    - **Step 2.** Pick a channel and **Save & Send Test Wake**. The card says the test was accepted or shows the HTTP status. A bare ntfy topic becomes `https://ntfy.sh/<topic>`. Discord, Slack, and Feishu/Lark need only a URL. Telegram needs a bot token and chat id. Bearer strips a pasted `Bearer ` prefix. Multi-channel fan-out delivers that same wake to every channel you include.
    - **Banner.** When T3 is connected and a receiver is saved, the green **Setup complete!** banner is shown. New threads enroll on their first event while watch-all is on.
    - **Controls.** Mute, change password, retry a failed delivery, and sync now are on the same page.
-   - **Step 3 (optional, collapsed).** Enable the `/mcp` proxy, deny tools such as `pull_request_merge`, and copy the one-time bearer token. **Rotate** replaces it.
+   - **Step 3 (optional, collapsed).** Enable the `/mcp` proxy, deny tools such as `pull_request_merge`, and copy the one-time bearer token. **Rotate** replaces it. Sub-bots can register themselves on that shared URL: each bot creates its Webhook Routine, calls `t3_wake_register_channel`, then calls `t3_wake_bind_thread` or switches to the returned `/mcp/<name>`. Nothing is pasted into `/setup`. `fanOut` defaults to false, so each bot gets only its own threads. The extra-channel cap is 16. `MCP_PROXY_DENY_TOOLS` can hide both tools.
    - **Recent events.** The last 10 wakes and each delivery status. **Refresh** reloads them.
 
 The Worker cron is `*/25 * * * *`. It renews the subscribe lease as a second timer beside the subscription itself.
@@ -138,7 +138,7 @@ The bridge only delivers. The routine prompt decides what happens next.
 | Mode | Where | What the caller does |
 | --- | --- | --- |
 | Default read-only sidecar | Node, systemd, launchd, Docker, or the Worker ingress above | Keeps its own T3 MCP session. This repo reads events and posts a wake |
-| Optional `/mcp` proxy | `https://<worker>/mcp` on the Worker only | Sends MCP to the Worker. The Worker forwards with the stored OAuth token, applies `MCP_PROXY_DENY_TOOLS`, and can bind a thread from `t3_thread_launch` or `t3_thread_send` |
+| Optional `/mcp` proxy | `https://<worker>/mcp` on the Worker only | Sends MCP to the Worker. The Worker forwards with the stored OAuth token, applies `MCP_PROXY_DENY_TOOLS`, appends `t3_wake_register_channel` and `t3_wake_bind_thread`, and can bind a thread from `t3_thread_launch`, `t3_thread_send`, or `t3_wake_bind_thread` |
 
 The proxy returns 404 until it is enabled. Header and status details are in [deploy/cloudflare.md](deploy/cloudflare.md).
 

@@ -9,7 +9,7 @@ import {
 } from "./channels.ts";
 
 export const EXTRA_CHANNELS_META = "setup:extra_channels";
-export const MAX_EXTRA_CHANNELS = 6;
+export const MAX_EXTRA_CHANNELS = 16;
 export const EXTRA_CHANNEL_NAME = /^[a-zA-Z0-9._-]{1,64}$/;
 
 export type ExtraChannel = {

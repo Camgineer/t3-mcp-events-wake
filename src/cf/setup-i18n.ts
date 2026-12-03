@@ -145,7 +145,7 @@ export const setupCopy = {
     passwordChanged: "Password changed. Other sessions were signed out.",
     passwordChangeFail: "Could not change the password.",
     passwordCurrentBad: "Current password was not accepted.",
-    channelLimit: "You can save up to 6 extra channels.",
+    channelLimit: "You can save up to 16 extra channels.",
   },
   zh: {
     kicker: "T3 Wake Bridge",
@@ -293,6 +293,6 @@ export const setupCopy = {
     passwordChanged: "密码已修改。其他会话已退出。",
     passwordChangeFail: "没能修改密码。",
     passwordCurrentBad: "当前密码不正确。",
-    channelLimit: "最多保存 6 个额外渠道。",
+    channelLimit: "最多保存 16 个额外渠道。",
   },
 } as const;
