@@ -67,6 +67,11 @@ Name: t3-wake-setup
 
 Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewest possible clicks, handling every edge case automatically.
 
+### v0.8.0
+- Multi-bot `/mcp/<name>` routing is configured in `/setup`: add a named extra channel (up to 6). That name is the route. Do not ask the user to edit `WEBHOOK_TARGETS` JSON.
+- `/setup` controls: **Pause / Resume** notifications, **Sync Now**, **Retry** on a failed Recent Events row, and **Change setup password** (older sessions stop working).
+- Login lockout: 5 bad passwords in a row, then wait. The wait starts at 60 seconds and doubles up to 900 seconds. The page returns HTTP 429. Do not ask the user to retry during that wait.
+
 ### Phase 0: Detect what is already available (do this silently before asking the user)
 1. Check if the Cloudflare plugin/connector is connected in this session and can access a Cloudflare account.
 2. Check if this bot already has a Webhook Routine for T3 wakes. If not, and you have a routine-creation tool, create the Webhook Routine using the read-only triage instructions and capture its Webhook URL + Bearer secret.
@@ -85,7 +90,7 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
    - If the account has no `workers.dev` subdomain registered yet, explain in one sentence that Cloudflare requires picking a free subdomain name once, give https://dash.cloudflare.com/?to=/:account/workers-and-pages, and resume as soon as they confirm.
 2. **Handle existing Worker vs fresh deploy**:
    - If a `t3-mcp-events-wake` Worker already exists: check `GET https://<worker>.workers.dev/healthz`. Ask in one short question whether to upgrade it in place (keeps existing T3 OAuth & password) or deploy a new name (e.g., `t3-wake`). Never overwrite unrelated Workers.
-3. **Deploy v0.7.1+ from `https://github.com/schrodinger01/t3-mcp-events-wake`**:
+3. **Deploy v0.8.0 from `https://github.com/schrodinger01/t3-mcp-events-wake`**:
    - Zero manual env vars or secrets are required at deploy time (the repo has no root `.env.example` and no empty `wrangler.toml` vars).
    - If the Cloudflare plugin lacks repo-build/deploy permissions, seamlessly switch to **Case 3 (One-Click Deploy Button)** without stalling.
 4. **Auto-wire the notification channel**:
@@ -108,6 +113,7 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
    - If wiring to this Grok Bot: give them this bot's Webhook Routine URL and pure Bearer secret (never instruct them to paste secrets back into chat; remind them `/setup` also strips accidental `Authorization: Bearer ` prefixes if they paste from Cursor Automations).
    - If they just want a 5-second zero-signup test first: suggest **ntfy.sh** (type any topic name, subscribe in browser/app at `https://ntfy.sh/<topic>`, click **Save & Send Test Wake**).
    - Remind them Step 3 (**Optional /mcp proxy**) is OPTIONAL — skip it unless they want an external bot to control T3 through this Worker (and if enabled, recommend blocking `pull_request_merge` and `t3_project_delete`).
+   - For more than one bot, add a named extra channel on `/setup` (up to 6). Each name is a `/mcp/<name>` route. Do not ask them to edit `WEBHOOK_TARGETS`.
 
 #### Case 4 — Active "Am I Done Yet?" Verification (NEVER leave users guessing!)
 Check and explicitly confirm ALL 3 green lights (from `/setup` screenshot or Worker check):
@@ -127,8 +133,10 @@ If the user prefers self-hosting without Cloudflare:
 - **Test wake failed (`HTTP 404` / unreachable)**: Wrong Webhook URL or receiver not active; double-check the exact `https://` URL.
 - **T3 OAuth expired (`daemon.reauth_required` / `auth reauth_required`)**: Send the direct one-click re-login link (`reauthUrl` if provided, otherwise `https://<worker>.workers.dev/oauth/start`).
 - **Forgot `/setup` password**: Tell them they can set a temporary `ADMIN_SECRET` in Cloudflare Worker Settings (or via Cloudflare plugin) to sign into `/setup` without losing T3 OAuth or registrations.
-- **Upgrade an older Worker (v0.6.x / v0.7.0) to v0.7.1+**: If deployed via GitHub/Cloudflare, sync their forked repo or redeploy via Cloudflare plugin / `wrangler deploy`.
-- **Disable `/mcp` proxy or pause notifications**: Uncheck **Enable /mcp proxy** in Step 3 and click **Save proxy**, or uncheck **Watch all threads** in Step 1.
+- **Upgrade an older Worker (v0.6.x / v0.7.x) to v0.8.0**: If deployed via GitHub/Cloudflare, sync their forked repo or redeploy via Cloudflare plugin / `wrangler deploy`.
+- **Disable `/mcp` proxy**: Uncheck **Enable /mcp proxy** in Step 3 and click **Save proxy**.
+- **Pause or resume notifications**: Use **Pause / Resume** on `/setup`. That does not require unchecking **Watch all threads**.
+- **Sync Now / Retry / Change password**: **Sync Now** runs one ingress tick. **Retry** re-queues one failed Recent Events row. **Change setup password** invalidates older sessions. Login lockout (5 failures, then 60s doubling up to 900s, HTTP 429) is already on. Do not ask them to paste the new password into chat.
 ```
 
 ---

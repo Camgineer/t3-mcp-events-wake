@@ -2,7 +2,7 @@ import { constantTimeEqual } from "../standard-webhooks.ts";
 import type { FetchLike } from "../webhook.ts";
 import type { CfConfig } from "./config.ts";
 
-const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const TARGET_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 const WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
 const REQUEST_HOP = new Set([
   "host",
@@ -36,6 +36,7 @@ export type McpProxyHandlerOptions = {
   upstreamAccessToken: string | undefined;
   onUpstreamReauth: (status: 401 | 403) => void | Promise<void>;
   onAutoRegister: (registration: McpProxyRegistration) => void | Promise<void>;
+  extraTargets?: readonly string[];
   waitUntil?: (promise: Promise<unknown>) => void;
   log?: (line: string) => void;
 };
@@ -62,7 +63,7 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
   if (!(await bearerMatches(presented, options.config.mcpProxySecret))) {
     return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
   }
-  if (route.target !== null && !Object.hasOwn(options.config.webhookTargets, route.target)) {
+  if (route.target !== null && !knownProxyTarget(route.target, options.config, options.extraTargets)) {
     return json({ error: "not found" }, 404);
   }
   const method = options.request.method.toUpperCase();
@@ -427,6 +428,11 @@ function sseData(event: string): string | undefined {
   if (data.length === 0) return undefined;
   const joined = data.join("\n");
   return joined.length > 0 ? joined : undefined;
+}
+
+function knownProxyTarget(target: string, config: CfConfig, extraTargets: readonly string[] | undefined): boolean {
+  if (Object.hasOwn(config.webhookTargets, target)) return true;
+  return (extraTargets ?? []).includes(target);
 }
 
 function json(body: unknown, status: number, extra?: HeadersInit): Response {

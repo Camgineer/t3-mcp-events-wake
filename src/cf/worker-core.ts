@@ -41,7 +41,6 @@ import {
   type WebhookSelection,
 } from "../subscribe.ts";
 import {
-  constantTimeEqual,
   generateWebhookSecret,
   REAUTH_LINK_PURPOSE,
   REAUTH_LINK_TTL_SEC,
@@ -61,8 +60,25 @@ import {
   type DeliveryResult,
   type ReceiverKind,
 } from "./channels.ts";
+import {
+  clearSetupCookie,
+  hashPassword,
+  isHttpsNoUserinfo,
+  parseCookie,
+  randomHex,
+  secretEqual,
+  SETUP_COOKIE_NAME,
+  setupCookie,
+  verifyPassword,
+} from "./auth-crypto.ts";
 import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
+import {
+  extraChannelView,
+  prepareExtraChannel,
+  removeExtraChannel,
+  type ExtraChannel,
+} from "./extra-channels.ts";
 import { handleMcpProxy, type McpProxyRegistration } from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
 import { renderSetupHtml } from "./setup-ui.ts";
@@ -70,7 +86,7 @@ import { SEND_WINDOW_MS, SqlStore, type RecentOutboxRow, type SetupOverrides, ty
 
 const PLACEHOLDER_ENVIRONMENT_ID = "00000000-0000-4000-8000-000000000000";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const SETUP_COOKIE_NAME = "t3_wake_session";
+export { SETUP_COOKIE_NAME, hashPassword, verifyPassword };
 export const SETUP_SESSION_PURPOSE = "setup_session";
 export const SETUP_SESSION_TTL_SEC = 43_200;
 const REAUTH_ALERT_WINDOW_MS = 86_400_000;
@@ -79,6 +95,7 @@ const PRUNE_INTERVAL_MS = 3_600_000;
 const AUTO_ENROLL_INTERVAL_MS = 30_000;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const MAX_CHALLENGE_BYTES = 8 * 1024;
+const HUMAN_KINDS = new Set<ReceiverKind>(["ntfy", "discord", "slack", "feishu", "telegram"]);
 
 export type BridgeSession = {
   listEvents(): Promise<ListedEventType[]>;
@@ -173,125 +190,13 @@ function present(value: string | undefined): string | undefined {
   return value;
 }
 
-function isHttpsNoUserinfo(value: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return false;
-  }
-  return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
-}
 
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = "";
-  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
-  return hex;
-}
-
-function hexToBytes(hex: string): Uint8Array | undefined {
-  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return undefined;
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let index = 0; index < bytes.length; index += 1) {
-    const parsed = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
-    if (!Number.isInteger(parsed)) return undefined;
-    bytes[index] = parsed;
-  }
-  return bytes;
-}
-
-function bufferOf(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return bytesToHex(bytes);
-}
-
-const PBKDF2_ITERATIONS = 100_000;
-const PBKDF2_BITS = 256;
-
-async function derivePbkdf2(password: string, salt: Uint8Array, iterations: number, bits: number): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey("raw", bufferOf(new TextEncoder().encode(password)), "PBKDF2", false, ["deriveBits"]);
-  const derived = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: bufferOf(salt), iterations },
-    key,
-    bits,
-  );
-  return new Uint8Array(derived);
-}
-
-export async function hashPassword(password: string): Promise<string> {
-  const salt = new Uint8Array(16);
-  crypto.getRandomValues(salt);
-  const hash = await derivePbkdf2(password, salt, PBKDF2_ITERATIONS, PBKDF2_BITS);
-  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(hash)}`;
-}
-
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const parts = stored.split("$");
-  if (parts.length !== 4) return false;
-  const algorithm = parts[0];
-  const iterationsRaw = parts[1];
-  const saltHex = parts[2];
-  const hashHex = parts[3];
-  if (algorithm !== "pbkdf2_sha256" || iterationsRaw === undefined || saltHex === undefined || hashHex === undefined) {
-    return false;
-  }
-  if (!/^[0-9]+$/.test(iterationsRaw)) return false;
-  const iterations = Number(iterationsRaw);
-  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1_000_000) return false;
-  const salt = hexToBytes(saltHex);
-  const expected = hexToBytes(hashHex);
-  if (!salt || !expected || salt.byteLength < 8 || salt.byteLength > 64 || expected.byteLength < 16 || expected.byteLength > 64) {
-    return false;
-  }
-  const actual = await derivePbkdf2(password, salt, iterations, expected.byteLength * 8);
-  return constantTimeEqual(actual, expected);
-}
-
-function setupCookie(token: string, maxAge: number): string {
-  return `${SETUP_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
-}
-
-function clearSetupCookie(): string {
-  return `${SETUP_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
-}
-
-function readCookie(request: Request, name: string): string | undefined {
-  const header = request.headers.get("cookie");
-  if (!header) return undefined;
-  for (const part of header.split(";")) {
-    const trimmed = part.trim();
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    if (trimmed.slice(0, eq) !== name) continue;
-    const raw = trimmed.slice(eq + 1);
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-  return undefined;
-}
 
 function html(message: string, status = 200): Response {
   return new Response(`<!doctype html><title>Sign-in</title><p>${message}</p>`, {
     status,
     headers: { "content-type": "text/html; charset=utf-8" },
   });
-}
-
-async function secretEqual(left: string, right: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const digest = async (value: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
-  const [a, b] = await Promise.all([digest(left), digest(right)]);
-  return constantTimeEqual(a, b);
 }
 
 function bearerToken(request: Request): string | undefined {
@@ -399,6 +304,15 @@ function targetLabel(name: string | null): string {
   return name && name.length > 0 ? name : "default";
 }
 
+function isThreadWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody): body is Wake["body"] {
+  return body.eventType !== "daemon.ping" && body.eventType !== "daemon.reauth_required" && body.threadId.length > 0;
+}
+
+function wakeTitleBlank(body: Wake["body"]): boolean {
+  const title = body.title;
+  return typeof title !== "string" || title.trim().length === 0;
+}
+
 function httpsOnly(value: unknown): string | null {
   if (typeof value !== "string" || !value.startsWith("https://")) return null;
   try {
@@ -502,12 +416,19 @@ export class WakeBridgeRuntime {
     if (sessionKey && sessionKey.length >= 4) secrets.push(sessionKey);
     const passwordHash = this.store.getSetupPasswordHash();
     if (passwordHash && passwordHash.length >= 4) secrets.push(passwordHash);
+    for (const channel of this.store.getExtraChannels()) {
+      for (const value of [channel.url, channel.secret, channel.chatId]) {
+        if (value && value.length >= 4) secrets.push(value);
+      }
+    }
     this.sink.log(redact(line, secrets));
   }
 
   private sessionSigningSecret(): string {
+    const key = this.store.getSetupSessionKey();
+    if (this.hasBootstrapPassword() && key && key.length > 0) return key;
     if (this.live().adminSecret.length > 0) return this.live().adminSecret;
-    return this.store.getSetupSessionKey() ?? "";
+    return key ?? "";
   }
 
   hasBootstrapPassword(): boolean {
@@ -647,24 +568,155 @@ export class WakeBridgeRuntime {
     return channel;
   }
 
-  private async deliverWake(
+  private channelOf(extra: ExtraChannel): ChannelConfig {
+    return {
+      kind: extra.kind,
+      url: extra.url,
+      secret: extra.secret,
+      ...(extra.chatId ? { chatId: extra.chatId } : {}),
+    };
+  }
+
+  private extraByName(name: string): ExtraChannel | undefined {
+    return this.store.getExtraChannels().find((channel) => channel.name === name);
+  }
+
+  private humanReady(channel: ChannelConfig): boolean {
+    return HUMAN_KINDS.has(channel.kind) && isChannelConfigured(channel);
+  }
+
+  private humanDestination(target: string | null): boolean {
+    if (target === null) {
+      if (this.humanReady(this.defaultChannel())) return true;
+      return this.store.getExtraChannels().some((extra) => extra.fanOut && this.humanReady(this.channelOf(extra)));
+    }
+    const extra = this.extraByName(target);
+    if (extra) return this.humanReady(this.channelOf(extra));
+    return false;
+  }
+
+  private namedTargetReady(target: string): boolean {
+    const extra = this.extraByName(target);
+    if (extra) return isChannelConfigured(this.channelOf(extra));
+    return resolveCfWebhook(this.live(), target) !== undefined;
+  }
+
+  private storedThreadTitle(environmentId: string, threadId: string): string | undefined {
+    for (const row of this.store.listRegistrations()) {
+      if (row.environmentId !== environmentId || row.threadId !== threadId) continue;
+      const title = row.title?.trim() ?? "";
+      if (title.length > 0) return title;
+    }
+    return undefined;
+  }
+
+  private cacheThreadTitle(environmentId: string, threadId: string, title: string): void {
+    for (const row of this.store.listRegistrations()) {
+      if (row.environmentId !== environmentId || row.threadId !== threadId) continue;
+      if ((row.title ?? "").trim().length > 0) continue;
+      this.store.upsertRegistration({ ...row, title });
+    }
+  }
+
+  private async fetchThreadTitle(environmentId: string, threadId: string): Promise<string | undefined> {
+    let session: BridgeSession | undefined;
+    try {
+      session = await this.sessionFactory(this.provider(() => undefined), this.live());
+      const read = await session.readThread({ environmentId, threadId });
+      if (!read.available) return undefined;
+      const title = read.view.title?.trim() ?? "";
+      if (title.length === 0) return undefined;
+      try {
+        this.cacheThreadTitle(environmentId, threadId, title);
+      } catch {
+        // Title caching is best-effort. Delivery still uses the fetched title.
+      }
+      return title;
+    } catch {
+      return undefined;
+    } finally {
+      await session?.close().catch(() => undefined);
+    }
+  }
+
+  private async enrichWakeBody(
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
     target: string | null,
+  ): Promise<Wake["body"] | DaemonPingBody | ReauthAlertBody> {
+    if (!isThreadWake(body) || !wakeTitleBlank(body) || !this.humanDestination(target)) return body;
+    const environmentId = body.environmentId.length > 0 ? body.environmentId : this.live().environmentId;
+    const stored = this.storedThreadTitle(environmentId, body.threadId);
+    if (stored) return { ...body, title: stored };
+    if (this.store.authView().status !== "ok") return body;
+    const fetched = await this.fetchThreadTitle(environmentId, body.threadId);
+    if (!fetched) return body;
+    return { ...body, title: fetched };
+  }
+
+  private async postConfigured(
+    channel: ChannelConfig,
     body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
     dedupKey: string,
+    timeoutMs: number,
+  ): Promise<DeliveryResult> {
+    return postChannelWake({
+      channel,
+      body,
+      dedupKey,
+      fetchImpl: this.fetchImpl,
+      clock: this.clock,
+      log: this.logger(),
+      timeoutMs,
+    });
+  }
+
+  private async fanOutExtras(
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    dedupKey: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const extras = this.store.getExtraChannels().filter((channel) => channel.fanOut);
+    await Promise.all(
+      extras.map(async (extra) => {
+        const label = `extra channel name=${extra.name}`;
+        try {
+          const channel = this.channelOf(extra);
+          if (!isChannelConfigured(channel)) {
+            this.logLine(`${label} outcome=unresolved`);
+            return;
+          }
+          const result = await this.postConfigured(channel, body, dedupKey, timeoutMs);
+          this.logLine(`${label} outcome=${result.outcome}`);
+        } catch {
+          this.logLine(`${label} outcome=failed`);
+        }
+      }),
+    );
+  }
+
+  private async deliverWake(
+    target: string | null,
+    rawBody: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    dedupKey: string,
   ): Promise<DeliveryResult | { outcome: "unresolved" }> {
+    const body = await this.enrichWakeBody(rawBody, target);
     const timeoutMs = this.live().webhookTimeoutMs;
     if (target === null) {
       const channel = this.defaultChannel();
       if (!isChannelConfigured(channel)) return { outcome: "unresolved" };
-      return postChannelWake({
-        channel,
-        body,
-        dedupKey,
-        fetchImpl: this.fetchImpl,
-        clock: this.clock,
-        log: this.logger(),
-        timeoutMs,
-      });
+      const primary = await this.postConfigured(channel, body, dedupKey, timeoutMs);
+      try {
+        await this.fanOutExtras(body, dedupKey, timeoutMs);
+      } catch {
+        this.logLine("extra channel fan-out failed");
+      }
+      return primary;
+    }
+    const extra = this.extraByName(target);
+    if (extra) {
+      const channel = this.channelOf(extra);
+      if (!isChannelConfigured(channel)) return { outcome: "unresolved" };
+      return this.postConfigured(channel, body, dedupKey, timeoutMs);
     }
     const delivery = resolveCfWebhook(this.live(), target);
     if (!delivery) return { outcome: "unresolved" };
@@ -847,6 +899,7 @@ export class WakeBridgeRuntime {
         updatedAt: row.updatedAt,
       })),
       mcpProxyEnabled: this.live().enableMcpProxy,
+      muted: this.store.isMuted(),
       ...this.store.lastSyncView(),
     });
   }
@@ -909,6 +962,7 @@ export class WakeBridgeRuntime {
       upstreamAccessToken: typeof accessToken === "string" && accessToken.length > 0 ? accessToken : undefined,
       onUpstreamReauth: (status) => this.noteReauth(status),
       onAutoRegister: (registration) => this.autoRegisterFromProxy(registration),
+      extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
       ...(waitUntil ? { waitUntil } : {}),
       log: (line) => this.logLine(line),
     });
@@ -1005,7 +1059,7 @@ export class WakeBridgeRuntime {
           items.push({ id: row.id, target, action: "unresolved" });
           continue;
         }
-      } else if (!resolveCfWebhook(this.live(), row.webhookTarget)) {
+      } else if (!this.namedTargetReady(row.webhookTarget)) {
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
         items.push({ id: row.id, target, action: "unresolved" });
         continue;
@@ -1059,7 +1113,7 @@ export class WakeBridgeRuntime {
     const config = this.live();
     if (target === null) {
       if (!isChannelConfigured(this.defaultChannel())) return { outcome: "unresolved" };
-    } else if (!resolveCfWebhook(config, target)) {
+    } else if (!this.namedTargetReady(target)) {
       return { outcome: "unresolved" };
     }
     const body: DaemonPingBody = {
@@ -1505,6 +1559,12 @@ export class WakeBridgeRuntime {
 
   private async drain(): Promise<void> {
     const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
+    if (this.store.isMuted()) {
+      const now = iso(this.clock);
+      for (const row of claimed) this.store.muteOutbox(row.id, now);
+      if (claimed.length > 0) this.logLine("notifications muted");
+      return;
+    }
     let earliestRetryAt: number | undefined;
     for (let index = 0; index < claimed.length; index += 1) {
       const row = claimed[index];
@@ -1576,7 +1636,7 @@ export class WakeBridgeRuntime {
     if (admin.length > 0 && token && (await secretEqual(token, admin))) return true;
     const signing = this.sessionSigningSecret();
     if (signing.length === 0) return false;
-    const cookie = readCookie(request, SETUP_COOKIE_NAME);
+    const cookie = parseCookie(request.headers.get("cookie"), SETUP_COOKIE_NAME);
     if (!cookie) return false;
     return verifySignedLinkToken({
       secret: signing,
@@ -1624,7 +1684,13 @@ export class WakeBridgeRuntime {
         path === "/setup/api/bootstrap" ||
         path === "/setup/api/t3" ||
         path === "/setup/api/webhook" ||
-        path === "/setup/api/proxy");
+        path === "/setup/api/proxy" ||
+        path === "/setup/api/channels" ||
+        path === "/setup/api/channels/delete" ||
+        path === "/setup/api/prefs" ||
+        path === "/setup/api/password" ||
+        path === "/setup/api/events/retry" ||
+        path === "/setup/api/sync");
     if (post) {
       const blocked = this.rejectCsrf(request, url);
       if (blocked) return blocked;
@@ -1637,6 +1703,13 @@ export class WakeBridgeRuntime {
     else if (request.method === "POST" && path === "/setup/api/t3") response = await this.setupT3(request, url);
     else if (request.method === "POST" && path === "/setup/api/webhook") response = await this.setupWebhook(request, url);
     else if (request.method === "POST" && path === "/setup/api/proxy") response = await this.setupProxy(request, url);
+    else if (request.method === "POST" && path === "/setup/api/channels") response = await this.setupChannels(request, url);
+    else if (request.method === "POST" && path === "/setup/api/channels/delete") {
+      response = await this.setupChannelsDelete(request, url);
+    } else if (request.method === "POST" && path === "/setup/api/prefs") response = await this.setupPrefs(request, url);
+    else if (request.method === "POST" && path === "/setup/api/password") response = await this.setupPassword(request, url);
+    else if (request.method === "POST" && path === "/setup/api/events/retry") response = await this.setupRetry(request, url);
+    else if (request.method === "POST" && path === "/setup/api/sync") response = await this.setupSync(request, url);
     else response = json({ error: "not found" }, 404);
     const headers = new Headers(response.headers);
     headers.set("cache-control", "no-store");
@@ -1746,6 +1819,8 @@ export class WakeBridgeRuntime {
       outbox: this.store.counts(),
       registrationCount: this.store.listRegistrations().length,
       recentEvents: this.store.recentOutbox(10).map((row) => safeRecentEvent(row)),
+      muted: this.store.isMuted(),
+      extraChannels: this.store.getExtraChannels().map((channel) => extraChannelView(channel)),
       ...this.store.lastSyncView(),
     });
   }
@@ -1938,5 +2013,109 @@ export class WakeBridgeRuntime {
     if (!generated) return json({ ok: true });
     const base = this.live().publicBaseUrl.replace(/\/+$/, "");
     return json({ ok: true, generatedSecret: generated, mcpUrl: `${base}/mcp` });
+  }
+
+  private async setupChannels(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16));
+    if (!prepared.ok) return json({ error: prepared.error }, 400);
+    this.store.setExtraChannels(prepared.channels);
+    const channel = extraChannelView(prepared.channel);
+    if (body.test !== true) return json({ ok: true, channel });
+    const result = await this.deliverPing(prepared.channel.name);
+    const ping: { outcome: "accepted" | "failed" | "unresolved"; status?: number } = { outcome: result.outcome };
+    if (result.outcome === "failed" && result.status !== undefined) ping.status = result.status;
+    return json({ ok: true, channel, ping });
+  }
+
+  private async setupChannelsDelete(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const removed = removeExtraChannel(this.store.getExtraChannels(), body);
+    if (!removed.ok) return json({ error: removed.error }, removed.status);
+    this.store.setExtraChannels(removed.channels);
+    return json({ ok: true });
+  }
+
+  private async setupPrefs(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    if (typeof body.muted !== "boolean") return json({ error: "muted must be a boolean" }, 400);
+    this.store.setMuted(body.muted);
+    return json({ ok: true, muted: this.store.isMuted() });
+  }
+
+  private async setupPassword(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const currentSecret = typeof body.currentSecret === "string" ? body.currentSecret : "";
+    const admin = this.live().adminSecret;
+    let accepted = admin.length > 0 && currentSecret.length > 0 && (await secretEqual(currentSecret, admin));
+    if (!accepted) {
+      const hash = this.store.getSetupPasswordHash();
+      if (hash && hash.length > 0 && currentSecret.length > 0) accepted = await verifyPassword(currentSecret, hash);
+    }
+    if (!accepted) return json({ error: "unauthorized" }, 401);
+    const newPassword = body.newPassword;
+    if (typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 256) {
+      return json({ error: "password must be 8 to 256 characters" }, 400);
+    }
+    const passwordHash = await hashPassword(newPassword);
+    const sessionKey = randomHex(32);
+    this.store.replaceSetupPassword(passwordHash, sessionKey);
+    this.store.clearLoginLock();
+    const token = await signedLinkToken({
+      secret: sessionKey,
+      purpose: SETUP_SESSION_PURPOSE,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+    });
+    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+  }
+
+  private async setupRetry(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const id = body.id;
+    if (typeof id !== "number" || !Number.isInteger(id) || id < 1) {
+      return json({ error: "id must be a positive integer" }, 400);
+    }
+    if (!this.store.retryFailedOutbox(id, iso(this.clock))) return json({ error: "not found" }, 404);
+    await this.drain();
+    const row = this.store.getRecentOutbox(id);
+    if (!row) return json({ error: "not found" }, 404);
+    return json({ ok: true, event: safeRecentEvent(row) });
+  }
+
+  private async setupSync(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    let ingress = "skipped";
+    let auth: string = this.store.authView().status;
+    try {
+      const result = await this.syncTick();
+      ingress = result.ingress;
+      auth = result.auth;
+    } catch {
+      ingress = "skipped";
+      auth = this.store.authView().status;
+    }
+    return json({
+      ok: true,
+      ingress,
+      auth,
+      ...this.store.lastSyncView(),
+      registrationCount: this.store.listRegistrations().length,
+    });
   }
 }

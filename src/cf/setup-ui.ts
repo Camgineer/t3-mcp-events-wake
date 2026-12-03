@@ -1,4 +1,6 @@
+import { setupCopy } from "./setup-i18n.ts";
 export function renderSetupHtml(input: { initialized: boolean; adminSecretConfigured?: boolean }): string {
+  const copyJson = JSON.stringify(setupCopy).replace(/</g, "\\u003c");
   const configured = input.adminSecretConfigured ? "true" : "false";
   const mode = input.initialized ? "login" : "bootstrap";
   return `<!doctype html>
@@ -148,239 +150,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
     if (storedLang === "zh" || storedLang === "en") lang = storedLang;
   } catch (err2) {}
 
-  var COPY = {
-    en: {
-      kicker: "T3 Wake Bridge",
-      setup: "Setup",
-      langLabel: "Switch language",
-      bootstrapTitle: "Create a setup password",
-      bootstrapHint: "Choose a password (at least 8 characters) to lock this setup page. You only set this once.",
-      newPassword: "New password",
-      confirmPassword: "Confirm password",
-      createPassword: "Create password",
-      passwordShort: "Choose a password at least 8 characters long.",
-      passwordTooShort: "Password is too short.",
-      passwordMismatch: "Those passwords do not match.",
-      passwordMismatchSay: "Passwords do not match.",
-      passwordSaved: "Password saved.",
-      alreadyLocked: "Setup is already locked.",
-      savePasswordFail: "Could not save the password.",
-      reachFail: "Could not reach the worker.",
-      loginTitle: "Sign in",
-      loginHint: "Enter your setup password (stays signed in for 12 hours).",
-      setupPassword: "Setup password",
-      signIn: "Sign in",
-      signInFail: "Sign-in failed.",
-      badPassword: "That password was not accepted.",
-      signedIn: "Signed in.",
-      signedOut: "Signed out.",
-      progress: "Setup progress",
-      stepConnect: "Connect T3 Code",
-      stepReceiver: "Connect receiver",
-      stepProxy: "Optional proxy",
-      step1Title: "Step 1. Connect T3 Code",
-      step2Title: "Step 2. Connect receiver",
-      step3Title: "Step 3. Optional /mcp proxy",
-      t3Hint: "T3 Settings → MCP → Copy URL. A missing /mcp is added automatically.",
-      t3Url: "T3 MCP URL",
-      watchAll: "Watch all threads",
-      saveConnect: "Save & Connect T3",
-      t3UrlError: "Use an https URL with no username or password.",
-      t3SaveFail: "Could not save the T3 URL.",
-      t3Saved: "Saved. Opening T3 sign-in.",
-      reauth: "Re-authorization required",
-      notConnected: "Not connected yet",
-      channelLabel: "Notification channel",
-      channel_ntfy: "ntfy.sh — 5s mobile push, no signup",
-      channel_discord: "Discord Webhook (1 URL)",
-      channel_slack: "Slack Incoming Webhook (1 URL)",
-      channel_feishu: "Feishu / Lark Bot (1 URL)",
-      channel_telegram: "Telegram Bot (Token + Chat ID)",
-      channel_bearer: "Grok Bot / Cursor Automations / Bearer Webhook",
-      hint_ntfy: "Install the ntfy app, pick a topic, and paste the topic name or the topic URL. A token is optional.",
-      hint_discord: "Discord channel → Integrations → Webhooks → New Webhook → Copy Webhook URL.",
-      hint_slack: "Slack → Apps → Incoming Webhooks → Add to channel → Copy the webhook URL.",
-      hint_feishu: "Feishu group → Settings → Bots → Custom Bot → Copy the webhook URL.",
-      hint_telegram: "Create a bot with @BotFather, then paste the bot token and the chat ID.",
-      hint_bearer: "Cursor Automations, a Grok Bot webhook, or any HTTPS receiver that accepts a Bearer secret.",
-      webhookUrl: "Webhook URL",
-      topicOrUrl: "Topic or URL",
-      ntfyPlaceholder: "topic or https://ntfy.sh/topic",
-      bearerSecret: "Bearer secret",
-      ntfyToken: "Optional token",
-      botToken: "Bot token",
-      chatId: "Chat ID",
-      saveWake: "Save & Send Test Wake",
-      receiverSaved: "Receiver saved.",
-      receiverMissing: "Receiver not saved.",
-      missingBearer: "Enter the webhook URL and bearer secret.",
-      missingUrl: "Enter the webhook URL.",
-      missingTelegram: "Enter the bot token and chat ID.",
-      missingTopic: "Enter a topic name or an https topic URL.",
-      missingSay: "Receiver details are missing.",
-      webhookError: "Use an https webhook URL and a non-empty secret.",
-      webhookUrlError: "Use an https webhook URL.",
-      testAccepted: "Test wake accepted.",
-      testFailed: "Test wake failed.",
-      testFailedAuth: "Test wake failed (HTTP {status}: invalid secret or unauthorized).",
-      testFailedHttp: "Test wake failed (HTTP {status}).",
-      readyAllDone: "Setup complete! Connected to T3 ({ingress}) and receiver saved — new thread wakes will deliver automatically.",
-      readyNeedT3: "1 step left: finish Step 1 (Connect T3 Code) and approve sign-in.",
-      readyNeedHook: "1 step left: pick a notification channel in Step 2 and send a test wake.",
-      readyNeedBoth: "Complete Step 1 and Step 2 below to start receiving wakes (Step 3 is optional).",
-      saveReceiverFail: "Could not save the receiver.",
-      proxyEnable: "Enable /mcp proxy",
-      proxyHint: "Block tools the proxy must never forward.",
-      denyCustom: "More denied tools",
-      mcpUrl: "MCP URL",
-      copyMcp: "Copy MCP URL",
-      copiedMcp: "Copied the MCP URL.",
-      copyToken: "Copy token",
-      copiedToken: "Copied the proxy token.",
-      tokenOnce: "Copy this proxy token now. It will not be shown again.",
-      tokenSaved: "A proxy token is saved. Rotate it to see a new one.",
-      saveProxy: "Save proxy",
-      rotate: "Rotate",
-      proxyError: "Could not save the proxy settings.",
-      proxyFail: "Could not save the proxy.",
-      proxySaved: "Proxy settings saved.",
-      tokenGenerated: "Proxy token generated. Copy it now.",
-      signOut: "Sign out",
-      oauthOk: "T3 is connected. This page shows the machine that just signed in.",
-      selectCopy: "Select the value and copy it.",
-      showPassword: "Show password",
-      hidePassword: "Hide password",
-      revealPassword: "Warning: this will display your password on the screen.",
-      revealSecret: "Warning: this will display your secret on the screen.",
-      eventsTitle: "Recent events",
-      refresh: "Refresh",
-      eventsEmpty: "No events yet.",
-      refreshed: "Events refreshed.",
-      ingress: "Ingress",
-      authWord: "auth",
-      registrations: "registrations",
-      outboxPending: "outbox pending",
-      failedWord: "failed",
-      tooManyAttempts: "Too many failed attempts. Try again in {seconds}s.",
-      lastSync: "Last sync"
-    },
-    zh: {
-      kicker: "T3 Wake Bridge",
-      setup: "设置",
-      langLabel: "切换语言",
-      bootstrapTitle: "创建访问密码",
-      bootstrapHint: "设置一个至少 8 位的密码来锁定本页。只需设置一次。",
-      newPassword: "新密码",
-      confirmPassword: "确认密码",
-      createPassword: "创建密码",
-      passwordShort: "密码至少需要 8 位。",
-      passwordTooShort: "密码太短。",
-      passwordMismatch: "两次输入的密码不一致。",
-      passwordMismatchSay: "密码不一致。",
-      passwordSaved: "密码已保存。",
-      alreadyLocked: "设置页已经锁定。",
-      savePasswordFail: "没能保存密码。",
-      reachFail: "连不上 Worker。",
-      loginTitle: "登录",
-      loginHint: "输入设置密码（登录状态保持 12 小时）。",
-      setupPassword: "设置密码",
-      signIn: "登录",
-      signInFail: "登录失败。",
-      badPassword: "密码不正确。",
-      signedIn: "已登录。",
-      signedOut: "已退出。",
-      progress: "设置进度",
-      stepConnect: "连接 T3 Code",
-      stepReceiver: "连接接收端",
-      stepProxy: "可选代理",
-      step1Title: "第 1 步. 连接 T3 Code",
-      step2Title: "第 2 步. 连接接收端",
-      step3Title: "第 3 步. 可选 /mcp 代理",
-      t3Hint: "T3 设置 → MCP → 复制 URL。缺少 /mcp 会自动补上。",
-      t3Url: "T3 MCP URL",
-      watchAll: "监听全部线程",
-      saveConnect: "保存并连接 T3",
-      t3UrlError: "请使用不含用户名和密码的 https URL。",
-      t3SaveFail: "没能保存 T3 URL。",
-      t3Saved: "已保存。正在打开 T3 登录。",
-      reauth: "需要重新授权",
-      notConnected: "尚未连接",
-      channelLabel: "通知渠道",
-      channel_ntfy: "ntfy.sh — 5 秒手机推送，免注册",
-      channel_discord: "Discord Webhook（仅需 1 个 URL）",
-      channel_slack: "Slack Incoming Webhook（仅需 1 个 URL）",
-      channel_feishu: "飞书自定义机器人（仅需 1 个 URL）",
-      channel_telegram: "Telegram Bot（Token + Chat ID）",
-      channel_bearer: "Grok Bot / Cursor Automations / Bearer Webhook",
-      hint_ntfy: "安装 ntfy App，选定主题，粘贴主题名或主题 URL。Token 可选。",
-      hint_discord: "Discord 频道 → 整合 → Webhook → 新建 → 复制 Webhook URL。",
-      hint_slack: "Slack → 应用 → Incoming Webhooks → 添加到频道 → 复制 Webhook URL。",
-      hint_feishu: "飞书群 → 设置 → 群机器人 → 自定义机器人 → 复制 Webhook URL。",
-      hint_telegram: "用 @BotFather 创建机器人，然后粘贴 Bot Token 和 Chat ID。",
-      hint_bearer: "Grok Bot、Cursor Automations，或任何接受 Bearer 密钥的 HTTPS 接收端。",
-      webhookUrl: "Webhook URL",
-      topicOrUrl: "主题或 URL",
-      ntfyPlaceholder: "主题名或 https://ntfy.sh/主题",
-      bearerSecret: "Bearer 密钥",
-      ntfyToken: "可选 Token",
-      botToken: "Bot Token",
-      chatId: "Chat ID",
-      saveWake: "保存并发送测试唤醒",
-      receiverSaved: "接收端已保存。",
-      receiverMissing: "接收端尚未保存。",
-      missingBearer: "请填写 Webhook URL 和 Bearer 密钥。",
-      missingUrl: "请填写 Webhook URL。",
-      missingTelegram: "请填写 Bot Token 和 Chat ID。",
-      missingTopic: "请填写主题名或 https 主题 URL。",
-      missingSay: "接收端信息不完整。",
-      webhookError: "请使用 https Webhook URL，并填写非空密钥。",
-      webhookUrlError: "请使用 https Webhook URL。",
-      testAccepted: "测试唤醒已接受。",
-      testFailed: "测试唤醒失败。",
-      testFailedAuth: "测试唤醒失败（HTTP {status}：密钥不正确或无权限）。",
-      testFailedHttp: "测试唤醒失败（HTTP {status}）。",
-      readyAllDone: "全部配置完成！已连接 T3（{ingress}）并保存接收端，新任务完成后将自动推送唤醒。",
-      readyNeedT3: "还差 1 步：请完成下方「第 1 步. 连接 T3 Code」并同意授权登录。",
-      readyNeedHook: "还差 1 步：请在下方「第 2 步. 连接接收端」选一个通知渠道并点测试唤醒。",
-      readyNeedBoth: "按顺序完成「第 1 步」和「第 2 步」即可启用自动唤醒（第 3 步可选）。",
-      saveReceiverFail: "没能保存接收端。",
-      proxyEnable: "启用 /mcp 代理",
-      proxyHint: "勾选代理绝不能转发的工具。",
-      denyCustom: "其他禁用工具",
-      mcpUrl: "MCP URL",
-      copyMcp: "复制 MCP URL",
-      copiedMcp: "已复制 MCP URL。",
-      copyToken: "复制令牌",
-      copiedToken: "已复制代理令牌。",
-      tokenOnce: "请立即复制这个代理令牌。之后不会再显示。",
-      tokenSaved: "已保存代理令牌。轮换后才能看到新令牌。",
-      saveProxy: "保存代理",
-      rotate: "轮换",
-      proxyError: "没能保存代理设置。",
-      proxyFail: "没能保存代理。",
-      proxySaved: "代理设置已保存。",
-      tokenGenerated: "已生成代理令牌。请立即复制。",
-      signOut: "退出",
-      oauthOk: "T3 已连接。本页显示的是刚刚登录的这台机器。",
-      selectCopy: "请选中内容并复制。",
-      showPassword: "显示密码",
-      hidePassword: "隐藏密码",
-      revealPassword: "警告：这会把密码显示在屏幕上。",
-      revealSecret: "警告：这会把密钥显示在屏幕上。",
-      eventsTitle: "最近事件",
-      refresh: "刷新",
-      eventsEmpty: "还没有事件。",
-      refreshed: "事件已刷新。",
-      ingress: "入口",
-      authWord: "登录状态",
-      registrations: "登记",
-      outboxPending: "待发送",
-      failedWord: "失败",
-      tooManyAttempts: "登录失败次数过多，请 {seconds} 秒后再试。",
-      lastSync: "上次同步"
-    }
-  };
-
+  var COPY = ${copyJson};
   function t(key) {
     var table = COPY[lang] || COPY.en;
     return table[key] || COPY.en[key] || key;
@@ -594,9 +364,248 @@ details .field:first-of-type { margin-block-start: 1rem; }
         })));
       }
       item.append(badge(badgeKind, status));
+      if (status === "failed" && typeof row.id === "number") {
+        var retry = el("button", { type: "button", className: "ghost", text: t("retry") });
+        retry.addEventListener("click", function () {
+          retry.disabled = true;
+          api("/setup/api/events/retry", { id: row.id }).then(function (result) {
+            retry.disabled = false;
+            if (!result.ok) {
+              say(t("retryFail"));
+              return;
+            }
+            say(t("retried"));
+            return load();
+          }).catch(function () {
+            retry.disabled = false;
+            say(t("reachFail"));
+          });
+        });
+        item.append(retry);
+      }
       list.append(item);
     });
     return list;
+  }
+
+  function extraSection(state) {
+    var rows = Array.isArray(state.extraChannels) ? state.extraChannels : [];
+    var list = el("div", { id: "extra-channel-list" });
+    if (rows.length === 0) list.append(el("p", { className: "hint", text: t("extraEmpty") }));
+    rows.forEach(function (row) {
+      var name = typeof row.name === "string" ? row.name : "";
+      var kind = typeof row.kind === "string" ? row.kind : "";
+      var item = el("article", { className: "event" });
+      item.append(el("p", { text: name }));
+      if (kind) item.append(badge("ok", t("channel_" + kind)));
+      if (row.fanOut) item.append(el("p", { className: "badge warn", text: t("fanOutTag") }));
+      if (state.mcpProxyEnabled && typeof row.mcpPath === "string" && row.mcpPath) {
+        item.append(copyControl("mcp-path-" + name, row.mcpPath, t("copyPath"), t("copiedPath")));
+      }
+      var remove = el("button", { type: "button", className: "ghost", text: t("deleteChannel") });
+      remove.addEventListener("click", function () {
+        remove.disabled = true;
+        var payload = row.id ? { id: row.id } : { name: name };
+        api("/setup/api/channels/delete", payload).then(function (result) {
+          remove.disabled = false;
+          if (!result.ok) {
+            say(t("channelFail"));
+            return;
+          }
+          say(t("deletedChannel"));
+          return load();
+        }).catch(function () {
+          remove.disabled = false;
+          say(t("reachFail"));
+        });
+      });
+      item.append(remove);
+      list.append(item);
+    });
+    var nameField = textField("extra-name", t("extraName"));
+    nameField.input.maxLength = 64;
+    nameField.input.required = true;
+    nameField.input.setAttribute("autocapitalize", "none");
+    nameField.input.setAttribute("spellcheck", "false");
+    var kindSelect = el("select", { id: "extra-kind", name: "extra-kind" });
+    ["ntfy", "discord", "slack", "feishu", "telegram", "bearer"].forEach(function (kind) {
+      kindSelect.append(el("option", { value: kind, text: t("channel_" + kind) }));
+    });
+    var url = urlField("extra-url", t("webhookUrl"), "");
+    var secret = passwordField("extra-secret", t("bearerSecret"), "off", t("revealSecret"));
+    var token = passwordField("extra-token", t("ntfyToken"), "off", t("revealSecret"));
+    var bot = passwordField("extra-bot", t("botToken"), "off", t("revealSecret"));
+    var chat = textField("extra-chat", t("chatId"));
+    var fan = check("extra-fanout", t("fanOut"), true);
+    var error = el("p", { id: "extra-error", className: "error" });
+    error.hidden = true;
+    function applyExtra() {
+      var kind = kindSelect.value || "ntfy";
+      url.wrap.hidden = kind === "telegram";
+      secret.wrap.hidden = kind !== "bearer";
+      token.wrap.hidden = kind !== "ntfy";
+      bot.wrap.hidden = kind !== "telegram";
+      chat.wrap.hidden = kind !== "telegram";
+      url.label.textContent = kind === "ntfy" ? t("topicOrUrl") : t("webhookUrl");
+      url.input.type = kind === "ntfy" ? "text" : "url";
+      url.input.setAttribute("placeholder", kind === "ntfy" ? t("ntfyPlaceholder") : "https://");
+    }
+    kindSelect.addEventListener("change", applyExtra);
+    kindSelect.value = "ntfy";
+    applyExtra();
+    var submit = el("button", { type: "submit", className: "primary", text: t("addAndTest") });
+    var form = el("form", { method: "post", action: "/setup/api/channels", id: "extra-channel-form" },
+      el("h2", { id: "extra-add-title", text: t("addExtra") }),
+      nameField.wrap,
+      el("div", { className: "field" }, el("label", { htmlFor: "extra-kind", text: t("channelLabel") }), kindSelect),
+      url.wrap,
+      secret.wrap,
+      token.wrap,
+      bot.wrap,
+      chat.wrap,
+      fan.wrap,
+      error,
+      submit
+    );
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      error.hidden = true;
+      var kind = kindSelect.value || "ntfy";
+      var slug = nameField.input.value.trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(slug)) {
+        error.hidden = false;
+        error.textContent = t("nameInvalid");
+        say(t("nameInvalid"));
+        nameField.input.focus();
+        return;
+      }
+      var payload = { name: slug, kind: kind, fanOut: fan.input.checked, test: true };
+      if (kind === "telegram") {
+        if (!bot.input.value || !chat.input.value.trim()) {
+          error.hidden = false;
+          error.textContent = t("missingTelegram");
+          say(t("missingSay"));
+          return;
+        }
+        payload.secret = bot.input.value;
+        payload.chatId = chat.input.value.trim();
+      } else if (kind === "bearer") {
+        if (!url.input.value.trim() || !secret.input.value) {
+          error.hidden = false;
+          error.textContent = t("missingBearer");
+          say(t("missingSay"));
+          return;
+        }
+        payload.url = url.input.value.trim();
+        payload.secret = secret.input.value;
+      } else if (kind === "ntfy") {
+        if (!url.input.value.trim()) {
+          error.hidden = false;
+          error.textContent = t("missingTopic");
+          say(t("missingSay"));
+          return;
+        }
+        payload.url = url.input.value.trim();
+        if (token.input.value) payload.secret = token.input.value;
+      } else if (!url.input.value.trim()) {
+        error.hidden = false;
+        error.textContent = t("missingUrl");
+        say(t("missingSay"));
+        return;
+      } else {
+        payload.url = url.input.value.trim();
+      }
+      submit.disabled = true;
+      api("/setup/api/channels", payload).then(function (result) {
+        submit.disabled = false;
+        if (!result.ok) {
+          error.hidden = false;
+          error.textContent = result.status === 400 ? t("channelLimit") : t("channelFail");
+          say(t("channelFail"));
+          return;
+        }
+        var outcome = result.data && result.data.ping ? result.data.ping.outcome : "";
+        say(outcome === "failed" ? t("testFailed") : t("channelSaved"));
+        return load();
+      }).catch(function () {
+        submit.disabled = false;
+        say(t("reachFail"));
+      });
+    });
+    var block = el("details", { id: "extra-channels" });
+    if (rows.length > 0) block.open = true;
+    block.append(
+      el("summary", { text: t("extraTitle") }),
+      el("p", { className: "hint", text: t("extraHint") }),
+      list,
+      form
+    );
+    return block;
+  }
+
+  function passwordCard() {
+    var current = passwordField("password-current", t("currentPassword"), "current-password", t("revealPassword"));
+    var next = passwordField("password-new", t("newPassword"), "new-password", t("revealPassword"));
+    var confirm = passwordField("password-confirm", t("confirmPassword"), "new-password", t("revealPassword"));
+    next.input.minLength = 8;
+    next.input.maxLength = 256;
+    confirm.input.minLength = 8;
+    confirm.input.maxLength = 256;
+    var error = el("p", { id: "password-error", className: "error" });
+    error.hidden = true;
+    var submit = el("button", { type: "submit", className: "primary", text: t("changePassword") });
+    var form = el("form", { method: "post", action: "/setup/api/password", id: "password-form" },
+      current.wrap,
+      next.wrap,
+      confirm.wrap,
+      error,
+      submit
+    );
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      error.hidden = true;
+      if (next.input.value.length < 8 || next.input.value.length > 256) {
+        error.hidden = false;
+        error.textContent = t("passwordShort");
+        say(t("passwordTooShort"));
+        next.input.focus();
+        return;
+      }
+      if (next.input.value !== confirm.input.value) {
+        error.hidden = false;
+        error.textContent = t("passwordMismatch");
+        say(t("passwordMismatchSay"));
+        confirm.input.focus();
+        return;
+      }
+      submit.disabled = true;
+      api("/setup/api/password", { currentSecret: current.input.value, newPassword: next.input.value }).then(function (result) {
+        submit.disabled = false;
+        if (result.status === 401) {
+          error.hidden = false;
+          error.textContent = t("passwordCurrentBad");
+          say(t("passwordChangeFail"));
+          current.input.focus();
+          return;
+        }
+        if (!result.ok) {
+          error.hidden = false;
+          error.textContent = t("passwordShort");
+          say(t("passwordChangeFail"));
+          return;
+        }
+        current.input.value = "";
+        next.input.value = "";
+        confirm.input.value = "";
+        say(t("passwordChanged"));
+      }).catch(function () {
+        submit.disabled = false;
+        say(t("reachFail"));
+      });
+    });
+    var block = el("details", { id: "password-card" });
+    block.append(el("summary", { text: t("changePassword") }), form);
+    return block;
   }
 
   function renderBootstrap() {
@@ -770,6 +779,9 @@ details .field:first-of-type { margin-block-start: 1rem; }
     var badgeKind = connected ? "ok" : reauth ? "bad" : "warn";
     var ingress = state.activeIngress || "idle";
     var readyBanner = el("p", { id: "ready-banner", className: "banner" });
+    var mutedBanner = state.muted
+      ? el("p", { id: "muted-banner", className: "banner warn", role: "status", text: t("mutedBanner") })
+      : null;
     function paintReady() {
       var done = connected && !!state.webhookConfigured;
       readyBanner.className = done ? "banner ok" : "banner warn";
@@ -1076,9 +1088,20 @@ details .field:first-of-type { margin-block-start: 1rem; }
         " · " + t("outboxPending") + " " + String(counts.pending || 0) +
         " · " + t("failedWord") + " " + String(counts.failed || 0);
       if (at) line += " · " + t("lastSync") + " " + at;
+      var err = data && typeof data.lastSyncError === "string" ? data.lastSyncError : "";
+      if (err) line += " · " + err;
       footerP.textContent = line;
     }
     paintStatus(state);
+    var syncLine = el("p", { id: "sync-status", className: "hint" });
+    function paintSync(data) {
+      var at = data && typeof data.lastSyncAt === "string" && data.lastSyncAt ? data.lastSyncAt : t("neverSynced");
+      var err = data && typeof data.lastSyncError === "string" ? data.lastSyncError : "";
+      var line = t("lastSync") + " " + at;
+      if (err) line += " · " + err;
+      syncLine.textContent = line;
+    }
+    paintSync(state);
     var refresh = el("button", { type: "button", id: "events-refresh", className: "ghost", text: t("refresh") });
     refresh.addEventListener("click", function () {
       refresh.disabled = true;
@@ -1090,14 +1113,58 @@ details .field:first-of-type { margin-block-start: 1rem; }
         }
         paintEvents(result.data || {});
         paintStatus(result.data || {});
+        paintSync(result.data || {});
         say(t("refreshed"));
       }).catch(function () {
         refresh.disabled = false;
         say(t("reachFail"));
       });
     });
+    var sync = el("button", { type: "button", id: "sync-now", className: "ghost", text: t("syncNow") });
+    sync.addEventListener("click", function () {
+      sync.disabled = true;
+      api("/setup/api/sync", {}).then(function (result) {
+        sync.disabled = false;
+        if (!result.ok) {
+          say(t("syncFail"));
+          return;
+        }
+        var data = result.data || {};
+        if (typeof data.lastSyncAt === "string") state.lastSyncAt = data.lastSyncAt;
+        state.lastSyncError = typeof data.lastSyncError === "string" ? data.lastSyncError : "";
+        if (typeof data.registrationCount === "number") state.registrationCount = data.registrationCount;
+        if (typeof data.ingress === "string") state.activeIngress = data.ingress;
+        paintStatus(state);
+        paintSync(state);
+        say(t("synced"));
+      }).catch(function () {
+        sync.disabled = false;
+        say(t("reachFail"));
+      });
+    });
 
     var logout = el("button", { type: "button", className: "ghost", text: t("signOut") });
+    var mute = el("button", {
+      type: "button",
+      id: "mute-toggle",
+      className: "ghost",
+      text: state.muted ? t("resumeNotifications") : t("pauseNotifications")
+    });
+    mute.addEventListener("click", function () {
+      mute.disabled = true;
+      api("/setup/api/prefs", { muted: !state.muted }).then(function (result) {
+        mute.disabled = false;
+        if (!result.ok) {
+          say(t("reachFail"));
+          return;
+        }
+        say(state.muted ? t("resumeSaved") : t("muteSaved"));
+        return load();
+      }).catch(function () {
+        mute.disabled = false;
+        say(t("reachFail"));
+      });
+    });
     logout.addEventListener("click", function () {
       api("/setup/api/logout", {}).then(function () {
         oneTime = "";
@@ -1108,16 +1175,19 @@ details .field:first-of-type { margin-block-start: 1rem; }
     app.append(
       el("header", { className: "mast" },
         el("p", { className: "kicker", text: t("kicker") }),
-        el("div", { className: "actions" }, el("h1", { text: t("setup") }), logout, langButton())
+        el("div", { className: "actions" }, el("h1", { text: t("setup") }), mute, logout, langButton())
       ),
       oauthOk ? el("p", { className: "banner", text: t("oauthOk") }) : null,
+      mutedBanner,
       readyBanner,
       nav,
       el("section", { className: "card" }, t3Form),
-      el("section", { className: "card" }, hookForm),
+      el("section", { className: "card" }, hookForm, extraSection(state)),
       el("section", { className: "card" }, details),
+      el("section", { className: "card" }, passwordCard()),
       el("section", { className: "card", id: "recent-events-card" },
-        el("div", { className: "actions" }, el("h2", { id: "events-title", text: t("eventsTitle") }), refresh),
+        el("div", { className: "actions" }, el("h2", { id: "events-title", text: t("eventsTitle") }), refresh, sync),
+        syncLine,
         eventsBox
       ),
       el("footer", {}, footerP)

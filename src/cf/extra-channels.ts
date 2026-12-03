@@ -1,0 +1,229 @@
+import { isHttpsNoUserinfo } from "./auth-crypto.ts";
+import {
+  isChannelConfigured,
+  isReceiverKind,
+  normalizeNtfyUrl,
+  normalizeWebhookSecret,
+  type ChannelConfig,
+  type ReceiverKind,
+} from "./channels.ts";
+
+export const EXTRA_CHANNELS_META = "setup:extra_channels";
+export const MAX_EXTRA_CHANNELS = 6;
+export const EXTRA_CHANNEL_NAME = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export type ExtraChannel = {
+  id: string;
+  name: string;
+  kind: ReceiverKind;
+  url: string;
+  secret: string;
+  chatId?: string;
+  fanOut: boolean;
+};
+
+export type ExtraChannelView = {
+  id: string;
+  name: string;
+  kind: ReceiverKind;
+  fanOut: boolean;
+  configured: boolean;
+  secretSet: boolean;
+  chatIdSet: boolean;
+  mcpPath: string;
+};
+
+export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
+  return {
+    id: channel.id,
+    name: channel.name,
+    kind: channel.kind,
+    fanOut: channel.fanOut === true,
+    configured: isChannelConfigured(channelConfig(channel)),
+    secretSet: channel.secret.trim().length > 0,
+    chatIdSet: (channel.chatId ?? "").trim().length > 0,
+    mcpPath: `/mcp/${encodeURIComponent(channel.name)}`,
+  };
+}
+
+export function parseExtraChannels(raw: string | null): ExtraChannel[] {
+  if (raw === null || raw.trim().length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const channels: ExtraChannel[] = [];
+  for (const item of parsed) {
+    const channel = asExtraChannel(item);
+    if (!channel) continue;
+    if (channels.some((existing) => existing.name === channel.name || existing.id === channel.id)) continue;
+    channels.push(channel);
+    if (channels.length >= MAX_EXTRA_CHANNELS) break;
+  }
+  return channels;
+}
+
+export function prepareExtraChannel(
+  body: Record<string, unknown>,
+  existing: readonly ExtraChannel[],
+  newId: string,
+): { ok: true; channels: ExtraChannel[]; channel: ExtraChannel } | { ok: false; error: string } {
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (!EXTRA_CHANNEL_NAME.test(name)) return { ok: false, error: "invalid name" };
+  if (body.kind !== undefined && !isReceiverKind(body.kind)) return { ok: false, error: "invalid kind" };
+  const previous = existing.find((channel) => channel.name === name);
+  const kind = body.kind === undefined ? previous?.kind : body.kind;
+  if (!isReceiverKind(kind)) return { ok: false, error: "invalid kind" };
+  if (body.fanOut !== undefined && typeof body.fanOut !== "boolean") {
+    return { ok: false, error: "fanOut must be a boolean" };
+  }
+  const fanOut = typeof body.fanOut === "boolean" ? body.fanOut : (previous?.fanOut ?? true);
+  const urlField = readString(body, ["url", "webhookUrl"]);
+  const secretField = readString(body, ["secret", "webhookSecret"]);
+  const chatField = readString(body, ["chatId"]);
+  if (urlField.invalid) return { ok: false, error: "webhookUrl must be https" };
+  if (secretField.invalid) return { ok: false, error: "webhookSecret must be a non-empty string" };
+  if (chatField.invalid) return { ok: false, error: "chatId must be a string" };
+  const normalized = normalizeFields(kind, urlField, secretField, chatField, previous);
+  if (!normalized.ok) return normalized;
+  if (!previous && existing.length >= MAX_EXTRA_CHANNELS) return { ok: false, error: "too many channels" };
+  const channel: ExtraChannel = {
+    id: previous?.id ?? newId,
+    name,
+    kind,
+    url: normalized.url,
+    secret: normalized.secret,
+    fanOut,
+    ...(normalized.chatId ? { chatId: normalized.chatId } : {}),
+  };
+  const channels = previous
+    ? existing.map((item) => (item.name === name ? channel : item))
+    : [...existing, channel];
+  return { ok: true, channels, channel };
+}
+
+export function removeExtraChannel(
+  existing: readonly ExtraChannel[],
+  body: Record<string, unknown>,
+): { ok: true; channels: ExtraChannel[] } | { ok: false; error: string; status: 400 | 404 } {
+  const hasId = Object.prototype.hasOwnProperty.call(body, "id");
+  const hasName = Object.prototype.hasOwnProperty.call(body, "name");
+  if (!hasId && !hasName) return { ok: false, error: "id or name is required", status: 400 };
+  if (hasId && (typeof body.id !== "string" || body.id.length === 0)) {
+    return { ok: false, error: "id must be a string", status: 400 };
+  }
+  if (hasName && (typeof body.name !== "string" || body.name.length === 0)) {
+    return { ok: false, error: "name must be a string", status: 400 };
+  }
+  const id = typeof body.id === "string" ? body.id : undefined;
+  const name = typeof body.name === "string" ? body.name : undefined;
+  const channels = existing.filter((channel) => {
+    if (id && name) return channel.id !== id && channel.name !== name;
+    if (id) return channel.id !== id;
+    return channel.name !== name;
+  });
+  if (channels.length === existing.length) return { ok: false, error: "not found", status: 404 };
+  return { ok: true, channels };
+}
+
+function channelConfig(channel: ExtraChannel): ChannelConfig {
+  return {
+    kind: channel.kind,
+    url: channel.url,
+    secret: channel.secret,
+    ...(channel.chatId ? { chatId: channel.chatId } : {}),
+  };
+}
+
+function asExtraChannel(value: unknown): ExtraChannel | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.id !== "string" || record.id.length === 0 || record.id.length > 128) return undefined;
+  if (typeof record.name !== "string" || !EXTRA_CHANNEL_NAME.test(record.name)) return undefined;
+  if (!isReceiverKind(record.kind)) return undefined;
+  if (typeof record.url !== "string" || typeof record.secret !== "string") return undefined;
+  if (record.chatId !== undefined && typeof record.chatId !== "string") return undefined;
+  if (typeof record.fanOut !== "boolean") return undefined;
+  const channel: ExtraChannel = {
+    id: record.id,
+    name: record.name,
+    kind: record.kind,
+    url: record.url,
+    secret: record.secret,
+    fanOut: record.fanOut,
+  };
+  if (typeof record.chatId === "string" && record.chatId.length > 0) channel.chatId = record.chatId;
+  return channel;
+}
+
+type StringField = { present: boolean; value?: string; invalid: boolean };
+
+function readString(body: Record<string, unknown>, keys: readonly string[]): StringField {
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+    const value = body[key];
+    if (typeof value !== "string") return { present: true, invalid: true };
+    return { present: true, value, invalid: false };
+  }
+  return { present: false, invalid: false };
+}
+
+function normalizeFields(
+  kind: ReceiverKind,
+  urlField: StringField,
+  secretField: StringField,
+  chatField: StringField,
+  previous: ExtraChannel | undefined,
+): { ok: true; url: string; secret: string; chatId?: string } | { ok: false; error: string } {
+  const sameKind = previous !== undefined && previous.kind === kind;
+  const prevUrl = sameKind && previous ? previous.url : "";
+  const prevSecret = sameKind && previous ? previous.secret : "";
+  const prevChat = sameKind && previous ? (previous.chatId ?? "") : "";
+  if (kind === "telegram") {
+    let secret = prevSecret;
+    if (secretField.present) {
+      const normalized = normalizeWebhookSecret(secretField.value ?? "");
+      if (normalized.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
+      secret = normalized;
+    }
+    let chatId = prevChat;
+    if (chatField.present) {
+      const trimmed = (chatField.value ?? "").trim();
+      if (trimmed.length === 0) return { ok: false, error: "chatId is required" };
+      chatId = trimmed;
+    }
+    if (secret.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
+    if (chatId.length === 0) return { ok: false, error: "chatId is required" };
+    return { ok: true, url: "", secret, chatId };
+  }
+  let url = prevUrl;
+  if (urlField.present && (urlField.value ?? "").trim().length > 0) {
+    const raw = urlField.value ?? "";
+    if (kind === "ntfy") {
+      const normalized = normalizeNtfyUrl(raw);
+      if (!normalized) return { ok: false, error: "webhookUrl must be https" };
+      url = normalized;
+    } else {
+      const trimmed = raw.trim();
+      if (!isHttpsNoUserinfo(trimmed)) return { ok: false, error: "webhookUrl must be https" };
+      url = trimmed;
+    }
+  }
+  let secret = prevSecret;
+  if (secretField.present) {
+    const normalized = normalizeWebhookSecret(secretField.value ?? "");
+    if (kind === "bearer" && normalized.length === 0) {
+      return { ok: false, error: "webhookSecret must be a non-empty string" };
+    }
+    secret = normalized;
+  }
+  const channel: ChannelConfig = { kind, url, secret };
+  if (!isChannelConfigured(channel)) {
+    if (kind === "bearer" && secret.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
+    return { ok: false, error: "webhookUrl must be https" };
+  }
+  return { ok: true, url, secret };
+}

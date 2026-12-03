@@ -10,16 +10,17 @@
 
 Click **Deploy to Cloudflare**. Leave every env var and every secret on that form untouched, then click Deploy. Open `https://<your-worker>.workers.dev`. `GET /` is `302` to `/setup`. On the first visit, create a setup password on the page. This path does not install Node, does not run Wrangler, and does not ask for a Cloudflare API Token, `ADMIN_SECRET`, `PUBLIC_BASE_URL`, or an environment UUID.
 
-The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.
+The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. That file sets `workers_dev = true` and `preview_urls = false`, so the workers.dev hostname stays on, version preview URLs stay off, and `wrangler deploy` does not warn or fail on a PR preview migration. [`deploy/node.env.example`](node.env.example) stays under `deploy/` and is not copied to the repository root, so Deploy to Cloudflare has zero required prompts. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.
 
 1. **Deploy.** On the Cloudflare form, change nothing. Do not set `ADMIN_SECRET` or any other secret.
-2. **Open `/setup` and create a password.** The first visit posts `POST /setup/api/bootstrap`. The page then shows the three-step card. A later visit posts `POST /setup/api/login` with that same password. The session lasts 12 hours. The page follows the browser language and offers a **中文 / EN** toggle.
+2. **Open `/setup` and create a password.** The first visit posts `POST /setup/api/bootstrap`. The page then shows the three-step card. A later visit posts `POST /setup/api/login` with that same password. Five consecutive failures lock that route before PBKDF2: the wait starts at 60 seconds and doubles up to 900 seconds, and the response is HTTP `429` with `Retry-After` and `Cache-Control: no-store`. The session lasts 12 hours. The page follows the browser language and offers a **中文 / EN** toggle.
 3. **Step 1. Connect T3 Code.** Paste the T3 MCP URL (`https`, no username or password). A path of `/` is rewritten to `/mcp`. **Watch all threads** starts checked. Click **Save & Connect T3** and approve the T3 consent screen. The tab returns to `/setup?oauth=ok`.
-4. **Step 2. Connect notification channel.** Pick one of six presets: `ntfy`, `discord`, `slack`, `feishu`, `telegram`, or `bearer`. Click **Save & Send Test Wake**. The card reports whether the test wake was accepted.
+4. **Step 2. Connect notification channel.** Pick one of six presets: `ntfy`, `discord`, `slack`, `feishu`, `telegram`, or `bearer`. Click **Save & Send Test Wake**. The card reports whether the test wake was accepted. Named extra channels, up to 6, are saved on the same page with `POST /setup/api/channels`. Fan-out posts that wake to each saved channel. A name saved there is also the `/mcp/<name>` route, with no edit to `WEBHOOK_TARGETS`. `POST /setup/api/channels/delete` removes one extra channel. ntfy, Discord, Slack, Feishu, and Telegram receive a best-effort human-readable title built from the thread title. Bearer still receives the wake JSON.
 5. **Step 3. Optional `/mcp` proxy.** The card is collapsed until you open it, or until the proxy is already enabled. Turn on **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or names you type, and click **Save proxy**. Copy the MCP URL and the bearer. **Rotate** issues a new bearer.
-6. **Recent events.** The same page lists the last 10 wakes and each delivery status.
+6. **Recent events.** The same page lists the last 10 wakes and each delivery status. **Retry** on a failed row calls `POST /setup/api/events/retry`, which re-queues that outbox row and drains it.
+7. **Controls.** **Pause** and **Resume** call `POST /setup/api/prefs` with `{ "muted": boolean }`. **Change password** calls `POST /setup/api/password` and invalidates older setup sessions. **Sync Now** calls `POST /setup/api/sync`.
 
-`ADMIN_SECRET` is optional. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. The browser path does not need it. After the setup password exists, the 40-minute cron still syncs when `ADMIN_SECRET` is empty. A public `/admin/*` call does not.
+`ADMIN_SECRET` is optional. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. The browser path does not need it. After the setup password exists, the 25-minute cron still syncs when `ADMIN_SECRET` is empty. A public `/admin/*` call does not.
 
 Headers, status codes, channel kinds, and discovery rules are in [Browser `/setup`](#browser-setup). A shareable Grok Bot wrapper for this wizard is [recipes/grok-bot-companion-template.md](../recipes/grok-bot-companion-template.md).
 
@@ -67,7 +68,7 @@ Grok Bot MCP still does not expose native MCP Events. This Worker is still the b
 
 The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every request to one Durable Object, `WakeBridgeDO`, named `default`. That object stores OAuth tokens, cursors, registrations, the inbox, the outbox, and the inbound signing secret in SQLite (`new_sqlite_classes`, migration `v1`). `compatibility_date` is `2026-01-15` with `nodejs_compat`. Leave those as they are.
 
-The cron in `wrangler.toml` is `*/40 * * * *`. Each run calls the Durable Object directly at `https://wake-bridge.internal/admin/sync`. The public Worker `fetch` handler returns `404` `{"error":"not found"}` for every hostname that ends in `.internal`, including `wake-bridge.internal` and a name such as `evil.example.internal`, and it does not forward those requests. When `ADMIN_SECRET` is set, the cron request carries `Authorization: Bearer <ADMIN_SECRET>`. When `ADMIN_SECRET` is empty and a setup password is already stored, that internal call runs the sync tick without the bearer and can return `200`. Before the password exists, the same cron fails closed. A public `POST /admin/sync` with no bearer stays `401`.
+The cron in `wrangler.toml` is `*/25 * * * *` (every 25 minutes). Two of those ticks fit inside the 60-minute subscription TTL, so one missed run still renews the lease before it expires. The same file sets `workers_dev = true` and `preview_urls = false`. Each cron run calls the Durable Object directly at `https://wake-bridge.internal/admin/sync`. The public Worker `fetch` handler returns `404` `{"error":"not found"}` for every hostname that ends in `.internal`, including `wake-bridge.internal` and a name such as `evil.example.internal`, and it does not forward those requests. When `ADMIN_SECRET` is set, the cron request carries `Authorization: Bearer <ADMIN_SECRET>`. When `ADMIN_SECRET` is empty and a setup password is already stored, that internal call runs the sync tick without the bearer and can return `200`. Before the password exists, the same cron fails closed. A public `POST /admin/sync` with no bearer stays `401`.
 
 Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, `test/v06.test.ts`, and `test/v07.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
 
@@ -84,12 +85,18 @@ Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, `test/
 | `GET /` | `302` with `Location: /setup` |
 | `GET /setup` | `200` `text/html; charset=utf-8`. Headers below. Signed-in or not, the document is the same shell. `data-setup-mode` is `bootstrap` until a setup password or `ADMIN_SECRET` exists, then `login`. `data-admin-configured` is `true` only when `ADMIN_SECRET` is non-empty |
 | `POST /setup/api/bootstrap` | First-run password lock. Success sets the session cookie. A repeat is `409` |
-| `POST /setup/api/login` | Checks `{ "secret" }` against the stored setup password, or against `ADMIN_SECRET` when that secret is set. Success sets the session cookie |
+| `POST /setup/api/login` | Checks `{ "secret" }` against the stored setup password, or against `ADMIN_SECRET` when that secret is set. Five consecutive failures return `429` before PBKDF2. Success sets the session cookie |
 | `POST /setup/api/logout` | Clears the cookie. A session is not required |
-| `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, proxy bearer, password hash, or session key. It includes `recentEvents` |
+| `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, proxy bearer, password hash, or session key. It includes `recentEvents`, `lastSyncAt`, and a safe `lastSyncError` |
 | `POST /setup/api/t3` | Saves the T3 MCP URL and the watch-all flag. A path of `/` becomes `/mcp`. Returns `oauthStartUrl` |
 | `POST /setup/api/webhook` | Saves one of the six channel kinds. `test: true` also sends a test wake |
+| `POST /setup/api/channels` | Session required. Saves one named extra channel, up to 6, for fan-out and for `/mcp/:target`. Does not edit `WEBHOOK_TARGETS` |
+| `POST /setup/api/channels/delete` | Session required. Removes one extra channel saved by `POST /setup/api/channels` |
+| `POST /setup/api/prefs` | Session required. Body `{ "muted": boolean }`. `true` pauses notification delivery. `false` resumes it |
+| `POST /setup/api/password` | Session required. Replaces the setup password and invalidates older setup sessions |
+| `POST /setup/api/events/retry` | Session required. Re-queues one failed Recent Events outbox row and drains it |
 | `POST /setup/api/proxy` | Saves the proxy switch and deny list. Returns a new bearer once when it generates or rotates one |
+| `POST /setup/api/sync` | Session required. Runs one sync tick (**Sync Now**). Records `lastSyncAt` and a safe `lastSyncError` |
 
 Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
 
@@ -100,13 +107,21 @@ Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
 - `Cache-Control: no-store`
 - `Referrer-Policy: no-referrer`
 
-Handler responses from `/setup/api/*`, including `200`, `400`, `401`, `404`, and `409`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
+Handler responses from `/setup/api/*`, including `200`, `400`, `401`, `404`, `409`, and `429`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
 
-Each `POST` to `/setup/api/bootstrap`, `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, and `/setup/api/proxy` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
+Each `POST` to `/setup/api/bootstrap`, `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, `/setup/api/channels`, `/setup/api/channels/delete`, `/setup/api/prefs`, `/setup/api/password`, `/setup/api/events/retry`, `/setup/api/proxy`, and `/setup/api/sync` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
 
 `POST /setup/api/bootstrap` is the first-run lock. The body is `{ "password" }`. The password must be 8 to 256 characters and must not be only whitespace. Any other password is `400` `{"error":"password must be at least 8 characters"}`. The Worker hashes it with Web Crypto PBKDF2-SHA256: a 16-byte random salt, 100,000 iterations, and 256 derived bits. The stored form is `pbkdf2_sha256$100000$<salt hex>$<hash hex>` in SQLite meta `setup:password_hash`. The same transaction writes a random 32-byte hex key to `setup:session_key`. If a password hash is already stored, or `ADMIN_SECRET` is already set, the route returns `409` `{"error":"already initialized"}` and sets no cookie. Two overlapping creates: one commit wins, the other gets that `409`. Success is `200` `{"ok":true}` and the session cookie below. The page asks the operator to type the password twice. That check stays in the browser. The request body contains the password once.
 
-`POST /setup/api/login` is `401` `{"error":"unauthorized"}` when setup is not initialized yet. Otherwise it accepts either secret. When `ADMIN_SECRET` is non-empty, the presented value and `ADMIN_SECRET` are hashed with SHA-256 and compared in constant time. If that does not match, the Worker checks the presented value against the stored PBKDF2 hash. A miss is `401` and sets no cookie. `ADMIN_SECRET` is the forgot-password override: it signs the operator in without replacing the stored password hash. Success is `200` `{"ok":true}` and:
+`POST /setup/api/login` is `401` `{"error":"unauthorized"}` when setup is not initialized yet. Before it hashes a password, it checks the lockout window. Five consecutive failures start an exponential backoff of 60 seconds, then 120, 240, 480, and 900 seconds. Further failures stay at 900 seconds. While that window is open the route returns `429` and does not run PBKDF2 and does not compare `ADMIN_SECRET`:
+
+```json
+{"error":"too many failed attempts","retryAfterSec":60}
+```
+
+`retryAfterSec` is the remaining whole seconds, at least 1. The response sets `Retry-After` to that same number and `Cache-Control: no-store`. It sets no cookie. The first four failures in a row stay `401` `{"error":"unauthorized"}`. A correct password or `ADMIN_SECRET` presented during the window is still `429`. A successful sign-in clears the failure count and the lock.
+
+After the window check, the route accepts either secret. When `ADMIN_SECRET` is non-empty, the presented value and `ADMIN_SECRET` are hashed with SHA-256 and compared in constant time. If that does not match, the Worker checks the presented value against the stored PBKDF2 hash. A miss is `401` and sets no cookie. `ADMIN_SECRET` is the forgot-password override: it signs the operator in without replacing the stored password hash. Success is `200` `{"ok":true}` and:
 
 ```http
 Set-Cookie: t3_wake_session=<payload>.<signature>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
@@ -116,9 +131,11 @@ Set-Cookie: t3_wake_session=<payload>.<signature>; HttpOnly; Secure; SameSite=St
 
 The page language starts from the browser. `navigator.language` that starts with `zh` selects 简体中文. Any other language selects English. A stored `wake-setup-lang` of `zh` or `en` wins over the browser. The **中文 / EN** button toggles the language and writes that key.
 
-`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookKind`, `webhookChatIdSet`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, `registrationCount`, and `recentEvents`. It omits `webhookUrl`, `webhookSecret`, the proxy bearer, the password hash, and `setup:session_key`.
+`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookKind`, `webhookChatIdSet`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, `registrationCount`, `recentEvents`, `lastSyncAt`, and `lastSyncError`. It omits `webhookUrl`, `webhookSecret`, the proxy bearer, the password hash, and `setup:session_key`.
 
-`recentEvents` is the last 10 outbox rows, newest id first. Each item is `id`, `eventType`, `status`, `attempts`, `target`, `createdAt`, `updatedAt`, `title`, `link`, `noticeClass`, and `outcome`. `link` is present only for an `https` URL with no userinfo. The panel title is **Recent events**. An empty list says there are no events yet. `accepted` and `failed` are the delivery statuses the card highlights. **Refresh** calls `GET /setup/api/state` again. The list does not include a webhook URL or a bearer.
+`lastSyncAt` is the ISO-8601 time of the last sync tick, or `null` before the first tick. `lastSyncError` is `null` after a successful tick. A T3 HTTP 401 or 403 stores `reauth_required`. Any other thrown failure stores `sync_failed`. Any other stored string, including exception text, a secret, or a URL, is returned as `null`. `GET /admin/status` returns the same two fields. `POST /setup/api/sync` (**Sync Now**) runs one ingress tick and writes them. So does `POST /admin/sync` and the 25-minute cron.
+
+`recentEvents` is the last 10 outbox rows, newest id first. Each item is `id`, `eventType`, `status`, `attempts`, `target`, `createdAt`, `updatedAt`, `title`, `link`, `noticeClass`, and `outcome`. `link` is present only for an `https` URL with no userinfo. The panel title is **Recent events**. An empty list says there are no events yet. `accepted` and `failed` are the delivery statuses the card highlights. **Refresh** calls `GET /setup/api/state` again. **Retry** on a `failed` row calls `POST /setup/api/events/retry` with that outbox `id`. The Worker re-queues the row and drains it on that request. The call does not create a new event id. The list and the retry response do not include a webhook URL or a bearer.
 
 `POST /setup/api/t3` is `401` without a session. `t3McpUrl` must be `https` with an empty username and password, or the status is `400` `{"error":"t3McpUrl must be https"}`. A path of `/` is rewritten to `/mcp` before the value is stored (`https://mcp.example.invalid/` becomes `https://mcp.example.invalid/mcp`). A path that is already set, including `/mcp` or `/t3`, is kept. When the stored URL differs from the trimmed input, the JSON also includes `t3McpUrl`. `autoEnrollAll` must be a boolean when it is present (`400` otherwise). `environmentId`, when present and not null or `""`, must be a UUID. Success is `200` `{"ok":true,"oauthStartUrl":"/oauth/start"}`. The page then navigates to `/oauth/start`. A checked **Watch all threads** box stores auto-enroll as on. An unchecked box stores it off.
 
@@ -137,7 +154,23 @@ The page language starts from the browser. `navigator.language` that starts with
 
 A bare ntfy topic that matches `^[A-Za-z0-9_-]{1,64}$` is stored as `https://ntfy.sh/<topic>`. Any other ntfy value must be `https` with no username or password. Discord, Slack, Feishu/Lark, and the Bearer URL use that same `https` rule. A secret field is trimmed, and one leading `Bearer ` prefix is removed before it is stored. That strip applies to the Bearer secret, an optional ntfy token, and a Telegram bot token.
 
-Switching kind does not reuse the previous channel. A change to `discord`, `slack`, `feishu`, or `ntfy` without a new URL is `400`, and the old Bearer URL is not posted. A change to `telegram` without a new bot token is `400`, and the old Bearer secret is not used as the token. After a successful switch away from `bearer`, the saved channel secret is only the value just submitted. An ntfy save with no token stores an empty secret. Delivery for a non-`bearer` kind reads that saved secret and saved URL. It does not read `env.GROK_BOT_WEBHOOK_SECRET` or `WEBHOOK_SECRET`. Those env secrets stay on the `bearer` kind, which still uses the effective webhook URL and secret. A named `WEBHOOK_TARGETS` entry is a separate path and is not this default channel.
+Switching kind does not reuse the previous channel. A change to `discord`, `slack`, `feishu`, or `ntfy` without a new URL is `400`, and the old Bearer URL is not posted. A change to `telegram` without a new bot token is `400`, and the old Bearer secret is not used as the token. After a successful switch away from `bearer`, the saved channel secret is only the value just submitted. An ntfy save with no token stores an empty secret. Delivery for a non-`bearer` kind reads that saved secret and saved URL. It does not read `env.GROK_BOT_WEBHOOK_SECRET` or `WEBHOOK_SECRET`. Those env secrets stay on the `bearer` kind, which still uses the effective webhook URL and secret. A named `WEBHOOK_TARGETS` entry is a separate path and is not this default channel. `POST /setup/api/channels` stores up to 6 more named channels in the Durable Object. Those names are not written into `WEBHOOK_TARGETS`.
+
+ntfy, Discord, Slack, Feishu, and Telegram do not receive the raw wake JSON. The Worker builds a short human-readable title and text from the event. A non-empty thread title on the registration is used. An empty title falls back to `Thread`. That step is best-effort: a missing title does not drop the wake. Titles are collapsed to a single line and cut at 140 characters. ntfy sends the text as `text/plain` with a `Title` header. Discord, Slack, and Feishu send the text in their usual JSON body. Telegram sends it to `sendMessage`. Bearer still posts the wake JSON. Fan-out posts that same wake to the default channel and to each extra channel.
+
+### Extra channels, pause, password, retry, and sync
+
+These routes need a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. A missing session is `401` `{"error":"unauthorized"}`. They use the same JSON and `Origin` checks as the other `/setup/api` posts.
+
+`POST /setup/api/channels` saves one named extra channel. The name matches `^[A-Za-z0-9_-]{1,64}$`, the same rule as a `WEBHOOK_TARGETS` key. At most 6 extra channels are stored. The default Step 2 channel does not count toward that 6. Each saved name is included in fan-out and is a valid `/mcp/:target`. The operator does not edit `WEBHOOK_TARGETS` for that name. `POST /setup/api/channels/delete` removes one of those names.
+
+`POST /setup/api/prefs` takes `{ "muted": boolean }`. `muted: true` pauses notification delivery. `muted: false` resumes it. A non-boolean `muted` is `400`.
+
+`POST /setup/api/password` replaces the setup password. The new password uses the same 8 to 256 character rule as bootstrap, hashed with the same PBKDF2-SHA256 parameters. Success invalidates setup sessions minted before this call and sets a new `t3_wake_session` cookie. `ADMIN_SECRET` is unchanged. It remains the forgot-password override.
+
+`POST /setup/api/events/retry` names one failed outbox `id` from Recent Events. The Worker re-queues that row and drains it. It does not mint a new event id and does not return a webhook URL or a bearer.
+
+`POST /setup/api/sync` runs one ingress tick, the same work as `POST /admin/sync`. The page button is **Sync Now**. The tick records `lastSyncAt` and the safe `lastSyncError` described under `GET /setup/api/state`.
 
 `POST /setup/api/proxy` is `401` without a session. `enableMcpProxy` must be a boolean. `denyTools`, when present, must be an array of strings. Names are trimmed, empties dropped, and duplicates removed. `rotateSecret`, when present, must be a boolean. The first time the proxy is enabled with no dedicated bearer, and every `rotateSecret: true`, the Worker generates 32 random bytes as 64 hex characters and returns them once:
 
@@ -157,7 +190,7 @@ That `generatedSecret` is the proxy bearer (the setup override that plays the ro
 
 The checked-in value `https://wake.example.invalid` is a placeholder, so the first real HTTPS origin replaces it. A later request does not replace a base that is already real. `http://` is ignored. An admin or cron request to a host that ends in `.internal` does not set it. Recording runs on a successful `POST /setup/api/bootstrap`, on a successful `POST /setup/api/login`, on `GET /setup` when the caller is already authorized, on authorized `GET /setup/api/state`, `POST /setup/api/t3`, `POST /setup/api/webhook`, and `POST /setup/api/proxy`, on an authorized `GET /oauth/start`, and on `/admin/*` after the bearer check. Logout does not record it. A `409` from bootstrap does not record it.
 
-`ENVIRONMENT_ID` and `environmentLabel` are discovered inside `syncTick()`, which runs from `/oauth/callback`, from a `GET /oauth/start` that finds an existing T3 session, from `POST /admin/sync`, and from the 40-minute cron. The tick calls `t3_environment_read` only while the effective environment id is empty or `00000000-0000-4000-8000-000000000000`. A real UUID already configured is left alone. A missing tool, an unavailable result, an empty id, or another copy of that placeholder writes nothing. A non-empty label is stored for the setup card. `serverVersion` is not stored.
+`ENVIRONMENT_ID` and `environmentLabel` are discovered inside `syncTick()`, which runs from `/oauth/callback`, from a `GET /oauth/start` that finds an existing T3 session, from `POST /admin/sync`, and from the 25-minute cron. The tick calls `t3_environment_read` only while the effective environment id is empty or `00000000-0000-4000-8000-000000000000`. A real UUID already configured is left alone. A missing tool, an unavailable result, an empty id, or another copy of that placeholder writes nothing. A non-empty label is stored for the setup card. `serverVersion` is not stored.
 
 Watch-all is the default. The setup card checks **Watch all threads** when auto-enroll has not been saved as off. After a real environment id is stored, a sync tick enrolls threads in that environment unless the operator unchecked the box (`autoEnrollAll` saved as off). Enrollment still follows the Node match rules: every non-empty auto-enroll list must match, and a whitelist still excludes threads outside it.
 
@@ -230,7 +263,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 
 Auto-enroll uses the same match rules as the Node daemon. The Worker waits 30 seconds between passes. That gap is not an environment variable.
 
-`AUTO_ENROLL_ENVIRONMENT_IDS` is why a `cf-init` deploy wakes a newly launched thread without `POST /admin/register`. `cf-init` writes that variable to the environment id by default. Pass `--no-auto-enroll` to omit it. The tracked `wrangler.toml` keeps the placeholder empty, so a manual deploy enrolls nothing until you set an id. The browser path enrolls without that variable: after `t3_environment_read` stores a real id, watch-all (the `/setup` default) adds that id for the sync tick. On each sync the Worker calls `t3_thread_list` when any auto-enroll list is non-empty, and it registers a thread only when every non-empty list matches. An environment id matches exactly. The registration has no run id. A thread that is already registered is left as it is. The first sync runs when `/oauth/callback` finishes, when an already-signed-in `/oauth/start` runs, when something POSTs `/admin/sync`, or when the 40-minute cron fires.
+`AUTO_ENROLL_ENVIRONMENT_IDS` is why a `cf-init` deploy wakes a newly launched thread without `POST /admin/register`. `cf-init` writes that variable to the environment id by default. Pass `--no-auto-enroll` to omit it. The tracked `wrangler.toml` keeps the placeholder empty, so a manual deploy enrolls nothing until you set an id. The browser path enrolls without that variable: after `t3_environment_read` stores a real id, watch-all (the `/setup` default) adds that id for the sync tick. On each sync the Worker calls `t3_thread_list` when any auto-enroll list is non-empty, and it registers a thread only when every non-empty list matches. An environment id matches exactly. The registration has no run id. A thread that is already registered is left as it is. The first sync runs when `/oauth/callback` finishes, when an already-signed-in `/oauth/start` runs, when something POSTs `/admin/sync`, or when the 25-minute cron fires.
 
 `INGRESS_MODE` must be `auto`, `webhook`, or `poll`. Any other value throws when the Worker reads its config. `auto` and `webhook` select subscribe when both required event types advertise `webhook` and `PUBLIC_BASE_URL` is `https://`. Otherwise they poll. `poll` always polls.
 
@@ -255,7 +288,7 @@ Use `WEBHOOK_SECRET` instead of `GROK_BOT_WEBHOOK_SECRET` when the generic alias
 
 `MCP_PROXY_SECRET` is optional. When the proxy is enabled it is the bearer for `/mcp` and `/mcp/:target`. When that secret is unset, the proxy accepts `ADMIN_SECRET` instead. When both are empty, proxy routes fail closed with 401. Prefer a dedicated `MCP_PROXY_SECRET` so a proxy client is not also an admin client. Details are in section 8.
 
-Named targets use `secretEnv`. An inline `secret` on a target is ignored, and a target whose secret is empty does not send.
+Named targets use `secretEnv`. An inline `secret` on a target is ignored, and a target whose secret is empty does not send. `/setup` can store up to 6 extra named channels with `POST /setup/api/channels` instead of this JSON. Those names fan out wakes and are valid `/mcp/:target` routes. They are kept in the Durable Object, not in `WEBHOOK_TARGETS`.
 
 ```toml
 # inside [vars]
@@ -323,11 +356,13 @@ curl -sS \
   "registrations": [],
   "auth": { "status": "unknown", "httpStatus": null, "at": null },
   "subscriptions": [],
-  "mcpProxyEnabled": false
+  "mcpProxyEnabled": false,
+  "lastSyncAt": null,
+  "lastSyncError": null
 }
 ```
 
-`activeIngress` is `idle` until a sync tick, then `webhook` or `poll`. `auth.status` is `ok`, `reauth_required`, or `unknown`. Each subscription row is `eventType`, `id`, `expiresAt`, and `updatedAt`. `mcpProxyEnabled` is true only when `ENABLE_MCP_PROXY` is `1`, `true`, or `yes`.
+`activeIngress` is `idle` until a sync tick, then `webhook` or `poll`. `auth.status` is `ok`, `reauth_required`, or `unknown`. Each subscription row is `eventType`, `id`, `expiresAt`, and `updatedAt`. `mcpProxyEnabled` is true only when `ENABLE_MCP_PROXY` is `1`, `true`, or `yes`. `lastSyncAt` and `lastSyncError` match `GET /setup/api/state`: an ISO-8601 time or `null`, and `null`, `reauth_required`, or `sync_failed`. The error field is never raw exception text, a secret, or a URL.
 
 ### POST /admin/register
 
@@ -341,7 +376,7 @@ curl -sS -X POST \
   "https://wake.example.invalid/admin/register"
 ```
 
-`200` `{"ok":true}`. Missing `threadId` and `environmentId` is `400`. Register does not run a sync tick. After the first register, POST `/admin/sync` or wait for the 40-minute cron.
+`200` `{"ok":true}`. Missing `threadId` and `environmentId` is `400`. Register does not run a sync tick. After the first register, POST `/admin/sync` or wait for the 25-minute cron.
 
 Optional fields: `runId`, `projectId`, `title`, `link`, `chatId`, `conversationId`, `sessionId`, `replyTo`, `webhookTarget`. `webhookTarget` is a name.
 
@@ -421,7 +456,7 @@ curl -sS -X POST \
 
 `pr.watch_wake` is included in that subscribe call when it also advertises `webhook`. The Worker does not call `events/stream`. `events/unsubscribe` is recognized only as a header name. The client does not send it.
 
-Each subscribe uses delivery mode `webhook`, URL `${PUBLIC_BASE_URL}/webhook`, the stored `whsec_` secret, the saved cursor, and `ttlMs` from `SUBSCRIPTION_TTL_MS` (default 60 minutes). The 40-minute cron calls `/admin/sync`, which subscribes again and refreshes that lease. Keep the cron shorter than `SUBSCRIPTION_TTL_MS`. A TTL under 40 minutes can expire between cron runs unless you also call `/admin/sync`.
+Each subscribe uses delivery mode `webhook`, URL `${PUBLIC_BASE_URL}/webhook`, the stored `whsec_` secret, the saved cursor, and `ttlMs` from `SUBSCRIPTION_TTL_MS` (default 60 minutes). The 25-minute cron calls `/admin/sync`, which subscribes again and refreshes that lease. Two of those ticks fit inside the default 60-minute TTL, so a single missed cron still renews before expiry. Keep the cron shorter than `SUBSCRIPTION_TTL_MS`. A TTL under 25 minutes can expire between cron runs unless you also call `/admin/sync`.
 
 The inbound secret is generated in the Durable Object (`whsec_` plus 32 random bytes) and sent to T3 as the subscription secret. It is not `ADMIN_SECRET` and it is not the outbound bearer secret.
 
@@ -433,7 +468,7 @@ When a live subscription row exists for the event name, header `x-mcp-subscripti
 
 A subscribe result with `truncated: true` reads each registered thread with `t3_thread_read` and enqueues snapshot wakes. A registration that has never been snapshotted gets the same catch-up on the first subscribe that is not truncated. If `t3_thread_read` is missing, that registration is skipped and ingress continues.
 
-`INGRESS_MODE=poll`, a `PUBLIC_BASE_URL` that is not `https://`, or a server that does not advertise `webhook` for both required types, uses `events/poll` instead. One sync tick polls one page per selected type, then schedules a Durable Object alarm. The delay is `POLL_INTERVAL_MS`, or 1000 ms when that value is `0`. The alarm is armed only while at least one registration exists. The 40-minute cron still calls `/admin/sync`. Webhook ingress does not arm the poll alarm. Outbox retries arm an alarm at the next attempt time in either mode.
+`INGRESS_MODE=poll`, a `PUBLIC_BASE_URL` that is not `https://`, or a server that does not advertise `webhook` for both required types, uses `events/poll` instead. One sync tick polls one page per selected type, then schedules a Durable Object alarm. The delay is `POLL_INTERVAL_MS`, or 1000 ms when that value is `0`. The alarm is armed only while at least one registration exists. The 25-minute cron still calls `/admin/sync`. Webhook ingress does not arm the poll alarm. Outbox retries arm an alarm at the next attempt time in either mode.
 
 `INGRESS_MODE=webhook` uses the same choice as `auto`. It does not fail closed when the server only advertises poll.
 
@@ -460,7 +495,7 @@ This mode is separate from the read-only wake sidecar. The sidecar reads MCP Eve
 | Route | Auto-registered `webhookTarget` |
 | --- | --- |
 | `https://<worker>/mcp` | null. Wakes for that thread use the default webhook URL and secret |
-| `https://<worker>/mcp/:target` | the `:target` name. The name must be a key in `WEBHOOK_TARGETS` |
+| `https://<worker>/mcp/:target` | the `:target` name. The name is a key in `WEBHOOK_TARGETS`, or one of up to 6 extra channels saved from `/setup`. The page path does not require editing `WEBHOOK_TARGETS` |
 
 `:target` is one path segment matching `^[A-Za-z0-9_-]{1,64}$`, the same rule as a webhook target name. A suffix that fails that pattern, including an extra slash, is `404` `{"error":"not found"}` before the bearer check, because it is not a proxy route.
 
@@ -490,7 +525,7 @@ A result with `isError: true` is skipped. So is a body that does not contain a t
 
 A registration that is stored is thread-scoped: `runId` is null, so a later `t3_thread_send` on that thread and a `pr.watch_wake` for it still match. The upsert keeps a stored project id, title, link, or webhook target when the new call omits that field. `:target` sets `webhookTarget` to that name. `/mcp` leaves a stored target as it is. The write clears `retired_thread` for that environment id and thread id, the same clear that `POST /admin/register` performs.
 
-The Worker then arms a Durable Object alarm 500 ms out only when no registration exists yet for that environment and thread, or the thread-scoped (`runId` null) webhook target changed, and one of these is already true: a stored subscription is still live, or the thread is new and `active_ingress` is `poll`. The alarm runs the same sync tick as `/admin/sync`. While webhook ingress is selected, that tick calls `events/subscribe` again and refreshes the live lease. While poll ingress is selected, it runs a poll pass. `POST /admin/register` does not arm this 500 ms alarm. A registration that does not meet the alarm rule waits for the 40-minute cron or for `POST /admin/sync`.
+The Worker then arms a Durable Object alarm 500 ms out only when no registration exists yet for that environment and thread, or the thread-scoped (`runId` null) webhook target changed, and one of these is already true: a stored subscription is still live, or the thread is new and `active_ingress` is `poll`. The alarm runs the same sync tick as `/admin/sync`. While webhook ingress is selected, that tick calls `events/subscribe` again and refreshes the live lease. While poll ingress is selected, it runs a poll pass. `POST /admin/register` does not arm this 500 ms alarm. A registration that does not meet the alarm rule waits for the 25-minute cron or for `POST /admin/sync`.
 
 ### Policy filtering
 

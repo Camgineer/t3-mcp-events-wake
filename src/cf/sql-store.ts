@@ -3,6 +3,7 @@ import { isNoticeClass } from "../notice.ts";
 import { readActivity } from "../registration-state.ts";
 import type { CfSqlCursor, CfSqlStorage, SqlValue } from "./cf-types.ts";
 import { isReceiverKind, type ReceiverKind } from "./channels.ts";
+import { EXTRA_CHANNELS_META, parseExtraChannels, type ExtraChannel } from "./extra-channels.ts";
 
 type Row = Record<string, unknown>;
 
@@ -87,6 +88,7 @@ const SETUP_PASSWORD_HASH = "setup:password_hash";
 const SETUP_SESSION_KEY = "setup:session_key";
 const SETUP_LOGIN_FAILURES = "setup:login_failures";
 const SETUP_LOGIN_LOCKED_UNTIL = "setup:login_locked_until";
+const SETUP_MUTED = "setup:muted";
 const LAST_SYNC_AT = "last_sync_at";
 const LAST_SYNC_ERROR = "last_sync_error";
 
@@ -489,30 +491,64 @@ export class SqlStore {
       `SELECT id, body_json, state, attempts, webhook_target, created_at, updated_at, last_error
        FROM outbox ORDER BY id DESC LIMIT ?`,
       rowLimit,
-    ).map((row) => {
-      const bodyJson = text(row, "body_json") ?? "{}";
-      let eventType = "";
-      try {
-        const parsed = JSON.parse(bodyJson) as unknown;
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const value = (parsed as Record<string, unknown>).eventType;
-          if (typeof value === "string") eventType = value;
-        }
-      } catch {
-        eventType = "";
+    ).map((row) => this.recentFromRow(row));
+  }
+
+  getRecentOutbox(id: number): RecentOutboxRow | undefined {
+    const row = this.query(
+      `SELECT id, body_json, state, attempts, webhook_target, created_at, updated_at, last_error
+       FROM outbox WHERE id = ?`,
+      id,
+    )[0];
+    return row ? this.recentFromRow(row) : undefined;
+  }
+
+  retryFailedOutbox(id: number, nowIso: string): boolean {
+    return (
+      this.run(
+        `UPDATE outbox
+         SET state = 'pending', attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
+         WHERE id = ? AND state = 'failed'`,
+        nowIso,
+        nowIso,
+        id,
+      ) === 1
+    );
+  }
+
+  muteOutbox(id: number, now: string): void {
+    this.run(
+      `UPDATE outbox
+       SET state = 'muted', updated_at = ?, last_error = 'muted', next_attempt_at = NULL
+       WHERE id = ?`,
+      now,
+      id,
+    );
+  }
+
+  private recentFromRow(row: Row): RecentOutboxRow {
+    const bodyJson = text(row, "body_json") ?? "{}";
+    let eventType = "";
+    try {
+      const parsed = JSON.parse(bodyJson) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const value = (parsed as Record<string, unknown>).eventType;
+        if (typeof value === "string") eventType = value;
       }
-      return {
-        id: numberValue(row, "id"),
-        eventType,
-        status: text(row, "state") ?? "",
-        attempts: numberValue(row, "attempts"),
-        webhookTarget: text(row, "webhook_target"),
-        createdAt: text(row, "created_at") ?? "",
-        updatedAt: text(row, "updated_at") ?? "",
-        lastError: text(row, "last_error"),
-        bodyJson,
-      };
-    });
+    } catch {
+      eventType = "";
+    }
+    return {
+      id: numberValue(row, "id"),
+      eventType,
+      status: text(row, "state") ?? "",
+      attempts: numberValue(row, "attempts"),
+      webhookTarget: text(row, "webhook_target"),
+      createdAt: text(row, "created_at") ?? "",
+      updatedAt: text(row, "updated_at") ?? "",
+      lastError: text(row, "last_error"),
+      bodyJson,
+    };
   }
 
   counts(): OutboxCounts {
@@ -834,6 +870,27 @@ export class SqlStore {
 
   clearLoginLock(): void {
     this.deleteMeta([SETUP_LOGIN_FAILURES, SETUP_LOGIN_LOCKED_UNTIL]);
+  }
+
+  replaceSetupPassword(passwordHash: string, sessionKey: string): void {
+    this.setMeta(SETUP_PASSWORD_HASH, passwordHash);
+    this.setMeta(SETUP_SESSION_KEY, sessionKey);
+  }
+
+  isMuted(): boolean {
+    return this.getMeta(SETUP_MUTED) === "true";
+  }
+
+  setMuted(muted: boolean): void {
+    this.setMeta(SETUP_MUTED, muted ? "true" : "false");
+  }
+
+  getExtraChannels(): ExtraChannel[] {
+    return parseExtraChannels(this.getMeta(EXTRA_CHANNELS_META));
+  }
+
+  setExtraChannels(channels: readonly ExtraChannel[]): void {
+    this.setMeta(EXTRA_CHANNELS_META, JSON.stringify(channels));
   }
 
   recordLastSync(at: string, errorCode: string): void {
