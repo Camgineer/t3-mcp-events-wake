@@ -1,5 +1,6 @@
-export function renderSetupHtml(input: { adminSecretConfigured: boolean }): string {
+export function renderSetupHtml(input: { initialized: boolean; adminSecretConfigured?: boolean }): string {
   const configured = input.adminSecretConfigured ? "true" : "false";
+  const mode = input.initialized ? "login" : "bootstrap";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -118,7 +119,7 @@ summary { cursor: pointer; font-weight: 650; min-block-size: 3rem; display: flex
 details .field:first-of-type { margin-block-start: 1rem; }
 </style>
 </head>
-<body data-admin-configured="${configured}">
+<body data-setup-mode="${mode}" data-admin-configured="${configured}">
 <main id="app"></main>
 <div id="status" role="status" aria-live="polite" class="visually-hidden"></div>
 <noscript><p>This setup page needs JavaScript.</p></noscript>
@@ -126,7 +127,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
 (function () {
   var app = document.querySelector("#app");
   var live = document.querySelector("#status");
-  var configured = document.body.dataset.adminConfigured === "true";
+  var mode = document.body.dataset.setupMode === "bootstrap" ? "bootstrap" : "login";
   var oauthOk = new URLSearchParams(location.search).get("oauth") === "ok";
   var oneTime = "";
   var QUICK = ["pull_request_merge", "pull_request_create", "t3_project_delete"];
@@ -172,7 +173,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
     });
   }
 
-  function passwordField(id, labelText, autocomplete) {
+  function passwordField(id, labelText, autocomplete, revealedWarning) {
     var input = el("input", {
       id: id,
       name: id,
@@ -188,7 +189,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
     var warning = el("span", {
       id: id + "-warn",
       className: "visually-hidden",
-      text: "Warning: this will display your secret on the screen."
+      text: revealedWarning || "Warning: this will display your secret on the screen."
     });
     toggle.setAttribute("aria-describedby", id + "-warn");
     toggle.addEventListener("click", function () {
@@ -261,18 +262,110 @@ details .field:first-of-type { margin-block-start: 1rem; }
     return el("div", { className: "secret-row" }, input, button);
   }
 
+  var passwordReveal = "Warning: this will display your password on the screen.";
+
+  function renderBootstrap() {
+    if (!app) return;
+    app.replaceChildren();
+    var hint = el("p", {
+      id: "bootstrap-hint",
+      className: "hint",
+      text: "Choose a password (at least 8 characters) to lock this setup page. You only set this once."
+    });
+    var password = passwordField("setup-password", "New password", "new-password", passwordReveal);
+    password.input.required = true;
+    password.input.minLength = 8;
+    password.input.maxLength = 256;
+    password.input.setAttribute("enterkeyhint", "next");
+    password.input.setAttribute("aria-describedby", "bootstrap-hint");
+    var confirm = passwordField("setup-password-confirm", "Confirm password", "new-password", passwordReveal);
+    confirm.input.required = true;
+    confirm.input.minLength = 8;
+    confirm.input.maxLength = 256;
+    var error = el("p", { id: "bootstrap-error", className: "error" });
+    error.hidden = true;
+    var submit = el("button", { type: "submit", className: "primary", text: "Create password" });
+    var form = el("form", { method: "post", action: "/setup/api/bootstrap", "aria-labelledby": "bootstrap-title" },
+      el("h2", { id: "bootstrap-title", text: "Create a setup password" }),
+      hint,
+      password.wrap,
+      confirm.wrap,
+      error,
+      submit
+    );
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      error.hidden = true;
+      password.input.removeAttribute("aria-invalid");
+      confirm.input.removeAttribute("aria-invalid");
+      var value = password.input.value;
+      var again = confirm.input.value;
+      if (value.length < 8 || value.length > 256 || value.trim().length === 0) {
+        password.input.setAttribute("aria-invalid", "true");
+        error.hidden = false;
+        error.textContent = "Choose a password at least 8 characters long.";
+        say("Password is too short.");
+        password.input.focus();
+        return;
+      }
+      if (value !== again) {
+        confirm.input.setAttribute("aria-invalid", "true");
+        error.hidden = false;
+        error.textContent = "Those passwords do not match.";
+        say("Passwords do not match.");
+        confirm.input.focus();
+        return;
+      }
+      submit.disabled = true;
+      api("/setup/api/bootstrap", { password: value }).then(function (result) {
+        submit.disabled = false;
+        if (result.status === 409) {
+          mode = "login";
+          say("Setup is already locked.");
+          renderLogin();
+          return;
+        }
+        if (!result.ok) {
+          password.input.setAttribute("aria-invalid", "true");
+          error.hidden = false;
+          error.textContent = "Choose a password at least 8 characters long.";
+          say("Could not save the password.");
+          password.input.focus();
+          return;
+        }
+        mode = "login";
+        say("Password saved.");
+        load();
+      }).catch(function () {
+        submit.disabled = false;
+        error.hidden = false;
+        error.textContent = "Could not reach the worker.";
+        say("Could not save the password.");
+      });
+    });
+    app.append(
+      el("header", { className: "mast" }, el("p", { className: "kicker", text: "T3 Wake Bridge" }), el("h1", { text: "Setup" })),
+      el("section", { className: "card" }, form)
+    );
+  }
+
   function renderLogin() {
     if (!app) return;
     app.replaceChildren();
-    var password = passwordField("admin-secret", "Admin secret", "current-password");
+    var hint = el("p", {
+      id: "login-hint",
+      className: "hint",
+      text: "Enter your setup password (stays signed in for 12 hours)."
+    });
+    var password = passwordField("setup-password", "Setup password", "current-password", passwordReveal);
     password.input.required = true;
+    password.input.setAttribute("aria-describedby", "login-hint");
     var error = el("p", { id: "login-error", className: "error" });
     error.hidden = true;
     var submit = el("button", { type: "submit", className: "primary", text: "Sign in" });
     var form = el("form", { method: "post", action: "/setup/api/login", "aria-labelledby": "login-title" },
       el("h2", { id: "login-title", text: "Sign in" }),
-      el("p", { className: "hint", text: "One password unlocks setup in this browser for 12 hours." }),
-      configured ? null : el("p", { className: "error", text: "ADMIN_SECRET is not set on this worker." }),
+      hint,
       password.wrap,
       error,
       submit
@@ -287,7 +380,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
         if (!result.ok) {
           password.input.setAttribute("aria-invalid", "true");
           error.hidden = false;
-          error.textContent = "That secret was not accepted.";
+          error.textContent = "That password was not accepted.";
           say("Sign-in failed.");
           password.input.focus();
           return;
@@ -539,16 +632,21 @@ details .field:first-of-type { margin-block-start: 1rem; }
     );
   }
 
+  function showGate() {
+    if (mode === "bootstrap") renderBootstrap();
+    else renderLogin();
+  }
+
   function load() {
     return api("/setup/api/state").then(function (result) {
       if (!result.ok) {
-        renderLogin();
+        showGate();
         return;
       }
       renderApp(result.data || {});
     }).catch(function () {
       say("Could not reach the worker.");
-      renderLogin();
+      showGate();
     });
   }
 

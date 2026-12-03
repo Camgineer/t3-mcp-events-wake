@@ -172,12 +172,75 @@ function isHttpsNoUserinfo(value: string): boolean {
   return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
 }
 
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
+function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
   for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
   return hex;
+}
+
+function hexToBytes(hex: string): Uint8Array | undefined {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return undefined;
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    const parsed = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    if (!Number.isInteger(parsed)) return undefined;
+    bytes[index] = parsed;
+  }
+  return bytes;
+}
+
+function bufferOf(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function randomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_BITS = 256;
+
+async function derivePbkdf2(password: string, salt: Uint8Array, iterations: number, bits: number): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", bufferOf(new TextEncoder().encode(password)), "PBKDF2", false, ["deriveBits"]);
+  const derived = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: bufferOf(salt), iterations },
+    key,
+    bits,
+  );
+  return new Uint8Array(derived);
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const hash = await derivePbkdf2(password, salt, PBKDF2_ITERATIONS, PBKDF2_BITS);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(hash)}`;
+}
+
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4) return false;
+  const algorithm = parts[0];
+  const iterationsRaw = parts[1];
+  const saltHex = parts[2];
+  const hashHex = parts[3];
+  if (algorithm !== "pbkdf2_sha256" || iterationsRaw === undefined || saltHex === undefined || hashHex === undefined) {
+    return false;
+  }
+  if (!/^[0-9]+$/.test(iterationsRaw)) return false;
+  const iterations = Number(iterationsRaw);
+  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1_000_000) return false;
+  const salt = hexToBytes(saltHex);
+  const expected = hexToBytes(hashHex);
+  if (!salt || !expected || salt.byteLength < 8 || salt.byteLength > 64 || expected.byteLength < 16 || expected.byteLength > 64) {
+    return false;
+  }
+  const actual = await derivePbkdf2(password, salt, iterations, expected.byteLength * 8);
+  return constantTimeEqual(actual, expected);
 }
 
 function setupCookie(token: string, maxAge: number): string {
@@ -377,7 +440,24 @@ export class WakeBridgeRuntime {
       if (value && value.length >= 4) secrets.push(value);
     }
     if (signing) secrets.push(signing);
+    const sessionKey = this.store.getSetupSessionKey();
+    if (sessionKey && sessionKey.length >= 4) secrets.push(sessionKey);
+    const passwordHash = this.store.getSetupPasswordHash();
+    if (passwordHash && passwordHash.length >= 4) secrets.push(passwordHash);
     this.sink.log(redact(line, secrets));
+  }
+
+  private sessionSigningSecret(): string {
+    if (this.live().adminSecret.length > 0) return this.live().adminSecret;
+    return this.store.getSetupSessionKey() ?? "";
+  }
+
+  hasBootstrapPassword(): boolean {
+    return (this.store.getSetupPasswordHash()?.length ?? 0) > 0;
+  }
+
+  private isSetupInitialized(): boolean {
+    return this.live().adminSecret.length > 0 || this.hasBootstrapPassword();
   }
 
   private logger(): Logger {
@@ -869,11 +949,12 @@ export class WakeBridgeRuntime {
 
   private async authorizedStart(request: Request, url: URL): Promise<boolean> {
     if (await this.isSetupAuthorized(request)) return true;
-    if (this.live().adminSecret.length === 0) return false;
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return false;
     const link = url.searchParams.get("token");
     if (!link) return false;
     return verifySignedLinkToken({
-      secret: this.live().adminSecret,
+      secret: signing,
       token: link,
       purpose: REAUTH_LINK_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
@@ -1230,9 +1311,10 @@ export class WakeBridgeRuntime {
     }
     if (!this.live().webhookUrl || !this.live().webhookSecret) return;
     let reauthUrl: string | undefined;
-    if (this.live().publicBaseUrl.startsWith("https://") && this.live().adminSecret.length > 0) {
+    const signing = this.sessionSigningSecret();
+    if (this.live().publicBaseUrl.startsWith("https://") && signing.length > 0) {
       const token = await signedLinkToken({
-        secret: this.live().adminSecret,
+        secret: signing,
         purpose: REAUTH_LINK_PURPOSE,
         expSec: Math.floor(this.clock.now() / 1000) + REAUTH_LINK_TTL_SEC,
       });
@@ -1347,14 +1429,15 @@ export class WakeBridgeRuntime {
   }
 
   private async isSetupAuthorized(request: Request): Promise<boolean> {
-    const secret = this.live().adminSecret;
-    if (secret.length === 0) return false;
+    const admin = this.live().adminSecret;
     const token = bearerToken(request);
-    if (token && (await secretEqual(token, secret))) return true;
+    if (admin.length > 0 && token && (await secretEqual(token, admin))) return true;
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return false;
     const cookie = readCookie(request, SETUP_COOKIE_NAME);
     if (!cookie) return false;
     return verifySignedLinkToken({
-      secret,
+      secret: signing,
       token: cookie,
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
@@ -1371,17 +1454,23 @@ export class WakeBridgeRuntime {
 
   private async setupPage(request: Request, url: URL): Promise<Response> {
     if (await this.isSetupAuthorized(request)) this.notePublicBase(url);
-    return new Response(renderSetupHtml({ adminSecretConfigured: this.live().adminSecret.length > 0 }), {
-      status: 200,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy":
-          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
+    return new Response(
+      renderSetupHtml({
+        initialized: this.isSetupInitialized(),
+        adminSecretConfigured: this.live().adminSecret.length > 0,
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy":
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+        },
       },
-    });
+    );
   }
 
   private async setupApi(request: Request, url: URL): Promise<Response> {
@@ -1390,6 +1479,7 @@ export class WakeBridgeRuntime {
       request.method === "POST" &&
       (path === "/setup/api/login" ||
         path === "/setup/api/logout" ||
+        path === "/setup/api/bootstrap" ||
         path === "/setup/api/t3" ||
         path === "/setup/api/webhook" ||
         path === "/setup/api/proxy");
@@ -1398,7 +1488,8 @@ export class WakeBridgeRuntime {
       if (blocked) return blocked;
     }
     let response: Response;
-    if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
+    if (request.method === "POST" && path === "/setup/api/bootstrap") response = await this.setupBootstrap(request, url);
+    else if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
     else if (request.method === "POST" && path === "/setup/api/logout") response = this.setupLogout();
     else if (request.method === "GET" && path === "/setup/api/state") response = await this.setupState(request, url);
     else if (request.method === "POST" && path === "/setup/api/t3") response = await this.setupT3(request, url);
@@ -1410,16 +1501,48 @@ export class WakeBridgeRuntime {
     return new Response(response.body, { status: response.status, headers });
   }
 
+  private async setupBootstrap(request: Request, url: URL): Promise<Response> {
+    if (this.isSetupInitialized()) return json({ error: "already initialized" }, 409);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const password = body.password;
+    if (
+      typeof password !== "string" ||
+      password.length < 8 ||
+      password.length > 256 ||
+      password.trim().length === 0
+    ) {
+      return json({ error: "password must be at least 8 characters" }, 400);
+    }
+    const hash = await hashPassword(password);
+    const sessionKey = randomHex(32);
+    if (!this.store.claimSetupPassword(hash, sessionKey)) return json({ error: "already initialized" }, 409);
+    this.notePublicBase(url);
+    const token = await signedLinkToken({
+      secret: sessionKey,
+      purpose: SETUP_SESSION_PURPOSE,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+    });
+    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+  }
+
   private async setupLogin(request: Request, url: URL): Promise<Response> {
-    const secret = this.live().adminSecret;
-    if (secret.length === 0) return json({ error: "unauthorized" }, 401);
+    if (!this.isSetupInitialized()) return json({ error: "unauthorized" }, 401);
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const presented = typeof body.secret === "string" ? body.secret : "";
-    if (!(await secretEqual(presented, secret))) return json({ error: "unauthorized" }, 401);
+    const admin = this.live().adminSecret;
+    let accepted = admin.length > 0 && (await secretEqual(presented, admin));
+    if (!accepted) {
+      const hash = this.store.getSetupPasswordHash();
+      if (hash && hash.length > 0 && presented.length > 0) accepted = await verifyPassword(presented, hash);
+    }
+    if (!accepted) return json({ error: "unauthorized" }, 401);
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return json({ error: "unauthorized" }, 401);
     this.notePublicBase(url);
     const token = await signedLinkToken({
-      secret,
+      secret: signing,
       purpose: SETUP_SESSION_PURPOSE,
       expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
     });

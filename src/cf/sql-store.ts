@@ -66,6 +66,8 @@ const SETUP_AUTO_ENROLL_ALL = "setup:auto_enroll_all";
 const SETUP_ENABLE_MCP_PROXY = "setup:enable_mcp_proxy";
 const SETUP_MCP_PROXY_SECRET = "setup:mcp_proxy_secret";
 const SETUP_MCP_PROXY_DENY_TOOLS = "setup:mcp_proxy_deny_tools";
+const SETUP_PASSWORD_HASH = "setup:password_hash";
+const SETUP_SESSION_KEY = "setup:session_key";
 
 function parseDenyTools(raw: string): string[] | undefined {
   try {
@@ -707,5 +709,23 @@ export class SqlStore {
     if (patch.mcpProxyDenyTools !== undefined) {
       this.setMeta(SETUP_MCP_PROXY_DENY_TOOLS, JSON.stringify(patch.mcpProxyDenyTools));
     }
+  }
+
+  getSetupPasswordHash(): string | null {
+    return this.getMeta(SETUP_PASSWORD_HASH);
+  }
+
+  getSetupSessionKey(): string | null {
+    return this.getMeta(SETUP_SESSION_KEY);
+  }
+
+  claimSetupPassword(passwordHash: string, sessionKey: string): boolean {
+    return this.transaction(() => {
+      const existing = this.getMeta(SETUP_PASSWORD_HASH);
+      if (existing !== null && existing.length > 0) return false;
+      this.setMeta(SETUP_PASSWORD_HASH, passwordHash);
+      this.setMeta(SETUP_SESSION_KEY, sessionKey);
+      return true;
+    });
   }
 }
