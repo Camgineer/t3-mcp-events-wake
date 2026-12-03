@@ -4,7 +4,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Read-only bridge that turns T3 Code MCP Events into a Bearer JSON wake for **Grok Bot Routines, Cursor Automations, or any Bearer JSON webhook receiver**. The Node runtime polls. The optional Cloudflare Workers runtime subscribes, and it polls when the server does not offer webhook delivery. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only. v0.6 adds a built-in `/setup` page on that Worker: **Deploy to Cloudflare**, set `ADMIN_SECRET`, and finish connect, webhook, and the optional proxy in the browser.
+Read-only bridge that turns T3 Code MCP Events into a wake for **ntfy.sh, Discord, Slack, Feishu/Lark, Telegram, Grok Bot Routines, Cursor Automations, or any Bearer JSON webhook**. The Node runtime polls and posts Bearer JSON. The optional Cloudflare Workers runtime subscribes, polls when the server does not offer webhook delivery, and delivers through one of six `/setup` channel presets. v0.4 can also expose an opt-in MCP proxy on that Worker. The proxy stays off unless `ENABLE_MCP_PROXY=true`, so the default sidecar remains read-only. v0.6.1 adds a built-in `/setup` page that needs no Cloudflare secret: the first visit creates a setup password in the browser. v0.7.0 adds the six presets, a 简体中文 / English toggle, a recent-events panel, and input auto-fixing on that page.
 
 The repository is open source under the MIT license. `package.json` keeps `"private": true`, so npm does not publish this package. Install from the `repository` URL in `package.json`.
 
@@ -25,31 +25,48 @@ Grok Bot MCP does not yet expose native MCP Events or subscriptions. This daemon
 
 > Tip: GitHub strips `target="_blank"` from README links. Hold **Cmd** (macOS) or **Ctrl** (Windows/Linux) — or middle-click — to open Deploy to Cloudflare in a new tab while keeping this guide open.
 
-No terminal, no Node 22+, no `wrangler`, no `PUBLIC_BASE_URL`, and no `ENVIRONMENT_ID` UUID. Placeholder `[vars]` in [`wrangler.toml`](wrangler.toml) stay as published. `/setup` and auto-discovery override them in the Worker. Route headers and status codes are in [deploy/cloudflare.md](deploy/cloudflare.md).
+No terminal, no Node 22+, no `wrangler`, no Cloudflare secrets, and no env vars. On the Deploy form, leave every variable and every secret untouched. Placeholder `[vars]` in [`wrangler.toml`](wrangler.toml) stay as published. `/setup` and auto-discovery override them in the Worker. Route headers and status codes are in [deploy/cloudflare.md](deploy/cloudflare.md).
 
-1. Click **Deploy to Cloudflare** and set **only 1 secret**: `ADMIN_SECRET`.
+1. Click **Deploy to Cloudflare**. Leave all env vars and secrets untouched, and click Deploy.
 
-2. Open `https://<your-worker>.workers.dev`. `GET /` responds `302` with `Location: /setup`. Sign in with `ADMIN_SECRET`. The page is one visual card with three steps. Its script builds the DOM with `textContent` and `createTextNode`.
+2. Open `https://<your-worker>.workers.dev`. `GET /` responds `302` with `Location: /setup`. On the first visit, **create your own setup password** (8 or more characters, entered twice). The Worker hashes it with Web Crypto PBKDF2-SHA256 (100,000 iterations) and locks that hash atomically in Durable Object SQLite. A repeat create returns `409`. The session cookie lasts 12 hours. `/setup` follows the browser language: **简体中文** when `navigator.language` starts with `zh`, otherwise **English**. The **中文 / EN** toggle at the top of the page switches languages and stores the choice as `wake-setup-lang`.
 
-   - **Step 1 (Connect T3 Code).** Paste your T3 MCP URL (`https`, no username or password). Leave **Watch all threads** checked. Click **Save & Connect T3**. The page saves the URL and opens `/oauth/start`. Approve access. The Worker records `PUBLIC_BASE_URL` from that HTTPS origin. A host that ends in `.internal` or `.example.invalid` is skipped, and a non-placeholder base that is already saved is left as it is. `/oauth/callback` runs one sync tick. While `ENVIRONMENT_ID` is still empty or `00000000-0000-4000-8000-000000000000`, that tick calls `t3_environment_read`, stores the id and the machine label, and enrolls the environment because watch-all is the default. The same tick negotiates SEP-3415 `events/subscribe`, or uses `events/poll` when the server does not advertise webhook delivery. The tab returns to `/setup?oauth=ok`.
+3. Complete the visual card. Its script builds the DOM with `textContent` and `createTextNode`.
 
-   - **Step 2 (Connect receiver).** Paste the Webhook URL and Bearer secret from the table below. Click **Save & Send Test Wake**. The Worker stores the pair and POSTs one `daemon.ping`. The card says the test wake was accepted, or that it failed.
+   - **Step 1 (Connect T3 Code).** Paste your T3 MCP URL (`https`, no username or password). A missing `/mcp` is appended automatically: a path of `/` becomes `/mcp`. Leave **Watch all threads** checked. Click **Save & Connect T3**. The page saves the URL and opens `/oauth/start`. Approve access. The Worker records `PUBLIC_BASE_URL` from that HTTPS origin. A host that ends in `.internal` or `.example.invalid` is skipped, and a non-placeholder base that is already saved is left as it is. `/oauth/callback` runs one sync tick. While `ENVIRONMENT_ID` is still empty or `00000000-0000-4000-8000-000000000000`, that tick calls `t3_environment_read`, stores the id and the machine label, and enrolls the environment because watch-all is the default. The same tick negotiates SEP-3415 `events/subscribe`, or uses `events/poll` when the server does not advertise webhook delivery. The tab returns to `/setup?oauth=ok`.
 
-   - **Step 3 (optional `/mcp` proxy, collapsed by default).** Open it to toggle **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or extra names you type, and click **Save proxy**. Copy the MCP URL and the one-time bearer token. **Rotate** issues a new one.
+   - **Step 2 (Connect Notification Channel).** Choose one of **6 presets**, then click **Save & Send Test Wake**. The card says the test wake was accepted, or that it failed.
+     - **ntfy.sh** — 5-second mobile push, no signup. Enter a bare topic name or a topic URL. A bare name is stored as `https://ntfy.sh/<topic>`. A token is optional.
+     - **Discord** — one Webhook URL. No secret.
+     - **Slack** — one Incoming Webhook URL. No secret.
+     - **Feishu / Lark (飞书)** — one custom-bot Webhook URL. No secret.
+     - **Telegram** — Bot Token and Chat ID.
+     - **Grok Bot Routine / Cursor Automations / Bearer Webhook** — URL and Bearer secret. A pasted `Bearer ` prefix is stripped.
 
-Grok Bot users can turn this Worker into a shareable companion with [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md). Recipients use **Add to Grok Bot**, deploy their own Worker, and sign into their own T3. Tokens stay in that Cloudflare account.
+   - **Step 3 (Optional `/mcp` proxy, collapsed).** Open it to toggle **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or extra names you type, and click **Save proxy**. Copy the MCP URL and the one-time bearer token. **Rotate** issues a new one.
+
+   - **Recent events.** The same page lists the last 10 wakes and each delivery status. **Refresh** reloads them.
+
+`ADMIN_SECRET` is an optional escape hatch. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. Normal onboarding does not set it.
+
+Grok Bot users can turn this Worker into a shareable companion with [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md). Recipients use **Add to Grok Bot**, deploy their own Worker with no secrets, create a password on `/setup`, and sign into their own T3. Tokens stay in that Cloudflare account.
 
 <a id="webhook-receiver"></a>
 
-## Where to get your Webhook URL & Bearer Secret
+## Where to get the receiver for `/setup` Step 2
 
-Copy both values before `/setup` Step 2, `init`, or `cf-init`. The bridge sends `Authorization: Bearer <secret>` and treats HTTP 200 through 299 as accepted.
+Pick a preset on the setup card. `init` and `cf-init` still ask for a Bearer URL and secret. The Worker treats HTTP 200 through 299 as accepted. The Bearer preset sends `Authorization: Bearer <secret>`. ntfy.sh, Discord, Slack, and Feishu/Lark do not need a secret. Telegram uses a bot token and a chat ID.
 
-| Receiver | Where to copy the URL and secret |
+| Receiver | Where to copy the value |
 | --- | --- |
+| **ntfy.sh** | Install the ntfy app, pick a topic, and paste the bare topic name or `https://ntfy.sh/<topic>`. No signup. A token is optional. |
+| **Discord** | Channel → Integrations → Webhooks → New Webhook → copy the Webhook URL. No secret. |
+| **Slack** | Apps → Incoming Webhooks → Add to channel → copy the webhook URL. No secret. |
+| **Feishu / Lark** | Group → Settings → Bots → Custom Bot → copy the webhook URL. No secret. |
+| **Telegram** | Create a bot with @BotFather, then paste the bot token and the chat ID. |
 | **Cursor Automations** | Open `https://cursor.com/automations`, create an Automation with a Webhook trigger, and copy the Webhook URL and Bearer secret (`Authorization: Bearer <secret>`). |
 | **Grok Bot Routines** | Ask Grok Bot to create a Routine with a Webhook trigger, or open Automations/Routines, and copy the POST URL and secret. |
-| **Any Bearer JSON receiver** | n8n, a Slack or Discord relay, or a custom service. Any `https://` endpoint that accepts `POST` JSON with `Authorization: Bearer <secret>` and returns `2xx`. |
+| **Any other Bearer JSON receiver** | n8n or a custom `https://` endpoint that accepts `POST` JSON with `Authorization: Bearer <secret>` and returns `2xx`. |
 
 <a id="cli-path"></a>
 
@@ -70,13 +87,13 @@ On a terminal, omitted values are prompted. `--deploy` asks for the webhook URL 
 
 | Path | Start |
 | --- | --- |
-| 60-second `/setup` | [Quick start](#setup-quick-start): Deploy to Cloudflare, set `ADMIN_SECRET`, open `/setup` |
+| 60-second `/setup` | [Quick start](#setup-quick-start): Deploy to Cloudflare with no secrets, create a password on `/setup` |
 | CLI `cf-init --deploy` | [CLI path](#cli-path): `npx wrangler login`, then `npm start -- cf-init --deploy` |
 | Node CLI | [Configure](#configure), [Authorize](#authorize), then [Run](#run) |
 | Docker / PaaS | [Deployment](#deployment), [`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml) |
 | systemd | [Deployment](#deployment) and [`examples/systemd/t3-mcp-events-wake.service`](examples/systemd/t3-mcp-events-wake.service) |
 | launchd | [Deployment](#deployment) and [`examples/launchd/com.example.t3-mcp-events-wake.plist`](examples/launchd/com.example.t3-mcp-events-wake.plist) |
-| Webhook receiver | [Where to get your Webhook URL and Bearer Secret](#webhook-receiver) |
+| Notification channel | [Where to get the receiver for `/setup` Step 2](#webhook-receiver) |
 
 ## Limitations
 
@@ -422,7 +439,7 @@ The daemon only POSTs. What a bot does with the wake is the routine prompt. [rec
 
 ## Deployment
 
-Four optional runtimes. Pick one. v0.4 adds an optional MCP proxy on the Workers runtime. v0.5 adds `cf-init` for that same Worker. v0.6 adds the browser `/setup` wizard on that Worker. None of these adds a fifth process. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
+Four optional runtimes. Pick one. v0.4 adds an optional MCP proxy on the Workers runtime. v0.5 adds `cf-init` for that same Worker. v0.6.1 adds the zero-secret browser password on `/setup`. v0.7.0 adds six channel presets, bilingual `/setup`, the recent-events panel, and input auto-fixing. None of these adds a fifth process. Replace every path, user, URL, and secret before use. Do not commit a filled-in unit or a filled-in `.env`.
 
 | Runtime | Where it is defined | Ingress |
 | --- | --- | --- |
@@ -448,9 +465,9 @@ The proxy returns `404` until `ENABLE_MCP_PROXY=true`. Auth, the `401` / `503` /
 
 **Docker and PaaS.** [`Dockerfile`](Dockerfile) is `node:22-slim`. It installs production dependencies, copies `bin/` and `src/`, creates `/app/data` owned by `node` with mode 0700, and runs as `node`. The entrypoint is `node /app/bin/t3-mcp-events-wake.js` and the default command is `run`. [`docker-compose.yml`](docker-compose.yml) mounts `./data:/app/data`, reads `env_file: .env`, and sets `restart: "no"` so exit 2 does not loop. One-off `auth`, `status`, and `register` commands are `docker compose run --rm`. The `auth` callback listens on `127.0.0.1` inside the container. On a Linux Docker engine, `docker compose run --rm --network host -it wake auth` can receive it. Otherwise run `npm start -- auth` on the host against the same `./data` directory.
 
-**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The [60-second quick start](#setup-quick-start) is **Deploy to Cloudflare**, `ADMIN_SECRET`, and `/setup`. The [CLI path](#cli-path) is `npx wrangler login`, then `npm start -- cf-init --deploy`. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe. `ENABLE_MCP_PROXY` defaults to false. Turn it on from `/setup` Step 3 or by setting `ENABLE_MCP_PROXY=true` when you want `/mcp` and `/mcp/:target`.
+**Cloudflare Workers.** [deploy/cloudflare.md](deploy/cloudflare.md) is the deploy guide. The [60-second quick start](#setup-quick-start) is **Deploy to Cloudflare** with no secrets and no env vars, then a password you create on `/setup`. The [CLI path](#cli-path) is `npx wrangler login`, then `npm start -- cf-init --deploy`. The Worker entry is `src/cf/index.ts`. `WakeBridgeDO` stores state in Durable Object SQLite. `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and falls back to `events/poll` plus a Durable Object alarm. The cron `*/40 * * * *` renews the subscription lease. `INGRESS_MODE=poll` does not subscribe. `ENABLE_MCP_PROXY` defaults to false. Turn it on from `/setup` Step 3 or by setting `ENABLE_MCP_PROXY=true` when you want `/mcp` and `/mcp/:target`.
 
-**Current status.** v0.2 `init`, `doctor`, and `service`, the v0.3 Workers runtime, the v0.4 optional MCP proxy, the v0.5 `cf-init` command, and the v0.6 `/setup` wizard are in this tree. The Node runtime remains a long-lived poller. `npm test` runs in-process mocks. It does not open a live network connection, and CI does not deploy the Worker or complete T3 OAuth. v0.3 Workers (`events/subscribe`, the Standard Webhooks challenge, and real `thread.run_settled` delivery) and the v0.4 optional `/mcp` proxy (`initialize`, `tools/list` filtering, `-32003` deny, and `t3_environment_read`) have been smoke-tested on a live Cloudflare Workers Free Plan deployment with T3 Code `v0.1.13`. That smoke test is not your account. After you deploy, open `/setup`, or call `POST /admin/ping` and finish `GET /oauth/start`.
+**Current status.** v0.2 `init`, `doctor`, and `service`, the v0.3 Workers runtime, the v0.4 optional MCP proxy, the v0.5 `cf-init` command, the v0.6.1 zero-secret `/setup` password, and the v0.7.0 channel presets are in this tree. The Node runtime remains a long-lived poller. `npm test` runs in-process mocks. It does not open a live network connection, and CI does not deploy the Worker or complete T3 OAuth. v0.3 Workers (`events/subscribe`, the Standard Webhooks challenge, and real `thread.run_settled` delivery) and the v0.4 optional `/mcp` proxy (`initialize`, `tools/list` filtering, `-32003` deny, and `t3_environment_read`) have been smoke-tested on a live Cloudflare Workers Free Plan deployment with T3 Code `v0.1.13`. That smoke test is not your account. After you deploy, open `/setup` and click **Save & Send Test Wake**, or call `POST /admin/ping` and finish `GET /oauth/start`.
 
 ## Tests
 
@@ -459,7 +476,7 @@ npm test
 npm run typecheck
 ```
 
-`npm test` runs in-process mocks against a mock MCP Events endpoint and a mock webhook. It does not open a live network connection. `test/v03.test.ts` covers the Workers runtime. `test/v04.test.ts` covers the optional MCP proxy. `test/v05.test.ts` covers `POST /admin/ping`, the `init` enroll flags, and `cf-init`. `test/v06.test.ts` covers `GET /`, `/setup`, the `/setup/api/*` routes, auto-discovery, and the OAuth return to `/setup?oauth=ok`. The Worker tests use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
+`npm test` runs in-process mocks against a mock MCP Events endpoint and a mock webhook. It does not open a live network connection. `test/v03.test.ts` covers the Workers runtime. `test/v04.test.ts` covers the optional MCP proxy. `test/v05.test.ts` covers `POST /admin/ping`, the `init` enroll flags, and `cf-init`. `test/v06.test.ts` covers `GET /`, `/setup`, the `/setup/api/*` routes, password bootstrap, auto-discovery, and the OAuth return to `/setup?oauth=ok`. `test/v07.test.ts` covers the six channel presets, input auto-fixing, `recentEvents`, and channel-switch credential isolation. The Worker tests use an in-process SQLite shim. Fixtures do not use a developer home directory. The tests are not an end-to-end run. Do not read a passing test as a live OAuth session against T3, a live Cloudflare deploy, or proof that T3 can reach the Worker.
 
 ## Security
 

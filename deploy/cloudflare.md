@@ -1,22 +1,27 @@
 # Cloudflare Workers runtime
 
-## Fastest path: 60-second browser `/setup` (zero terminal)
+<a id="fastest-path"></a>
+
+## Fastest path: 60-second browser `/setup` (zero terminal, zero secrets)
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/schrodinger01/t3-mcp-events-wake)
 
 > Tip: GitHub strips `target="_blank"` from Markdown links. Hold **Cmd** (macOS) or **Ctrl** (Windows/Linux) — or middle-click — to open Deploy to Cloudflare in a new tab while keeping this guide open.
 
-Click **Deploy to Cloudflare**. Set one secret, `ADMIN_SECRET`. Open `https://<your-worker>.workers.dev`. `GET /` is `302` to `/setup`. Sign in and finish the three-step card. This path does not install Node, does not run Wrangler, and does not ask for a Cloudflare API Token, `PUBLIC_BASE_URL`, or an environment UUID.
+Click **Deploy to Cloudflare**. Leave every env var and every secret on that form untouched, then click Deploy. Open `https://<your-worker>.workers.dev`. `GET /` is `302` to `/setup`. On the first visit, create a setup password on the page. This path does not install Node, does not run Wrangler, and does not ask for a Cloudflare API Token, `ADMIN_SECRET`, `PUBLIC_BASE_URL`, or an environment UUID.
 
 The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.
 
-1. **Deploy.** On the Cloudflare form, set `ADMIN_SECRET` only.
-2. **Open `/setup` and sign in** with that secret. The sign-in card says `ADMIN_SECRET is not set on this worker.` when the secret is empty.
-3. **Step 1. Connect T3 Code.** Paste the T3 MCP URL (`https`, no username or password). **Watch all threads** starts checked. Click **Save & Connect T3** and approve the T3 consent screen. The tab returns to `/setup?oauth=ok`.
-4. **Step 2. Connect receiver.** Paste the Webhook URL and Bearer secret. Click **Save & Send Test Wake**. The card reports whether the `daemon.ping` was accepted.
+1. **Deploy.** On the Cloudflare form, change nothing. Do not set `ADMIN_SECRET` or any other secret.
+2. **Open `/setup` and create a password.** The first visit posts `POST /setup/api/bootstrap`. The page then shows the three-step card. A later visit posts `POST /setup/api/login` with that same password. The session lasts 12 hours. The page follows the browser language and offers a **中文 / EN** toggle.
+3. **Step 1. Connect T3 Code.** Paste the T3 MCP URL (`https`, no username or password). A path of `/` is rewritten to `/mcp`. **Watch all threads** starts checked. Click **Save & Connect T3** and approve the T3 consent screen. The tab returns to `/setup?oauth=ok`.
+4. **Step 2. Connect notification channel.** Pick one of six presets: `ntfy`, `discord`, `slack`, `feishu`, `telegram`, or `bearer`. Click **Save & Send Test Wake**. The card reports whether the test wake was accepted.
 5. **Step 3. Optional `/mcp` proxy.** The card is collapsed until you open it, or until the proxy is already enabled. Turn on **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or names you type, and click **Save proxy**. Copy the MCP URL and the bearer. **Rotate** issues a new bearer.
+6. **Recent events.** The same page lists the last 10 wakes and each delivery status.
 
-Headers, status codes, and discovery rules are in [Browser `/setup`](#browser-setup). A shareable Grok Bot wrapper for this wizard is [recipes/grok-bot-companion-template.md](../recipes/grok-bot-companion-template.md).
+`ADMIN_SECRET` is optional. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. The browser path does not need it. After the setup password exists, the 40-minute cron still syncs when `ADMIN_SECRET` is empty. A public `/admin/*` call does not.
+
+Headers, status codes, channel kinds, and discovery rules are in [Browser `/setup`](#browser-setup). A shareable Grok Bot wrapper for this wizard is [recipes/grok-bot-companion-template.md](../recipes/grok-bot-companion-template.md).
 
 <a id="cli-path"></a>
 
@@ -62,9 +67,9 @@ Grok Bot MCP still does not expose native MCP Events. This Worker is still the b
 
 The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every request to one Durable Object, `WakeBridgeDO`, named `default`. That object stores OAuth tokens, cursors, registrations, the inbox, the outbox, and the inbound signing secret in SQLite (`new_sqlite_classes`, migration `v1`). `compatibility_date` is `2026-01-15` with `nodejs_compat`. Leave those as they are.
 
-The cron in `wrangler.toml` is `*/40 * * * *`. Each run POSTs `/admin/sync` on that object with `Authorization: Bearer <ADMIN_SECRET>`.
+The cron in `wrangler.toml` is `*/40 * * * *`. Each run calls the Durable Object directly at `https://wake-bridge.internal/admin/sync`. The public Worker `fetch` handler returns `404` `{"error":"not found"}` for every hostname that ends in `.internal`, including `wake-bridge.internal` and a name such as `evil.example.internal`, and it does not forward those requests. When `ADMIN_SECRET` is set, the cron request carries `Authorization: Bearer <ADMIN_SECRET>`. When `ADMIN_SECRET` is empty and a setup password is already stored, that internal call runs the sync tick without the bearer and can return `200`. Before the password exists, the same cron fails closed. A public `POST /admin/sync` with no bearer stays `401`.
 
-Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, and `test/v06.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
+Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, `test/v06.test.ts`, and `test/v07.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
 
 <a id="browser-setup"></a>
 
@@ -77,12 +82,13 @@ Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, and `t
 | Route | Behavior |
 | --- | --- |
 | `GET /` | `302` with `Location: /setup` |
-| `GET /setup` | `200` `text/html; charset=utf-8`. Headers below. Signed-in or not, the document is the same shell. `data-admin-configured` is `true` only when `ADMIN_SECRET` is non-empty |
-| `POST /setup/api/login` | Constant-time check of `{ "secret" }` against `ADMIN_SECRET`. Success sets the session cookie |
+| `GET /setup` | `200` `text/html; charset=utf-8`. Headers below. Signed-in or not, the document is the same shell. `data-setup-mode` is `bootstrap` until a setup password or `ADMIN_SECRET` exists, then `login`. `data-admin-configured` is `true` only when `ADMIN_SECRET` is non-empty |
+| `POST /setup/api/bootstrap` | First-run password lock. Success sets the session cookie. A repeat is `409` |
+| `POST /setup/api/login` | Checks `{ "secret" }` against the stored setup password, or against `ADMIN_SECRET` when that secret is set. Success sets the session cookie |
 | `POST /setup/api/logout` | Clears the cookie. A session is not required |
-| `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, or proxy bearer |
-| `POST /setup/api/t3` | Saves the T3 MCP URL and the watch-all flag. Returns `oauthStartUrl` |
-| `POST /setup/api/webhook` | Saves the receiver. `test: true` also sends `daemon.ping` |
+| `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, proxy bearer, password hash, or session key. It includes `recentEvents` |
+| `POST /setup/api/t3` | Saves the T3 MCP URL and the watch-all flag. A path of `/` becomes `/mcp`. Returns `oauthStartUrl` |
+| `POST /setup/api/webhook` | Saves one of the six channel kinds. `test: true` also sends a test wake |
 | `POST /setup/api/proxy` | Saves the proxy switch and deny list. Returns a new bearer once when it generates or rotates one |
 
 Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
@@ -94,23 +100,44 @@ Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
 - `Cache-Control: no-store`
 - `Referrer-Policy: no-referrer`
 
-Handler responses from `/setup/api/*`, including `200`, `400`, `401`, and `404`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
+Handler responses from `/setup/api/*`, including `200`, `400`, `401`, `404`, and `409`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
 
-Each `POST` to `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, and `/setup/api/proxy` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
+Each `POST` to `/setup/api/bootstrap`, `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, and `/setup/api/proxy` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
 
-`POST /setup/api/login` hashes the presented secret and `ADMIN_SECRET` with SHA-256 and compares the digests in constant time. An empty `ADMIN_SECRET`, or a secret that does not match, is `401` `{"error":"unauthorized"}` and sets no cookie. Success is `200` `{"ok":true}` and:
+`POST /setup/api/bootstrap` is the first-run lock. The body is `{ "password" }`. The password must be 8 to 256 characters and must not be only whitespace. Any other password is `400` `{"error":"password must be at least 8 characters"}`. The Worker hashes it with Web Crypto PBKDF2-SHA256: a 16-byte random salt, 100,000 iterations, and 256 derived bits. The stored form is `pbkdf2_sha256$100000$<salt hex>$<hash hex>` in SQLite meta `setup:password_hash`. The same transaction writes a random 32-byte hex key to `setup:session_key`. If a password hash is already stored, or `ADMIN_SECRET` is already set, the route returns `409` `{"error":"already initialized"}` and sets no cookie. Two overlapping creates: one commit wins, the other gets that `409`. Success is `200` `{"ok":true}` and the session cookie below. The page asks the operator to type the password twice. That check stays in the browser. The request body contains the password once.
+
+`POST /setup/api/login` is `401` `{"error":"unauthorized"}` when setup is not initialized yet. Otherwise it accepts either secret. When `ADMIN_SECRET` is non-empty, the presented value and `ADMIN_SECRET` are hashed with SHA-256 and compared in constant time. If that does not match, the Worker checks the presented value against the stored PBKDF2 hash. A miss is `401` and sets no cookie. `ADMIN_SECRET` is the forgot-password override: it signs the operator in without replacing the stored password hash. Success is `200` `{"ok":true}` and:
 
 ```http
 Set-Cookie: t3_wake_session=<payload>.<signature>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
 ```
 
-`<payload>` is base64url JSON `{"purpose":"setup_session","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. The HMAC key is the UTF-8 bytes of `ADMIN_SECRET`. The raw secret is not a cookie field. The cookie lasts 12 hours (43200 seconds). Logout is `200` `{"ok":true}` with the same cookie attributes and `Max-Age=0`.
+`<payload>` is base64url JSON `{"purpose":"setup_session","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. When `ADMIN_SECRET` is empty, the HMAC key is the random SQLite `setup:session_key` from bootstrap. When `ADMIN_SECRET` is non-empty, that secret is the HMAC key instead, and a cookie minted before the secret was set has to be created again by signing in. The raw password is not a cookie field. The cookie lasts 12 hours (43200 seconds). Logout is `200` `{"ok":true}` with the same cookie attributes and `Max-Age=0`.
 
-`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, and `registrationCount`. It omits `webhookUrl`, `webhookSecret`, and the proxy bearer.
+The page language starts from the browser. `navigator.language` that starts with `zh` selects 简体中文. Any other language selects English. A stored `wake-setup-lang` of `zh` or `en` wins over the browser. The **中文 / EN** button toggles the language and writes that key.
 
-`POST /setup/api/t3` is `401` without a session. `t3McpUrl` must be `https` with an empty username and password, or the status is `400` `{"error":"t3McpUrl must be https"}`. `autoEnrollAll` must be a boolean when it is present (`400` otherwise). `environmentId`, when present and not null or `""`, must be a UUID. Success is `200` `{"ok":true,"oauthStartUrl":"/oauth/start"}`. The page then navigates to `/oauth/start`. A checked **Watch all threads** box stores auto-enroll as on. An unchecked box stores it off.
+`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookKind`, `webhookChatIdSet`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, `registrationCount`, and `recentEvents`. It omits `webhookUrl`, `webhookSecret`, the proxy bearer, the password hash, and `setup:session_key`.
 
-`POST /setup/api/webhook` is `401` without a session. The URL must be `https` with no userinfo. The secret must be a non-empty string when it is sent. The first save needs both. A later save can omit a field it already stored. Without `test: true` the body is `200` `{"ok":true}`. With `test: true` the Worker sends one `daemon.ping` to the saved receiver and returns `200` `{"ok":true,"ping":{"outcome":"accepted"}}` or `200` `{"ok":true,"ping":{"outcome":"failed"}}`. A failed ping stays `200`. The response and the logs omit the webhook URL and the bearer. **Save & Send Test Wake** always sends `test: true`.
+`recentEvents` is the last 10 outbox rows, newest id first. Each item is `id`, `eventType`, `status`, `attempts`, `target`, `createdAt`, `updatedAt`, `title`, `link`, `noticeClass`, and `outcome`. `link` is present only for an `https` URL with no userinfo. The panel title is **Recent events**. An empty list says there are no events yet. `accepted` and `failed` are the delivery statuses the card highlights. **Refresh** calls `GET /setup/api/state` again. The list does not include a webhook URL or a bearer.
+
+`POST /setup/api/t3` is `401` without a session. `t3McpUrl` must be `https` with an empty username and password, or the status is `400` `{"error":"t3McpUrl must be https"}`. A path of `/` is rewritten to `/mcp` before the value is stored (`https://mcp.example.invalid/` becomes `https://mcp.example.invalid/mcp`). A path that is already set, including `/mcp` or `/t3`, is kept. When the stored URL differs from the trimmed input, the JSON also includes `t3McpUrl`. `autoEnrollAll` must be a boolean when it is present (`400` otherwise). `environmentId`, when present and not null or `""`, must be a UUID. Success is `200` `{"ok":true,"oauthStartUrl":"/oauth/start"}`. The page then navigates to `/oauth/start`. A checked **Watch all threads** box stores auto-enroll as on. An unchecked box stores it off.
+
+`POST /setup/api/webhook` is `401` without a session. `kind`, when present, must be one of `bearer`, `ntfy`, `discord`, `slack`, `feishu`, or `telegram`. Anything else is `400` `{"error":"invalid kind"}`. An omitted `kind` keeps the saved kind, or `bearer` when none is saved. Without `test: true` the body is `200` `{"ok":true}`. With `test: true` the Worker sends one test wake to the saved channel and returns `200` `{"ok":true,"ping":{"outcome":"accepted"}}` or `200` `{"ok":true,"ping":{"outcome":"failed"}}`. A failed ping stays `200`. The response and the logs omit the webhook URL and the bearer. **Save & Send Test Wake** always sends `test: true`.
+
+### Channel kinds and input fixing
+
+| `kind` | What the card collects | What a delivery sends |
+| --- | --- | --- |
+| `ntfy` | A bare topic or an `https` topic URL. A token is optional | `POST` text to that URL. A token, when saved, is `Authorization: Bearer <token>` |
+| `discord` | One Webhook URL. No secret | JSON `{"content":"..."}` |
+| `slack` | One Incoming Webhook URL. No secret | JSON `{"text":"..."}` |
+| `feishu` | One custom-bot Webhook URL. No secret | JSON `{"msg_type":"text","content":{"text":"..."}}` |
+| `telegram` | Bot token and chat ID. No URL | `POST` JSON to `https://api.telegram.org/bot<token>/sendMessage` |
+| `bearer` | Webhook URL and Bearer secret | The wake JSON with `Authorization: Bearer <secret>`, same contract as the Node runtime |
+
+A bare ntfy topic that matches `^[A-Za-z0-9_-]{1,64}$` is stored as `https://ntfy.sh/<topic>`. Any other ntfy value must be `https` with no username or password. Discord, Slack, Feishu/Lark, and the Bearer URL use that same `https` rule. A secret field is trimmed, and one leading `Bearer ` prefix is removed before it is stored. That strip applies to the Bearer secret, an optional ntfy token, and a Telegram bot token.
+
+Switching kind does not reuse the previous channel. A change to `discord`, `slack`, `feishu`, or `ntfy` without a new URL is `400`, and the old Bearer URL is not posted. A change to `telegram` without a new bot token is `400`, and the old Bearer secret is not used as the token. After a successful switch away from `bearer`, the saved channel secret is only the value just submitted. An ntfy save with no token stores an empty secret. Delivery for a non-`bearer` kind reads that saved secret and saved URL. It does not read `env.GROK_BOT_WEBHOOK_SECRET` or `WEBHOOK_SECRET`. Those env secrets stay on the `bearer` kind, which still uses the effective webhook URL and secret. A named `WEBHOOK_TARGETS` entry is a separate path and is not this default channel.
 
 `POST /setup/api/proxy` is `401` without a session. `enableMcpProxy` must be a boolean. `denyTools`, when present, must be an array of strings. Names are trimmed, empties dropped, and duplicates removed. `rotateSecret`, when present, must be a boolean. The first time the proxy is enabled with no dedicated bearer, and every `rotateSecret: true`, the Worker generates 32 random bytes as 64 hex characters and returns them once:
 
@@ -128,7 +155,7 @@ That `generatedSecret` is the proxy bearer (the setup override that plays the ro
 - The hostname does not end with `.internal` or `.example.invalid`.
 - The effective `PUBLIC_BASE_URL` is empty or still a placeholder whose hostname ends with `.example.invalid`.
 
-The checked-in value `https://wake.example.invalid` is a placeholder, so the first real HTTPS origin replaces it. A later request does not replace a base that is already real. `http://` is ignored. An admin or cron request to a host that ends in `.internal` does not set it. Recording runs on a successful `POST /setup/api/login`, on `GET /setup` when the caller is already authorized, on authorized `GET /setup/api/state`, `POST /setup/api/t3`, `POST /setup/api/webhook`, and `POST /setup/api/proxy`, on an authorized `GET /oauth/start`, and on `/admin/*` after the bearer check. Logout does not record it.
+The checked-in value `https://wake.example.invalid` is a placeholder, so the first real HTTPS origin replaces it. A later request does not replace a base that is already real. `http://` is ignored. An admin or cron request to a host that ends in `.internal` does not set it. Recording runs on a successful `POST /setup/api/bootstrap`, on a successful `POST /setup/api/login`, on `GET /setup` when the caller is already authorized, on authorized `GET /setup/api/state`, `POST /setup/api/t3`, `POST /setup/api/webhook`, and `POST /setup/api/proxy`, on an authorized `GET /oauth/start`, and on `/admin/*` after the bearer check. Logout does not record it. A `409` from bootstrap does not record it.
 
 `ENVIRONMENT_ID` and `environmentLabel` are discovered inside `syncTick()`, which runs from `/oauth/callback`, from a `GET /oauth/start` that finds an existing T3 session, from `POST /admin/sync`, and from the 40-minute cron. The tick calls `t3_environment_read` only while the effective environment id is empty or `00000000-0000-4000-8000-000000000000`. A real UUID already configured is left alone. A missing tool, an unavailable result, an empty id, or another copy of that placeholder writes nothing. A non-empty label is stored for the setup card. `serverVersion` is not stored.
 
@@ -219,7 +246,12 @@ wrangler secret put MCP_PROXY_SECRET
 
 Use `WEBHOOK_SECRET` instead of `GROK_BOT_WEBHOOK_SECRET` when the generic alias is the one you want. If both are set, the Grok name wins.
 
-`ADMIN_SECRET` authorizes `/admin/*` and the bearer form of `/oauth/start`. It is also the HMAC key for `reauthUrl`. If it is empty, those routes return 401.
+`ADMIN_SECRET` is optional on the [fastest path](#fastest-path). The browser wizard locks `/setup` with the password from `POST /setup/api/bootstrap`. Set `ADMIN_SECRET` for either of these:
+
+- A forgot-password override. `POST /setup/api/login` accepts this secret even after a setup password is stored. It does not replace the stored password hash. When this secret is non-empty, it is also the HMAC key for the `t3_wake_session` cookie.
+- CLI access. Every public `/admin/*` route, and the bearer form of `/oauth/start`, requires `Authorization: Bearer <ADMIN_SECRET>`. `cf-init --deploy` writes the secret. If it is empty, those bearer routes return 401. The internal cron is the exception: after a setup password exists, `https://wake-bridge.internal/admin/sync` runs the sync tick without this secret. That hostname is not reachable from the public Worker `fetch` handler.
+
+`ADMIN_SECRET` is also the HMAC key for `reauthUrl`. If it is empty, reauth alerts omit `reauthUrl`. When it is empty, the setup cookie is signed with SQLite `setup:session_key` instead.
 
 `MCP_PROXY_SECRET` is optional. When the proxy is enabled it is the bearer for `/mcp` and `/mcp/:target`. When that secret is unset, the proxy accepts `ADMIN_SECRET` instead. When both are empty, proxy routes fail closed with 401. Prefer a dedicated `MCP_PROXY_SECRET` so a proxy client is not also an admin client. Details are in section 8.
 
