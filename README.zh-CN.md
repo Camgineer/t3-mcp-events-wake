@@ -36,7 +36,7 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
 无需终端、无需安装 Node 22+、无需 `wrangler`、无需在 Cloudflare 填写任何 Secret 或环境变量，也无需手填 `PUBLIC_BASE_URL` 或 36 位 `ENVIRONMENT_ID` UUID。[`wrangler.toml`](wrangler.toml) 里的占位符保留原样即可，`/setup` 与自动发现会在 Worker 内部自动覆盖。完整路由与安全头细节见 [deploy/cloudflare.md](deploy/cloudflare.md)。
 
 1. 点击 **Deploy to Cloudflare**。所有环境变量和 Secret **一律不要改**，直接点 Deploy。
-2. 部署完成后在浏览器打开 `https://<你的-worker>.workers.dev`（`GET /` 自动 `302` 跳转到 `/setup`）。第一次访问时**在页面上创建自己的访问密码**（至少 8 位，再输入一次确认）。Worker 用 Web Crypto PBKDF2-SHA256（10 万次迭代）计算哈希，并在 Durable Object SQLite 里一次性原子锁定。重复创建返回 `409`。登录后签发 12 小时 `HttpOnly; Secure; SameSite=Strict` 的 `t3_wake_session` Cookie，页面不保存明文密码。`/setup` 按浏览器语言自动在 **简体中文 / English** 之间切换（`navigator.language` 以 `zh` 开头为中文，否则为英文），页顶 **中文 / EN** 按钮可随时切换，选择记在 `wake-setup-lang`。
+2. 部署完成后在浏览器打开 `https://<你的-worker>.workers.dev`（Cloudflare 部署完默认停在 **「部署」** 日志页：点左上角 **「概述」** 或 **「域」** 标签页即可看到可点击链接，或在构建日志末尾 `Deployed ...` 下一行直接复制）。`GET /` 自动 `302` 跳转到 `/setup`。第一次访问时**在页面上创建自己的访问密码**（至少 8 位，再输入一次确认）。Worker 用 Web Crypto PBKDF2-SHA256（10 万次迭代）计算哈希，并在 Durable Object SQLite 里一次性原子锁定。重复创建返回 `409`。登录后签发 12 小时 `HttpOnly; Secure; SameSite=Strict` 的 `t3_wake_session` Cookie，页面不保存明文密码。`/setup` 按浏览器语言自动在 **简体中文 / English** 之间切换（`navigator.language` 以 `zh` 开头为中文，否则为英文），页顶 **中文 / EN** 按钮可随时切换，选择记在 `wake-setup-lang`。
 3. 按页面上的卡片依次完成：
    - **第 1 步（连接 T3 Code）**：粘贴 T3 MCP URL（`https://...`，不含用户名密码）。路径如果是 `/`，会自动补成 `/mcp`。保持 **监听全部线程**（英文界面为 **Watch all threads**）勾选，点击 **保存并连接 T3**（**Save & Connect T3**），并在 T3 授权页点同意。
      - Worker 会自动从当前 HTTPS 域名记录 `PUBLIC_BASE_URL`（忽略 `.internal` 与 `.example.invalid` 占位域名）；
@@ -47,7 +47,8 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
      - **Slack**：只填 1 个 Incoming Webhook URL，不需要密钥。
      - **飞书 / Lark**：只填 1 个自定义机器人 Webhook URL，不需要密钥。
      - **Telegram**：填写 Bot Token 和 Chat ID。
-     - **Grok Bot Routine / Cursor Automations / Bearer Webhook**：填写 URL 和 Bearer Secret。误粘贴的 `Bearer ` 前缀会自动去掉。
+     - **Grok Bot Routine / Cursor Automations / Bearer Webhook**：填写 URL 和 Bearer Secret。误粘贴的 `Authorization: Bearer ` 或 `Bearer ` 前缀会自动去掉；若测试失败会直接显示具体状态码（如 `HTTP 401`）。
+   - **顶部总状态横幅**：完成第 1 步和第 2 步后，页面最顶部会亮起绿色 **「全部配置完成！」** 横幅。勾选 **监听全部线程** 时，新开启的 T3 线程会在收到首条实时推送时自动纳管，无需等待 Cron。
    - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 单入口调用 T3 并在发任务时自动绑定线程，展开此项开启 **启用 /mcp 代理**（**Enable /mcp proxy**），可勾选拦截高危工具（`pull_request_merge`、`pull_request_create`、`t3_project_delete` 或自定义工具名），保存后复制 MCP URL 和仅展示一次的 Bearer Token（点 **轮换 / Rotate** 可随时轮换）。
    - **最近事件**：同一页直接列出最近 10 条唤醒和投递状态。点 **刷新** 重新加载。
 

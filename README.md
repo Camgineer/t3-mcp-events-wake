@@ -29,7 +29,7 @@ No terminal, no Node 22+, no `wrangler`, no Cloudflare secrets, and no env vars.
 
 1. Click **Deploy to Cloudflare**. Leave all env vars and secrets untouched, and click Deploy.
 
-2. Open `https://<your-worker>.workers.dev`. `GET /` responds `302` with `Location: /setup`. On the first visit, **create your own setup password** (8 or more characters, entered twice). The Worker hashes it with Web Crypto PBKDF2-SHA256 (100,000 iterations) and locks that hash atomically in Durable Object SQLite. A repeat create returns `409`. The session cookie lasts 12 hours. `/setup` follows the browser language: **简体中文** when `navigator.language` starts with `zh`, otherwise **English**. The **中文 / EN** toggle at the top of the page switches languages and stores the choice as `wake-setup-lang`.
+2. Open `https://<your-worker>.workers.dev` (after deploy finishes, Cloudflare may leave you on the **Deployments** build-log tab — click the leftmost **Overview** or **Domains** tab, or grab the `https://<name>.<subdomain>.workers.dev` line near the bottom of the build log). `GET /` responds `302` with `Location: /setup`. On the first visit, **create your own setup password** (8 or more characters, entered twice). The Worker hashes it with Web Crypto PBKDF2-SHA256 (100,000 iterations) and locks that hash atomically in Durable Object SQLite. A repeat create returns `409`. The session cookie lasts 12 hours. `/setup` follows the browser language: **简体中文** when `navigator.language` starts with `zh`, otherwise **English**. The **中文 / EN** toggle at the top of the page switches languages and stores the choice as `wake-setup-lang`.
 
 3. Complete the visual card. Its script builds the DOM with `textContent` and `createTextNode`.
 
@@ -41,7 +41,9 @@ No terminal, no Node 22+, no `wrangler`, no Cloudflare secrets, and no env vars.
      - **Slack** — one Incoming Webhook URL. No secret.
      - **Feishu / Lark (飞书)** — one custom-bot Webhook URL. No secret.
      - **Telegram** — Bot Token and Chat ID.
-     - **Grok Bot Routine / Cursor Automations / Bearer Webhook** — URL and Bearer secret. A pasted `Bearer ` prefix is stripped.
+     - **Grok Bot Routine / Cursor Automations / Bearer Webhook** — URL and Bearer secret. Pasted `Authorization: Bearer ` or `Bearer ` prefixes are stripped automatically. If a test wake fails with an HTTP status (such as `401` or `404`), the card displays that status code.
+
+   - **Top Ready Banner.** Once Step 1 (T3 connected) and Step 2 (receiver saved) are both done, a green **Setup complete!** banner appears at the top of `/setup`. With **Watch all threads** checked, brand-new T3 threads are enrolled in real time when their first webhook event arrives.
 
    - **Step 3 (Optional `/mcp` proxy, collapsed).** Open it to toggle **Enable /mcp proxy**, deny `pull_request_merge`, `pull_request_create`, `t3_project_delete`, or extra names you type, and click **Save proxy**. Copy the MCP URL and the one-time bearer token. **Rotate** issues a new one.
 

@@ -104,6 +104,8 @@ button.lang { margin-inline-start: auto; }
 .badge.bad { color: var(--danger); }
 .dot { inline-size: 0.7rem; block-size: 0.7rem; border-radius: 50%; background: currentColor; }
 .banner { padding: 0.75rem 1rem; border-radius: 0.5rem; background: var(--card); border: 1px solid var(--line); margin-block-end: 1rem; }
+.banner.ok { border-color: var(--ok); color: var(--ok); font-weight: 650; }
+.banner.warn { border-color: var(--warn); color: var(--warn); font-weight: 600; }
 .event { padding-block-start: 0.75rem; margin-block-start: 0.75rem; border-block-start: 1px solid var(--line); }
 .event p { margin: 0; }
 .event a { color: var(--accent); }
@@ -220,6 +222,12 @@ details .field:first-of-type { margin-block-start: 1rem; }
       webhookUrlError: "Use an https webhook URL.",
       testAccepted: "Test wake accepted.",
       testFailed: "Test wake failed.",
+      testFailedAuth: "Test wake failed (HTTP {status}: invalid secret or unauthorized).",
+      testFailedHttp: "Test wake failed (HTTP {status}).",
+      readyAllDone: "Setup complete! Connected to T3 ({ingress}) and receiver saved — new thread wakes will deliver automatically.",
+      readyNeedT3: "1 step left: finish Step 1 (Connect T3 Code) and approve sign-in.",
+      readyNeedHook: "1 step left: pick a notification channel in Step 2 and send a test wake.",
+      readyNeedBoth: "Complete Step 1 and Step 2 below to start receiving wakes (Step 3 is optional).",
       saveReceiverFail: "Could not save the receiver.",
       proxyEnable: "Enable /mcp proxy",
       proxyHint: "Block tools the proxy must never forward.",
@@ -327,6 +335,12 @@ details .field:first-of-type { margin-block-start: 1rem; }
       webhookUrlError: "请使用 https Webhook URL。",
       testAccepted: "测试唤醒已接受。",
       testFailed: "测试唤醒失败。",
+      testFailedAuth: "测试唤醒失败（HTTP {status}：密钥不正确或无权限）。",
+      testFailedHttp: "测试唤醒失败（HTTP {status}）。",
+      readyAllDone: "全部配置完成！已连接 T3（{ingress}）并保存接收端，新任务完成后将自动推送唤醒。",
+      readyNeedT3: "还差 1 步：请完成下方「第 1 步. 连接 T3 Code」并同意授权登录。",
+      readyNeedHook: "还差 1 步：请在下方「第 2 步. 连接接收端」选一个通知渠道并点测试唤醒。",
+      readyNeedBoth: "按顺序完成「第 1 步」和「第 2 步」即可启用自动唤醒（第 3 步可选）。",
       saveReceiverFail: "没能保存接收端。",
       proxyEnable: "启用 /mcp 代理",
       proxyHint: "勾选代理绝不能转发的工具。",
@@ -739,6 +753,16 @@ details .field:first-of-type { margin-block-start: 1rem; }
         : t("notConnected");
     var badgeKind = connected ? "ok" : reauth ? "bad" : "warn";
     var ingress = state.activeIngress || "idle";
+    var readyBanner = el("p", { id: "ready-banner", className: "banner" });
+    function paintReady() {
+      var done = connected && !!state.webhookConfigured;
+      readyBanner.className = done ? "banner ok" : "banner warn";
+      if (done) readyBanner.textContent = t("readyAllDone").replace("{ingress}", ingress);
+      else if (!connected && state.webhookConfigured) readyBanner.textContent = t("readyNeedT3");
+      else if (connected && !state.webhookConfigured) readyBanner.textContent = t("readyNeedHook");
+      else readyBanner.textContent = t("readyNeedBoth");
+    }
+    paintReady();
     var step = !connected ? "1" : state.webhookConfigured ? "3" : "2";
     var nav = el("nav", { className: "steps", "aria-label": t("progress") });
     [["1", t("stepConnect")], ["2", t("stepReceiver")], ["3", t("stepProxy")]].forEach(function (item) {
@@ -906,8 +930,18 @@ details .field:first-of-type { margin-block-start: 1rem; }
         state.webhookKind = kind;
         if (kind === "telegram") state.webhookChatIdSet = true;
         applyKind();
+        paintReady();
+        var pingStatus = result.data && result.data.ping && typeof result.data.ping.status === "number" ? result.data.ping.status : 0;
         ping.className = outcome === "accepted" ? "badge ok" : "badge bad";
-        ping.textContent = outcome === "accepted" ? t("testAccepted") : t("testFailed");
+        if (outcome === "accepted") {
+          ping.textContent = t("testAccepted");
+        } else if (pingStatus === 401 || pingStatus === 403) {
+          ping.textContent = t("testFailedAuth").replace("{status}", String(pingStatus));
+        } else if (pingStatus > 0) {
+          ping.textContent = t("testFailedHttp").replace("{status}", String(pingStatus));
+        } else {
+          ping.textContent = t("testFailed");
+        }
         say(ping.textContent);
         secret.input.value = "";
         ntfyToken.input.value = "";
@@ -1048,6 +1082,7 @@ details .field:first-of-type { margin-block-start: 1rem; }
         el("div", { className: "actions" }, el("h1", { text: t("setup") }), logout, langButton())
       ),
       oauthOk ? el("p", { className: "banner", text: t("oauthOk") }) : null,
+      readyBanner,
       nav,
       el("section", { className: "card" }, t3Form),
       el("section", { className: "card" }, hookForm),

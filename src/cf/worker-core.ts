@@ -306,6 +306,10 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -745,6 +749,7 @@ export class WakeBridgeRuntime {
     event: PollEvent,
     watch: PollSelection["watch"],
   ): Promise<void> {
+    this.maybeEnrollFromEvent(event);
     const ingress = ingestEvent({
       claimedType: name,
       event,
@@ -769,6 +774,51 @@ export class WakeBridgeRuntime {
       this.retireIfDone(next, watch, now);
     });
     await this.drain();
+  }
+
+  private maybeEnrollFromEvent(event: PollEvent): void {
+    const config = this.live();
+    if (!enrollmentConfigured(config.enrollment)) return;
+    const data = asRecord(event.data);
+    if (!data) return;
+    if (data.isSubagentChild === true && !config.includeSubagentChildren) return;
+    const threadId = asString(data.threadId);
+    const environmentId = asString(data.environmentId) ?? config.environmentId;
+    if (!threadId || !environmentId) return;
+    const already = this.store
+      .listRegistrations()
+      .some((row) => row.environmentId === environmentId && row.threadId === threadId);
+    if (already) return;
+    const runId = asString(data.runId) ?? null;
+    const candidate = {
+      environmentId,
+      threadId,
+      projectId: asString(data.projectId) ?? null,
+      title: asString(data.title) ?? null,
+      link: asString(data.link) ?? null,
+      latestRunId: runId,
+    };
+    if (!enrollmentMatches(config.enrollment, candidate) || !enrollmentVisible(config.whitelist, candidate)) return;
+    const retired = this.store.getRetiredThread(environmentId, threadId);
+    if (retired) {
+      if (runId && runId !== retired.retiredRunId) {
+        this.store.clearRetiredThread(environmentId, threadId);
+      } else {
+        return;
+      }
+    }
+    this.store.upsertRegistration(
+      emptyRegistration({
+        environmentId,
+        threadId,
+        runId: null,
+        projectId: candidate.projectId,
+        title: candidate.title,
+        link: candidate.link,
+        registeredAt: iso(this.clock),
+      }),
+    );
+    this.logLine("auto-enroll realtime=1");
   }
 
   private async adminStatus(request: Request): Promise<Response> {
@@ -996,18 +1046,20 @@ export class WakeBridgeRuntime {
     const target = await readPingTarget(request);
     if (target instanceof Response) return target;
     const label = targetLabel(target);
-    const outcome = await this.deliverPing(target);
-    if (outcome === "unresolved") return json({ error: "webhook target unresolved", target: label }, 400);
-    if (outcome === "accepted") return json({ ok: true, target: label, outcome: "accepted" });
+    const ping = await this.deliverPing(target);
+    if (ping.outcome === "unresolved") return json({ error: "webhook target unresolved", target: label }, 400);
+    if (ping.outcome === "accepted") return json({ ok: true, target: label, outcome: "accepted" });
     return json({ ok: false, target: label, outcome: "failed" }, 502);
   }
 
-  private async deliverPing(target: string | null): Promise<"accepted" | "failed" | "unresolved"> {
+  private async deliverPing(
+    target: string | null,
+  ): Promise<{ outcome: "accepted" | "failed" | "unresolved"; status?: number }> {
     const config = this.live();
     if (target === null) {
-      if (!isChannelConfigured(this.defaultChannel())) return "unresolved";
+      if (!isChannelConfigured(this.defaultChannel())) return { outcome: "unresolved" };
     } else if (!resolveCfWebhook(config, target)) {
-      return "unresolved";
+      return { outcome: "unresolved" };
     }
     const body: DaemonPingBody = {
       schemaVersion: 1,
@@ -1020,10 +1072,13 @@ export class WakeBridgeRuntime {
     this.logLine(`daemon.ping target=${targetLabel(target)}`);
     try {
       const result = await this.deliverWake(target, body, `ping:${this.clock.now()}`);
-      if (result.outcome === "unresolved") return "unresolved";
-      return result.outcome === "accepted" ? "accepted" : "failed";
+      if (result.outcome === "unresolved") return { outcome: "unresolved" };
+      if (result.outcome === "accepted") return { outcome: "accepted" };
+      const match = /^http (\d{3})$/.exec(result.error);
+      const status = match ? Number(match[1]) : undefined;
+      return status !== undefined ? { outcome: "failed", status } : { outcome: "failed" };
     } catch {
-      return "failed";
+      return { outcome: "failed" };
     }
   }
 
@@ -1812,8 +1867,12 @@ export class WakeBridgeRuntime {
 
   private async finishWebhookSave(test: boolean): Promise<Response> {
     if (!test) return json({ ok: true });
-    const outcome = await this.deliverPing(null);
-    return json({ ok: true, ping: { outcome: outcome === "accepted" ? "accepted" : "failed" } });
+    const result = await this.deliverPing(null);
+    const ping: { outcome: "accepted" | "failed"; status?: number } = {
+      outcome: result.outcome === "accepted" ? "accepted" : "failed",
+    };
+    if (result.outcome === "failed" && result.status !== undefined) ping.status = result.status;
+    return json({ ok: true, ping });
   }
 
   private async setupProxy(request: Request, url: URL): Promise<Response> {
