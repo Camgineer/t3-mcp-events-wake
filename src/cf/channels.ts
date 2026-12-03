@@ -69,7 +69,11 @@ export function normalizeT3McpUrl(raw: string): string | undefined {
 }
 
 export function normalizeWebhookSecret(raw: string): string {
-  return raw.trim().replace(/^Bearer\s+/i, "").trim();
+  return raw
+    .trim()
+    .replace(/^Authorization\s*:\s*/i, "")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
 }
 
 export function normalizeNtfyUrl(raw: string): string | undefined {

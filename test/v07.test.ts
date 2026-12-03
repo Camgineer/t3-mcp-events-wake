@@ -23,6 +23,7 @@ import { WakeBridgeRuntime, type BridgeSession } from "../src/cf/worker-core.ts"
 import type { Clock } from "../src/clock.ts";
 import type { PollPage, Wake } from "../src/domain.ts";
 import { parsePrUrl } from "../src/notice.ts";
+import { threadListArguments } from "../src/protocol.ts";
 import { generateWebhookSecret, signStandardWebhook } from "../src/standard-webhooks.ts";
 import type { FetchLike } from "../src/webhook.ts";
 
@@ -843,4 +844,131 @@ test("Deploy to Cloudflare stays zero-prompt: no root .env/.dev.vars example and
     if (!trimmed || trimmed.startsWith("#")) continue;
     assert.equal(trimmed.endsWith('= ""'), false, `wrangler.toml [vars] must not contain empty value: ${trimmed}`);
   }
+});
+
+test("v0.7.1: normalizeWebhookSecret strips Authorization: Bearer prefix and threadListArguments sets allProjects", () => {
+  assert.equal(normalizeWebhookSecret("Authorization: Bearer crsr_token_123\r\n"), "crsr_token_123");
+  assert.equal(normalizeWebhookSecret("  authorization:   bearer  secret-xyz  "), "secret-xyz");
+  assert.equal(normalizeWebhookSecret("Authorization: raw-secret"), "raw-secret");
+
+  const schema = {
+    type: "object",
+    properties: {
+      environmentId: { type: "string" },
+      projectId: { type: "string" },
+      allProjects: { type: "boolean" },
+      settled: { type: "boolean" },
+    },
+  };
+  assert.deepEqual(threadListArguments(schema, { environmentId: ENV, projectIds: [] }), {
+    environmentId: ENV,
+    allProjects: true,
+    settled: false,
+  });
+  assert.deepEqual(threadListArguments(schema, { environmentId: ENV, projectIds: ["proj-1"] }), {
+    environmentId: ENV,
+    projectId: "proj-1",
+    settled: false,
+  });
+});
+
+test("v0.7.1: incoming realtime webhook auto-enrolls brand-new threads when watch-all is enabled", async () => {
+  const hits: Hit[] = [];
+  const { runtime } = harness({
+    hits,
+    config: {
+      publicBaseUrl: PUBLIC,
+      environmentId: ENV,
+      webhookUrl: HOOK,
+      webhookSecret: HOOK_SECRET,
+      enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [ENV] },
+    },
+  });
+  assert.equal(runtime.store.listRegistrations().length, 0);
+
+  const signing = generateWebhookSecret();
+  runtime.store.setSigningSecret(signing);
+  const event = {
+    eventId: "evt-realtime-1",
+    name: "thread.run_settled",
+    timestamp: WHEN,
+    data: {
+      threadId: "thread-brand-new",
+      runId: "run-brand-new",
+      outcome: "completed",
+      occurredAt: WHEN,
+    },
+  };
+  const raw = JSON.stringify(event);
+  const timestampSec = Math.floor(NOW / 1000);
+  const signature = await signStandardWebhook({ secret: signing, webhookId: "msg-rt-1", timestampSec, rawBody: raw });
+  const res = await runtime.fetch(
+    new Request(`${PUBLIC}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "webhook-id": "msg-rt-1",
+        "webhook-timestamp": String(timestampSec),
+        "webhook-signature": signature,
+      },
+      body: raw,
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(runtime.store.listRegistrations().length, 1);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]?.url, HOOK);
+  const sent = JSON.parse(hits[0]?.body ?? "{}") as { threadId?: string; runId?: string };
+  assert.equal(sent.threadId, "thread-brand-new");
+  assert.equal(sent.runId, "run-brand-new");
+
+  // When watch-all is OFF (no enrollment rules), unregistered threads stay ignored.
+  const quietHits: Hit[] = [];
+  const quiet = harness({
+    hits: quietHits,
+    config: {
+      publicBaseUrl: PUBLIC,
+      environmentId: ENV,
+      webhookUrl: HOOK,
+      webhookSecret: HOOK_SECRET,
+      enrollment: { projectIds: [], titlePrefixes: [], environmentIds: [] },
+    },
+  });
+  quiet.runtime.store.setSigningSecret(signing);
+  const quietRes = await quiet.runtime.fetch(
+    new Request(`${PUBLIC}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "webhook-id": "msg-rt-2",
+        "webhook-timestamp": String(timestampSec),
+        "webhook-signature": await signStandardWebhook({ secret: signing, webhookId: "msg-rt-2", timestampSec, rawBody: raw }),
+      },
+      body: raw,
+    }),
+  );
+  assert.equal(quietRes.status, 200);
+  assert.equal(quiet.runtime.store.listRegistrations().length, 0);
+  assert.equal(quietHits.length, 0);
+});
+
+test("v0.7.1: failed HTTP ping reports safe status code and setup UI renders top ready banner", async () => {
+  const { runtime } = harness({
+    respond: () => new Response("Unauthorized secret", { status: 401 }),
+  });
+  const pair = await login(runtime);
+  const res = await runtime.fetch(
+    postJson(
+      `${PUBLIC}/setup/api/webhook`,
+      { kind: "bearer", webhookUrl: HOOK, webhookSecret: "Authorization: Bearer bad-secret", test: true },
+      { cookie: pair, origin: PUBLIC },
+    ),
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, ping: { outcome: "failed", status: 401 } });
+
+  const html = renderSetupHtml({ initialized: true, adminSecretConfigured: true });
+  assert.equal(html.includes("ready-banner"), true);
+  assert.equal(html.includes("readyAllDone"), true);
+  assert.equal(html.includes("testFailedAuth"), true);
 });

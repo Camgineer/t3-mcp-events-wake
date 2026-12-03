@@ -173,6 +173,7 @@ export function threadListArguments(
     const projectId = input.projectIds[0];
     if (projectId) args.projectId = projectId;
   }
+  if (names.has("allProjects") && input.projectIds.length === 0) args.allProjects = true;
   if (names.has("settled")) args.settled = false;
   return args;
 }
