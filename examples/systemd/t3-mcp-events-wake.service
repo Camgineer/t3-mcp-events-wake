@@ -6,8 +6,9 @@
 # Routine cannot. See README.md and recipes/.
 #
 # Exit status 2 means re-authorization is required. RestartPreventExitStatus=2
-# keeps Restart=on-failure from looping on that status. Run auth, then start
-# the unit again. One-off commands use the same binary, for example:
+# keeps Restart=on-failure from looping on that status. RestartSec=5 and
+# StartLimitIntervalSec=0 throttle other restarts without a start-limit window.
+# Run auth, then start the unit again. One-off commands use the same binary, for example:
 #   node /opt/t3-mcp-events-wake/bin/t3-mcp-events-wake.js status --json
 
 [Unit]
@@ -22,6 +23,8 @@ WorkingDirectory=/opt/t3-mcp-events-wake
 EnvironmentFile=/opt/t3-mcp-events-wake/.env
 ExecStart=/usr/bin/node /opt/t3-mcp-events-wake/bin/t3-mcp-events-wake.js run
 Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=0
 RestartPreventExitStatus=2
 NoNewPrivileges=true
 

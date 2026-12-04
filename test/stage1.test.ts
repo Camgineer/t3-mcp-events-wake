@@ -803,7 +803,7 @@ test("pruneHistory removes old accepted rows and leaves the rest", async () => {
     store.markOutbox(old.id, "accepted", "2020-01-02T00:00:00.000Z", null);
     store.markOutbox(fresh.id, "accepted", WHEN, null);
     store.markOutbox(failed.id, "failed", "2020-01-02T00:00:00.000Z", "delivery failed");
-    store.pruneHistory("2026-01-01T00:00:00.000Z");
+    store.pruneHistory("2026-01-01T00:00:00.000Z", "2019-01-01T00:00:00.000Z");
     assert.equal(store.listRegistrations().length, 1);
     assert.equal(store.counts().accepted, 1);
     assert.equal(store.counts().pending, 1);
@@ -814,7 +814,7 @@ test("pruneHistory removes old accepted rows and leaves the rest", async () => {
   const db = new DatabaseSync(path);
   const inbox = db.prepare("SELECT dedup_key FROM inbox ORDER BY dedup_key").all() as Array<{ dedup_key: string }>;
   db.close();
-  assert.equal(inbox.some((row) => row.dedup_key.endsWith("old")), false);
+  assert.equal(inbox.some((row) => row.dedup_key.endsWith("old")), true);
   assert.equal(inbox.some((row) => row.dedup_key.endsWith("new")), true);
   assert.equal(inbox.some((row) => row.dedup_key.endsWith("pending")), true);
   await rm(dir, { recursive: true, force: true });

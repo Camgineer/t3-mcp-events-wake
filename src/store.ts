@@ -1,5 +1,6 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
@@ -29,6 +30,7 @@ export type OutboxRow = {
   bodyJson: string;
   webhookTarget: string | null;
   attempts: number;
+  lastError: string | null;
 };
 
 export type OutboxCounts = {
@@ -61,15 +63,58 @@ function numberValue(row: Row, key: string): number {
   return typeof value === "number" ? value : Number(value ?? 0);
 }
 
+const DAY_MS = 86_400_000;
+
+export function historyCutoff(
+  nowMs: number,
+  retentionDays: number,
+): { outboxBefore: string; inboxBefore: string } {
+  const inboxDays = Math.max(retentionDays, 7) * 4;
+  return {
+    outboxBefore: new Date(nowMs - retentionDays * DAY_MS).toISOString(),
+    inboxBefore: new Date(nowMs - inboxDays * DAY_MS).toISOString(),
+  };
+}
+
+function chmodPrivateDir(path: string): void {
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const resolved = resolve(directory);
+  const shared = new Set(["/", "/tmp", "/var/tmp", "/private/tmp", resolve(tmpdir()), resolve(".")]);
+  if (shared.has(resolved)) return;
+  try {
+    chmodSync(directory, 0o700);
+  } catch {
+    // A read-only parent is left as the operator created it.
+  }
+}
+
+function chmodDatabase(path: string): void {
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // The file appears after the first write on some engines.
+  }
+  for (const suffix of ["-wal", "-shm"]) {
+    try {
+      chmodSync(`${path}${suffix}`, 0o600);
+    } catch {
+      // WAL sidecars are absent until the first write.
+    }
+  }
+}
+
 export class Store {
   private readonly db: DatabaseSync;
   private depth = 0;
 
   constructor(path: string) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const memory = path === ":memory:";
+    if (!memory) chmodPrivateDir(path);
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA busy_timeout = 5000");
+    if (!memory) chmodDatabase(path);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -325,7 +370,7 @@ export class Store {
   pendingOutbox(limit: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
+        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
          WHERE state = 'pending' ORDER BY id LIMIT ?`,
       )
       .all(limit) as Row[];
@@ -353,7 +398,7 @@ export class Store {
       const placeholders = ids.map(() => "?").join(", ");
       const rows = this.db
         .prepare(
-          `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
+          `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
            WHERE id IN (${placeholders}) ORDER BY id`,
         )
         .all(...ids) as Row[];
@@ -365,10 +410,43 @@ export class Store {
     this.db.prepare("UPDATE outbox SET state = 'pending' WHERE id = ? AND state = 'sending'").run(id);
   }
 
+  deferOutbox(id: number, now: string, nextAttemptAt: string, lastError: string): void {
+    this.db
+      .prepare(
+        `UPDATE outbox
+         SET state = 'pending', updated_at = ?, next_attempt_at = ?, last_error = ?
+         WHERE id = ? AND state = 'sending'`,
+      )
+      .run(now, nextAttemptAt, lastError, id);
+  }
+
+  acceptDuplicate(id: number, now: string): void {
+    this.db
+      .prepare(
+        `UPDATE outbox
+         SET state = 'accepted', updated_at = ?, last_error = 'accepted-duplicate', next_attempt_at = NULL
+         WHERE id = ? AND state = 'sending'`,
+      )
+      .run(now, id);
+  }
+
+  claimFailedOutbox(id: number, nowIso: string): boolean {
+    const result = this.db
+      .prepare("UPDATE outbox SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'failed'")
+      .run(nowIso, id);
+    return result.changes === 1;
+  }
+
+  restoreFailed(id: number, nowIso: string): void {
+    this.db
+      .prepare("UPDATE outbox SET state = 'failed', updated_at = ? WHERE id = ? AND state = 'sending'")
+      .run(nowIso, id);
+  }
+
   failedOutbox(limit: number, id?: number): OutboxRow[] {
     const rows = this.db
       .prepare(
-        `SELECT id, dedup_key, body_json, webhook_target, attempts FROM outbox
+        `SELECT id, dedup_key, body_json, webhook_target, attempts, last_error FROM outbox
          WHERE state = 'failed' AND (? IS NULL OR id = ?)
          ORDER BY id LIMIT ?`,
       )
@@ -383,6 +461,7 @@ export class Store {
       bodyJson: text(row, "body_json") ?? "{}",
       webhookTarget: text(row, "webhook_target"),
       attempts: numberValue(row, "attempts"),
+      lastError: text(row, "last_error"),
     };
   }
 
@@ -436,16 +515,18 @@ export class Store {
     return counts;
   }
 
-  pruneHistory(beforeIso: string): void {
+  pruneHistory(outboxBeforeIso: string, inboxBeforeIso: string): void {
     this.transaction(() => {
+      this.db.prepare("DELETE FROM outbox WHERE state = 'accepted' AND updated_at < ?").run(outboxBeforeIso);
       this.db
         .prepare(
-          `DELETE FROM inbox WHERE dedup_key IN (
-             SELECT dedup_key FROM outbox WHERE state = 'accepted' AND updated_at < ?
-           )`,
+          `DELETE FROM inbox
+           WHERE accepted_at < ?
+             AND dedup_key NOT IN (
+               SELECT dedup_key FROM outbox WHERE state IN ('pending', 'sending', 'failed')
+             )`,
         )
-        .run(beforeIso);
-      this.db.prepare("DELETE FROM outbox WHERE state = 'accepted' AND updated_at < ?").run(beforeIso);
+        .run(inboxBeforeIso);
     });
   }
 

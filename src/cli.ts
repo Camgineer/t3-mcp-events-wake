@@ -3,8 +3,17 @@ import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { noteAuth, REAUTH_HINT } from "./auth-state.ts";
+import { isChannelConfigured, postChannelWake } from "./channels.ts";
 import { systemClock, type Clock } from "./clock.ts";
-import { assertAuthConfig, assertRuntimeConfig, loadConfig, redactionSecrets, type Config } from "./config.ts";
+import {
+  assertAuthConfig,
+  assertRuntimeConfig,
+  defaultChannelConfig,
+  loadConfig,
+  redactionSecrets,
+  resolveWebhookDelivery,
+  type Config,
+} from "./config.ts";
 import { runDoctor } from "./doctor.ts";
 import type { Registration, ReauthAlertBody } from "./domain.ts";
 import { runCfInit } from "./cf-init.ts";
@@ -18,7 +27,6 @@ import { runService, type ServiceAction } from "./service.ts";
 import { ReauthRequiredError, TransientError } from "./session.ts";
 import { connectInteractive } from "./sdk-session.ts";
 import { emptyRegistration, Store } from "./store.ts";
-import { postWake } from "./webhook.ts";
 
 type Command =
   | "auth"
@@ -325,9 +333,20 @@ async function maybeSendReauthAlert(
     untrusted: true,
   };
   try {
-    const result = await postWake({
-      url: config.webhookUrl,
-      secret: config.webhookSecret,
+    const delivery = resolveWebhookDelivery(config, null);
+    const channel = delivery
+      ? (defaultChannelConfig(config, delivery) ?? {
+          kind: "bearer" as const,
+          url: delivery.url,
+          secret: delivery.secret,
+        })
+      : undefined;
+    if (!delivery || !channel || !isChannelConfigured(channel)) {
+      log.log("reauth alert failed");
+      return;
+    }
+    const result = await postChannelWake({
+      channel,
       body,
       dedupKey: `reauth:${config.environmentId}`,
       fetchImpl: globalThis.fetch,
@@ -596,7 +615,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, cwd:
       noteAuth(store, { kind: "reauth", status: error.status, at });
       logReauth(log, error.status);
       await maybeSendReauthAlert(config, store, log, error.status, at);
-      return 2;
+      return env.T3_WAKE_SUPERVISED === "launchd" ? 0 : 2;
     }
     const message = error instanceof Error ? error.message : "run failed";
     log.log(message);

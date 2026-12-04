@@ -912,9 +912,13 @@ test("service directories and rendered units keep secrets out of the unit", () =
   assert.match(plist, /<string>\/opt\/src\/cli\.ts<\/string>/);
   assert.match(plist, /<string>run<\/string>/);
   assert.match(plist, /exit status 2/);
-  assert.match(plist, /<key>KeepAlive<\/key>\n {2}<false\/>/);
-  assert.match(plist, /<key>RunAtLoad<\/key>\n {2}<false\/>/);
-  assert.equal(plist.includes("EnvironmentVariables"), false);
+  assert.match(plist, /<key>KeepAlive<\/key>\n {2}<dict>/);
+  assert.match(plist, /<key>SuccessfulExit<\/key>\n {4}<false\/>/);
+  assert.match(plist, /<key>RunAtLoad<\/key>\n {2}<true\/>/);
+  assert.match(plist, /<key>T3_WAKE_SUPERVISED<\/key>/);
+  assert.match(plist, /<string>launchd<\/string>/);
+  assert.match(plist, /launchd\.stdout\.log/);
+  assert.match(plist, /ThrottleInterval/);
   assert.equal(plist.includes("GROK_BOT_WEBHOOK"), false);
   assert.equal(plist.includes("node&co"), false);
   assert.throws(

@@ -7,6 +7,8 @@ import { isAbsolute, join, resolve } from "node:path";
 import { formatEnvAssignment, isUuid, writePrivateFile, type PromptFn } from "./init.ts";
 import type { FetchLike } from "./webhook.ts";
 
+export const WRANGLER_VERSION = "4.171.0";
+
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DEFAULT_WORKER_NAME = "t3-mcp-events-wake";
 const SECRET_NAMES = ["ADMIN_SECRET", "MCP_PROXY_SECRET", "GROK_BOT_WEBHOOK_URL", "GROK_BOT_WEBHOOK_SECRET"] as const;
@@ -267,13 +269,15 @@ function nextSteps(destination: string, publicBaseUrl: string, enableMcpProxy: b
   const origin = shellArg(publicBaseUrl);
   const lines = [
     "Local use needs no API token.",
-    "next: npx wrangler login",
-    `next: npx wrangler deploy -c ${config}`,
-    `next: npx wrangler secret put ADMIN_SECRET -c ${config}`,
-    `next: npx wrangler secret put GROK_BOT_WEBHOOK_URL -c ${config}`,
-    `next: npx wrangler secret put GROK_BOT_WEBHOOK_SECRET -c ${config}`,
+    `next: npx wrangler@${WRANGLER_VERSION} login`,
+    `next: npx wrangler@${WRANGLER_VERSION} deploy -c ${config}`,
+    `next: npx wrangler@${WRANGLER_VERSION} secret put ADMIN_SECRET -c ${config}`,
+    `next: npx wrangler@${WRANGLER_VERSION} secret put GROK_BOT_WEBHOOK_URL -c ${config}`,
+    `next: npx wrangler@${WRANGLER_VERSION} secret put GROK_BOT_WEBHOOK_SECRET -c ${config}`,
   ];
-  if (enableMcpProxy) lines.push(`next: npx wrangler secret put MCP_PROXY_SECRET -c ${config}`);
+  if (enableMcpProxy) {
+    lines.push(`next: npx wrangler@${WRANGLER_VERSION} secret put MCP_PROXY_SECRET -c ${config}`);
+  }
   lines.push(`next: curl -sS -X POST -H "Authorization: Bearer $ADMIN_SECRET" ${origin}/admin/ping`);
   lines.push(
     `next: curl -sS -H "Authorization: Bearer $ADMIN_SECRET" -H "Accept: application/json" ${origin}/oauth/start`,
@@ -302,7 +306,7 @@ function formatLocalSecrets(adminSecret: string, mcpProxySecret?: string): strin
 
 function spawnWrangler(cwd: string, args: readonly string[], stdin?: string): Promise<WranglerResult> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("npx", ["--yes", "wrangler", ...args], {
+    const child = spawn("npx", ["--yes", `wrangler@${WRANGLER_VERSION}`, ...args], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,

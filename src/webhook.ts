@@ -36,6 +36,18 @@ export function outboxDelayMs(previousAttempts: number, hintedMs?: number): numb
   return Math.max(base, hintedMs);
 }
 
+export function isWebhookRedirect(response: Response): boolean {
+  return response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
+}
+
+export async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body was already consumed or already cancelled.
+  }
+}
+
 export async function postWake(input: {
   url: string;
   secret: string;
@@ -66,23 +78,32 @@ export async function postWake(input: {
         method: "POST",
         headers,
         body: payload,
+        redirect: "manual",
         signal: opened.signal,
       });
-      if (response.status >= 200 && response.status < 300) {
-        input.log.log(`webhook accepted status=${response.status}`);
-        return { outcome: "accepted" };
+      try {
+        if (isWebhookRedirect(response)) {
+          last = { outcome: "failed", retryable: false, error: `redirect ${response.status}` };
+          return last;
+        }
+        if (response.status >= 200 && response.status < 300) {
+          input.log.log(`webhook accepted status=${response.status}`);
+          return { outcome: "accepted" };
+        }
+        input.log.log(`webhook status=${response.status} attempt=${attempt}`);
+        const hinted = retryAfterMs(response);
+        const canRetry = retryableStatus(response.status);
+        last = {
+          outcome: "failed",
+          retryable: canRetry,
+          ...(hinted !== undefined ? { retryAfterMs: hinted } : {}),
+          error: `http ${response.status}`,
+        };
+        if (!canRetry || attempt === 2) return last;
+        pauseMs = hinted ?? input.retryDelayMs ?? 200;
+      } finally {
+        await discardResponseBody(response);
       }
-      input.log.log(`webhook status=${response.status} attempt=${attempt}`);
-      const hinted = retryAfterMs(response);
-      const canRetry = retryableStatus(response.status);
-      last = {
-        outcome: "failed",
-        retryable: canRetry,
-        ...(hinted !== undefined ? { retryAfterMs: hinted } : {}),
-        error: `http ${response.status}`,
-      };
-      if (!canRetry || attempt === 2) return last;
-      pauseMs = hinted ?? input.retryDelayMs ?? 200;
     } catch (error) {
       if (input.signal?.aborted) throw error;
       input.log.log(`webhook network error attempt=${attempt}`);
