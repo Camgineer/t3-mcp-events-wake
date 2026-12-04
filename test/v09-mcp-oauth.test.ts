@@ -33,7 +33,7 @@ const SESSION_COOKIE = "t3_wake_session=session-token; HttpOnly; Secure; SameSit
 const VERIFIER = "a".repeat(50);
 const WRONG_VERIFIER = "b".repeat(50);
 const HTML_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
 
 const OAUTH_PATHS = [
   "/.well-known/oauth-protected-resource",
