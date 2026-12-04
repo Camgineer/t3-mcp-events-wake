@@ -8,33 +8,6 @@ This Companion is intentionally **read-only**. An untrusted wake payload must ne
 
 ---
 
-## How the One-Bot Flow Works
-
-| Mode | When the bot uses it | What the recipient does | What the bot does automatically |
-| --- | --- | --- | --- |
-| **Mode B — Full Auto-Deploy (Default)** | Recipient connects the **Cloudflare plugin** inside Grok Bot | 1. Connects Cloudflare (or signs up free in 30s)<br>2. Clicks the full `https://<worker>.<subdomain>.workers.dev/setup` link to set a page password and approve T3 OAuth | Creates/checks `workers.dev` subdomain, deploys or upgrades the Worker, creates its own Webhook Routine. Sets `GROK_BOT_WEBHOOK_URL` + `GROK_BOT_WEBHOOK_SECRET` only when the Cloudflare plugin can store that secret without an MCP tool argument. Otherwise pre-registers without `webhookSecret` and sends the user to the **Needs secret / 待补密钥** box. Verifies `/healthz` and a test wake, then confirms **All Done** |
-| **Mode A — Zero-Permission Guided Fallback** | Recipient prefers not to grant Cloudflare plugin access (or plugin lacks deploy scope) | 1. Clicks **Deploy to Cloudflare** (zero fields to fill)<br>2. Sends the `.workers.dev` URL or a screenshot<br>3. Approves T3 OAuth on `https://<worker>.<subdomain>.workers.dev/setup` | Extracts the `.workers.dev` URL from screenshots/logs, creates its own Webhook Routine, and pre-registers without `webhookSecret` (or points at Step 2). The user pastes only the Bearer secret on the setup page, never in chat. Verifies connectivity and confirms **All Done** |
-| **Local / Docker Fallback** | Recipient cannot or does not want to use Cloudflare | Runs `npm start -- init` or Docker on their own machine | Guides install using `deploy/node.env.example` and wires the same Webhook Routine |
-
-> **Why T3 OAuth still needs one user click:** T3 Code OAuth grants access to the recipient's personal workspace, so no bot can click **Approve** on their behalf. Everything before and after that click is handled or verified by the bot.
-
----
-
-## Pre-Publish Checklist (For the Bot Creator)
-
-Before publishing this bot via **Share → Create a copy → Publish**:
-
-1. **Attach connectors to your bot**:
-   - **Cloudflare** plugin/connector (enables Mode B full auto-deploy for recipients once they connect their own Cloudflare account).
-   - **T3 Code MCP** connector (enable `t3_thread_read` for ground-truth wake verification; keep write/destructive tools like `pull_request_merge`, `t3_project_delete`, `t3_thread_send` off by default).
-2. **Paste the Bot Profile & System Instructions** below.
-3. **Add the two Skills** (`t3-wake-setup` and `t3-wake-triage`).
-4. **Create the Webhook Routine** using the prompt below (keeps the bot ready to receive wakes out of the box).
-5. **Run one end-to-end test** on your own account (`daemon.ping` accepted + one real thread wake).
-6. **Publish & share**: **Bot details → Share → Create a copy → Publish**. Grok Bot automatically strips your private connections and secrets from the shared copy so every recipient connects their own Cloudflare and T3.
-
----
-
 ## Bot Profile & System Instructions
 
 Paste this into the bot's system instructions:
