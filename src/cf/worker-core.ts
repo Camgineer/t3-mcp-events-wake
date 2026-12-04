@@ -1126,14 +1126,24 @@ export class WakeBridgeRuntime {
     if (Object.prototype.hasOwnProperty.call(args, "chatId")) body.chatId = args.chatId;
     if (Object.prototype.hasOwnProperty.call(args, "projectIds")) body.projectIds = args.projectIds;
     if (Object.prototype.hasOwnProperty.call(args, "titlePrefixes")) body.titlePrefixes = args.titlePrefixes;
-    const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16));
+    const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16), {
+      allowPendingSecret: true,
+    });
     if (!prepared.ok) return { isError: true, payload: { ok: false, error: prepared.error } };
     this.store.setExtraChannels(prepared.channels);
     const channel = extraChannelView(prepared.channel);
-    const payload: Record<string, unknown> = { ok: true, channel };
+    const needsSecret = !channel.configured;
+    const payload: Record<string, unknown> = { ok: true, channel, needsSecret };
     const base = this.live().publicBaseUrl.replace(/\/+$/, "");
-    if (base.startsWith("https://")) payload.mcpUrl = `${base}${channel.mcpPath}`;
+    if (base.startsWith("https://")) {
+      payload.mcpUrl = `${base}${channel.mcpPath}`;
+      if (needsSecret) payload.setupUrl = `${base}/setup`;
+    }
     const test = args.test === false ? false : true;
+    if (needsSecret) {
+      if (test) payload.ping = { outcome: "skipped", reason: "secret_required" };
+      return { isError: false, payload };
+    }
     if (!test) return { isError: false, payload };
     const result = await this.deliverPing(prepared.channel.name);
     const ping: { outcome: "accepted" | "failed" | "unresolved"; status?: number } = { outcome: result.outcome };

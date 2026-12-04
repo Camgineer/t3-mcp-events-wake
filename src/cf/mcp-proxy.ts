@@ -277,7 +277,7 @@ function syntheticToolSchemas(): ToolSchema[] {
     {
       name: WAKE_REGISTER_CHANNEL_TOOL,
       description:
-        "Register this bot as a named wake channel stored with the /setup extra channels. kind defaults to bearer. fanOut defaults to false so only this bot's threads are delivered here. test defaults to true and sends daemon.ping. webhookUrl is required for bearer, ntfy, discord, slack, and feishu. webhookSecret is required for bearer and telegram. chatId is required for telegram. Optional projectIds and titlePrefixes route later wakes for those projects or title prefixes to this channel. The result never includes the webhook URL or secret.",
+        "Register this bot as a named wake channel stored with the /setup extra channels. kind defaults to bearer. fanOut defaults to false so only this bot's threads are delivered here. test defaults to true and sends daemon.ping. webhookUrl is required for bearer, ntfy, discord, slack, and feishu. webhookSecret is optional for bearer and telegram pre-registration (useful on platforms like Grok Bot that prevent bots from passing encrypted secrets into MCP tool arguments). When omitted, the channel is stored in a pending state (needsSecret: true, configured: false) and returns setupUrl so the user only pastes the secret into that ready-made card on /setup. Calling again without webhookSecret preserves an already-saved secret. chatId is required for telegram. Optional projectIds and titlePrefixes route later wakes for those projects or title prefixes to this channel. The result never includes the webhook URL or secret.",
       inputSchema: {
         type: "object",
         properties: {
