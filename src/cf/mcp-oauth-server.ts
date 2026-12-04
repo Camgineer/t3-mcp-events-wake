@@ -662,7 +662,7 @@ function htmlResponse(body: string, status: number, extra?: HeadersInit): Respon
   const headers = new Headers(extra);
   headers.set("content-type", "text/html; charset=utf-8");
   headers.set("cache-control", "no-store");
-  headers.set("referrer-policy", "no-referrer");
+  headers.set("referrer-policy", "same-origin");
   headers.set("content-security-policy", HTML_CSP);
   headers.set("x-content-type-options", "nosniff");
   headers.set("vary", "accept-language");
@@ -676,7 +676,7 @@ function documentPage(copy: PageCopy, body: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>${escapeHtml(copy.title)}</title>
 <style>${PAGE_STYLE}</style>
 </head>
@@ -702,7 +702,7 @@ function setupRequiredPage(): Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>Setup required · 需要先完成设置</title>
 <style>${PAGE_STYLE}</style>
 </head>
@@ -1087,13 +1087,23 @@ async function handleAuthorizeGet(options: McpOAuthHandlerOptions, issuer: strin
   }, await options.isSetupAuthorized());
 }
 
+function isAllowedConsentOrigin(request: Request, requestOrigin: string, issuer: string): boolean {
+  const origin = request.headers.get("origin");
+  if (origin === null || origin.length === 0) return true;
+  if (origin === requestOrigin || origin === issuer) return true;
+  if (origin === "null") {
+    const fetchSite = (request.headers.get("sec-fetch-site") ?? "").trim().toLowerCase();
+    return fetchSite !== "cross-site";
+  }
+  return false;
+}
+
 async function handleAuthorizePost(options: McpOAuthHandlerOptions, issuer: string): Promise<Response> {
   if (mediaType(options.request.headers.get("content-type")) !== "application/x-www-form-urlencoded") {
     const copy = copyFor(options.request);
     return messagePage(options.request, 400, copy.rejectedTitle, copy.rejectedBody);
   }
-  const origin = options.request.headers.get("origin");
-  if (origin !== null && origin.length > 0 && origin !== options.url.origin) {
+  if (!isAllowedConsentOrigin(options.request, options.url.origin, issuer)) {
     const copy = copyFor(options.request);
     return messagePage(options.request, 403, copy.originTitle, copy.originBody);
   }

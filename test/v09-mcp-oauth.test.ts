@@ -599,7 +599,7 @@ test("a signed-in session approves in one click and can exchange the code", asyn
   assert.equal(page.response.status, 200);
   assert.equal(page.response.headers.get("content-security-policy"), HTML_CSP);
   assert.equal(page.response.headers.get("cache-control"), "no-store");
-  assert.equal(page.response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(page.response.headers.get("referrer-policy"), "same-origin");
   assert.equal(page.html.includes("<script"), false);
   assert.equal(page.html.includes('name="password"'), false);
   assert.match(page.html, />Approve</);
@@ -967,6 +967,36 @@ test("consent rejects a tampered or expired CSRF token and a foreign origin", as
   });
   assert.equal(noOrigin.status, 302);
   assert.match(noOrigin.headers.get("location") ?? "", /^https:\/\/client\.example\/callback\?code=/);
+
+  const nullOriginSameSite = await call(
+    new Request(`${ISSUER}/mcp-oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "null",
+        "sec-fetch-site": "same-origin",
+      },
+      body: new URLSearchParams({ ...page.fields, decision: "approve" }).toString(),
+    }),
+    { store, isSetupAuthorized: async () => true },
+  );
+  assert.equal(nullOriginSameSite.status, 302);
+  assert.match(nullOriginSameSite.headers.get("location") ?? "", /^https:\/\/client\.example\/callback\?code=/);
+
+  const nullOriginCrossSite = await call(
+    new Request(`${ISSUER}/mcp-oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "null",
+        "sec-fetch-site": "cross-site",
+      },
+      body: new URLSearchParams({ ...page.fields, decision: "approve" }).toString(),
+    }),
+    { store, isSetupAuthorized: async () => true },
+  );
+  assert.equal(nullOriginCrossSite.status, 403);
+  assert.equal(nullOriginCrossSite.headers.get("location"), null);
 });
 
 test("PKCE failures, replay, resource mismatch, and expiry burn the authorization code", async () => {
