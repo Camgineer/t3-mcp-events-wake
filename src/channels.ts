@@ -2,7 +2,7 @@ import type { Clock } from "./clock.ts";
 import type { DaemonPingBody, ReauthAlertBody, Wake } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { openRequestSignal } from "./request-signal.ts";
-import { postWake, type FetchLike } from "./webhook.ts";
+import { discardResponseBody, isWebhookRedirect, postWake, type FetchLike } from "./webhook.ts";
 
 export const RECEIVER_KINDS = ["bearer", "ntfy", "discord", "slack", "feishu", "telegram"] as const;
 
@@ -261,34 +261,45 @@ async function postWithRetry(input: {
   clock: Clock;
   log: Logger;
   timeoutMs: number;
+  signal?: AbortSignal;
 }): Promise<DeliveryResult> {
   let last: DeliveryResult = { outcome: "failed", retryable: true, error: "network error" };
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const opened = openRequestSignal(input.timeoutMs);
+    const opened = openRequestSignal(input.timeoutMs, input.signal);
     let pauseMs: number | undefined;
     try {
       const response = await input.fetchImpl(input.url, {
         method: "POST",
         headers: input.headers,
         body: input.payload,
+        redirect: "manual",
         signal: opened.signal,
       });
-      if (response.status >= 200 && response.status < 300) {
-        input.log.log(`webhook accepted status=${response.status}`);
-        return { outcome: "accepted" };
+      try {
+        if (isWebhookRedirect(response)) {
+          last = { outcome: "failed", retryable: false, error: `redirect ${response.status}` };
+          return last;
+        }
+        if (response.status >= 200 && response.status < 300) {
+          input.log.log(`webhook accepted status=${response.status}`);
+          return { outcome: "accepted" };
+        }
+        input.log.log(`webhook status=${response.status} attempt=${attempt}`);
+        const hinted = retryAfterMs(response);
+        const canRetry = retryableStatus(response.status);
+        last = {
+          outcome: "failed",
+          retryable: canRetry,
+          ...(hinted !== undefined ? { retryAfterMs: hinted } : {}),
+          error: `http ${response.status}`,
+        };
+        if (!canRetry || attempt === 2) return last;
+        pauseMs = hinted ?? 200;
+      } finally {
+        await discardResponseBody(response);
       }
-      input.log.log(`webhook status=${response.status} attempt=${attempt}`);
-      const hinted = retryAfterMs(response);
-      const canRetry = retryableStatus(response.status);
-      last = {
-        outcome: "failed",
-        retryable: canRetry,
-        ...(hinted !== undefined ? { retryAfterMs: hinted } : {}),
-        error: `http ${response.status}`,
-      };
-      if (!canRetry || attempt === 2) return last;
-      pauseMs = hinted ?? 200;
-    } catch {
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
       input.log.log(`webhook network error attempt=${attempt}`);
       last = { outcome: "failed", retryable: true, error: "network error" };
       if (attempt === 2) return last;
@@ -296,7 +307,7 @@ async function postWithRetry(input: {
     } finally {
       opened.close();
     }
-    if (pauseMs !== undefined) await input.clock.sleep(pauseMs);
+    if (pauseMs !== undefined) await input.clock.sleep(pauseMs, input.signal);
   }
   return last;
 }
@@ -309,6 +320,7 @@ export async function postChannelWake(input: {
   clock: Clock;
   log: Logger;
   timeoutMs: number;
+  signal?: AbortSignal;
 }): Promise<DeliveryResult> {
   if (input.channel.kind === "bearer") {
     return postWake({
@@ -320,6 +332,7 @@ export async function postChannelWake(input: {
       clock: input.clock,
       log: input.log,
       timeoutMs: input.timeoutMs,
+      signal: input.signal,
     });
   }
   const request = channelRequest(input.channel, formatHumanWake(input.body));
@@ -331,5 +344,6 @@ export async function postChannelWake(input: {
     clock: input.clock,
     log: input.log,
     timeoutMs: input.timeoutMs,
+    signal: input.signal,
   });
 }
