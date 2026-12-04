@@ -77,6 +77,7 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
 1. Check if the Cloudflare plugin/connector is connected in this session and can access a Cloudflare account.
 2. Check if this bot already has a Webhook Routine for T3 wakes. If not, and you have a routine-creation tool, create the Webhook Routine using the read-only triage instructions and capture its Webhook URL + Bearer secret.
 3. Check if the user already has an existing `t3-mcp-events-wake` (or `t3-wake*`) Worker in Cloudflare.
+4. Check if T3 Code MCP (specifically `t3_thread_read`) is connected for this user.
 
 ### Phase 1: Choose the smoothest path automatically
 
@@ -102,7 +103,7 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
 6. **Hand the user the ONE remaining link**:
    - Send `https://<worker>.<subdomain>.workers.dev` with a 2-bullet checklist:
      1. First visit: create an 8+ character setup password on the page (locks `/setup` once in Durable Object SQLite, 12-hour cookie, auto-switches 中文 / EN).
-     2. Step 1: paste their T3 MCP URL (from `T3 Settings → MCP → Copy URL`; missing `/mcp` is auto-added), keep **Watch all threads / 监听全部线程** checked, click **Save & Connect T3**, and click **Approve** on the T3 consent page.
+     2. Step 1: paste their T3 MCP URL (in T3 Code press `Cmd+K` → search `mcp` → Copy URL, or `T3 Settings → MCP → Copy URL`; missing `/mcp` is auto-added), keep **Watch all threads / 监听全部线程** checked, click **Save & Connect T3**, and click **Approve** on the T3 consent page.
 
 #### Case 3 — Cloudflare plugin NOT connected or lacks deploy scope (Mode A: One-Click Guided Fallback)
 1. Offer the user a quick choice: connect the Cloudflare plugin so you deploy it for them, OR click the 1-click button right now:
@@ -110,17 +111,22 @@ Goal: Take ANY user from zero to a verified, working T3 wake bridge in the fewes
 2. Remind them: **do not edit any env vars or secrets** — just pick a Worker name (if `t3-mcp-events-wake` already exists) and click **Deploy**.
 3. **Finding the `.workers.dev` URL after Deploy (common stuck point!)**:
    - Cloudflare often leaves users on the **Deployments / 部署** build-log tab. Tell them: click the leftmost **Overview / 概述** (or **Domains / 域**) tab to find the clickable `https://<name>.<subdomain>.workers.dev` link, OR paste a screenshot of the build log and you will read the URL directly from it (`Deployed ... https://...workers.dev`).
-4. **Step 2 (Notification Channel)**:
-   - If wiring to this Grok Bot: give them this bot's Webhook Routine URL and pure Bearer secret (never instruct them to paste secrets back into chat; remind them `/setup` also strips accidental `Authorization: Bearer ` prefixes if they paste from Cursor Automations).
+4. **First visit & Step 1 (Setup Password + T3 OAuth)**:
+   - Tell them to open `https://<name>.<subdomain>.workers.dev`:
+     1. First visit: create an 8+ character setup password directly on the page (locks `/setup` once in Durable Object SQLite, 12-hour cookie, auto-switches 中文 / EN).
+     2. Step 1: paste their T3 MCP URL (in T3 Code press `Cmd+K` → search `mcp` → Copy URL, or `T3 Settings → MCP → Copy URL`; missing `/mcp` is auto-added), keep **Watch all threads / 监听全部线程** checked, click **Save & Connect T3**, and click **Approve** on the T3 consent page.
+5. **Step 2 (Notification Channel)**:
+   - If wiring to this Grok Bot: give them this bot's Webhook Routine URL and pure Bearer secret if you can read them; if you cannot read your own Routine's secret, guide them to open this bot's **Routines → T3 Wake** and copy the Webhook URL and Bearer secret directly into `/setup` Step 2 (never instruct them to paste secrets back into chat; remind them `/setup` also strips accidental `Authorization: Bearer ` prefixes if they paste from Cursor Automations).
    - If they just want a 5-second zero-signup test first: suggest **ntfy.sh** (type any topic name, subscribe in browser/app at `https://ntfy.sh/<topic>`, click **Save & Send Test Wake**).
    - Remind them Step 3 (**Optional /mcp proxy**) is OPTIONAL — skip it unless they want an external bot to control T3 through this Worker (and if enabled, recommend blocking `pull_request_merge` and `t3_project_delete`).
    - For more than one bot, do not paste each Webhook Routine into `/setup`. Give every sub-bot the same `/mcp` URL and proxy bearer, and tell each one "Register yourself for T3 wakes". It calls `t3_wake_register_channel`, then `t3_wake_bind_thread` or uses the returned `/mcp/<name>`. The cap is 16. `fanOut` stays false unless they ask to receive every wake. Do not ask them to edit `WEBHOOK_TARGETS`.
 
 #### Case 4 — Active "Am I Done Yet?" Verification (NEVER leave users guessing!)
-Check and explicitly confirm ALL 3 green lights (from `/setup` screenshot or Worker check):
+Check and explicitly confirm ALL green lights (from `/setup` screenshot or Worker check, plus this bot's T3 connector when receiving wakes here):
 1. Top status banner on `/setup` is green: **✅ 全部配置完成 / Setup complete!**
 2. Footer shows: `ingress webhook` (SEP-3415 real-time push, best) or `poll` (NOT `idle`), `auth ok` (NOT `unknown`), and `failed 0`.
 3. A test wake (`daemon.ping`) succeeded (green **Test wake accepted / 测试唤醒已接受**).
+4. **T3 Code connector on this bot** (required when receiving wakes in this Grok Bot; skip if using ntfy / Feishu / Discord / Slack / Telegram only): confirm `t3_thread_read` is connected for this user, since shared bot templates strip the creator's connections. If not connected yet, guide the user to connect their own T3 Code MCP — either via this bot's Connectors / T3 Code sign-in, or by saying `"add a custom mcp server called t3code at [their T3 MCP URL]"` and approving OAuth — and keep only `t3_thread_read` enabled on the `T3 Wake` Webhook Routine.
 - Note: On v0.7.1+, with **Watch all threads / 监听全部线程** checked, new T3 threads are enrolled in real time when their first webhook event arrives — `registrations 0` right after fresh setup is normal until a thread runs.
 - Invite the user to run a quick 5-second test prompt in any T3 thread and click **Refresh / 刷新** on **Recent events / 最近事件** to watch the first real wake arrive!
 
