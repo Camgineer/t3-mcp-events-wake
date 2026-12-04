@@ -8,6 +8,8 @@ Read-only bridge that turns T3 Code MCP Events into a wake. `/setup` on Cloudfla
 
 **v0.8.0** adds setup-password lockout, a `*/25` cron as a second subscription renewal, multi-channel fan-out (up to 16 extra channels), `/setup` controls for mute, password change, failed-delivery retry, and sync now, and bot self-registration on the shared `/mcp` proxy. Deploy to Cloudflare stays zero-prompt: leave every secret and env var untouched.
 
+**v0.9.0** turns `/mcp` into an MCP OAuth 2.1 server. Grok Bot and other OAuth clients add `https://<worker>.<subdomain>.workers.dev/mcp` and finish with **Connect / Approve** in the browser. There is no manual `Authorization` header. Each client token can be revoked on its own. Scripts and CLIs keep the static Bearer. Extra channels can also route by project id or a title prefix such as `[bot-alpha]`, so several bots can share one Worker with the proxy left off. Step 3 names the deny-list tools in plain language. The Companion template stays read-only.
+
 The repository is MIT. `package.json` keeps `"private": true`. Install from the GitHub repository URL.
 
 ### Two layers
@@ -38,14 +40,14 @@ No terminal, no Node, no `wrangler`, and no Cloudflare secrets. Leave every vari
    - **Step 2.** Pick a channel and **Save & Send Test Wake**. The card says the test was accepted or shows the HTTP status. A bare ntfy topic becomes `https://ntfy.sh/<topic>`. Discord, Slack, and Feishu/Lark need only a URL. Telegram needs a bot token and chat id. Bearer strips a pasted `Bearer ` prefix. Multi-channel fan-out delivers that same wake to every channel you include.
    - **Banner.** When T3 is connected and a receiver is saved, the green **Setup complete!** banner is shown. New threads enroll on their first event while watch-all is on.
    - **Controls.** Mute, change password, retry a failed delivery, and sync now are on the same page.
-   - **Step 3 (optional, collapsed).** Enable the `/mcp` proxy, deny tools such as `pull_request_merge`, and copy the one-time bearer token. **Rotate** replaces it. Sub-bots can register themselves on that shared URL: each bot creates its Webhook Routine, calls `t3_wake_register_channel`, then calls `t3_wake_bind_thread` or switches to the returned `/mcp/<name>`. Nothing is pasted into `/setup`. `fanOut` defaults to false, so each bot gets only its own threads. The extra-channel cap is 16. `MCP_PROXY_DENY_TOOLS` can hide both tools.
+   - **Step 3 (optional, collapsed).** Enable the `/mcp` proxy when a bot should call T3 through this Worker. On v0.9.0, add `https://<worker>.<subdomain>.workers.dev/mcp` and click **Connect**, then approve with the setup password. No HTTP `Authorization` header. Revoke one OAuth client at a time. A static bearer remains for scripts and CLIs. **Rotate** replaces that bearer only. Recommend denying `pull_request_merge` and `t3_project_delete`. Leave `pull_request_create` allowed when bots should open PRs. A connected sub-bot calls `t3_wake_register_channel` and `t3_wake_bind_thread`, or switches to `/mcp/<name>`. `fanOut` defaults to false. The extra-channel cap is 16. With the proxy left off, Step 2 can still route an extra channel by project id (`proj-alpha`) or a title prefix (`[bot-alpha]`).
    - **Recent events.** The last 10 wakes and each delivery status. **Refresh** reloads them.
 
 The Worker cron is `*/25 * * * *`. It renews the subscribe lease as a second timer beside the subscription itself.
 
 `ADMIN_SECRET` is optional. Set it only to recover a forgotten setup password or to call `/admin/*` and `cf-init`.
 
-Grok Bot users can share a companion from [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md). Each person deploys their own Worker, creates their own password, and signs into their own T3.
+Grok Bot users can share a companion from [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md). It stays read-only. Each person deploys their own Worker, creates their own password, and signs into their own T3.
 
 <a id="webhook-receiver"></a>
 
@@ -109,7 +111,7 @@ npm start -- run
 - This bridge does not replace `t3_thread_wait` for a caller that can block on the launching turn.
 - A wake starts the Routine or Automation. It does not inject text into the chat that launched the thread.
 - The daemon does not merge, approve, deploy, or write to T3. Opt-in recipes under [`recipes/`](recipes/) are the only write path.
-- `/mcp` returns 404 until the proxy is enabled. Keep `MCP_PROXY_SECRET` and `MCP_PROXY_DENY_TOOLS` set when you turn it on.
+- `/mcp` returns 404 until the proxy is enabled. OAuth sign-in and the static bearer both require that switch. Set `MCP_PROXY_DENY_TOOLS` when you turn it on.
 - Node polls. The Worker subscribes, then polls if the server has no webhook delivery. Neither runtime calls `events/stream`.
 
 ## Recipes
@@ -121,7 +123,7 @@ The bridge only delivers. The routine prompt decides what happens next.
 | [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) | Default, read-only | Report only |
 | [recipes/grok-bot-assist.md](recipes/grok-bot-assist.md) | Assisted decision | A recommendation a person approves |
 | [recipes/grok-bot-autopilot.md](recipes/grok-bot-autopilot.md) | Opt-in autonomy | Guardrailed merge and `t3_thread_send` |
-| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | Shareable companion | Guides `/setup`. No writes |
+| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | Shareable companion | Guides setup. Stays read-only |
 | [recipes/generic-webhook.md](recipes/generic-webhook.md) | Any Bearer receiver | Defined by that receiver |
 
 <a id="deployment"></a>
@@ -138,7 +140,7 @@ The bridge only delivers. The routine prompt decides what happens next.
 | Mode | Where | What the caller does |
 | --- | --- | --- |
 | Default read-only sidecar | Node, systemd, launchd, Docker, or the Worker ingress above | Keeps its own T3 MCP session. This repo reads events and posts a wake |
-| Optional `/mcp` proxy | `https://<worker>/mcp` on the Worker only | Sends MCP to the Worker. The Worker forwards with the stored OAuth token, applies `MCP_PROXY_DENY_TOOLS`, appends `t3_wake_register_channel` and `t3_wake_bind_thread`, and can bind a thread from `t3_thread_launch`, `t3_thread_send`, or `t3_wake_bind_thread` |
+| Optional `/mcp` proxy | `https://<worker>.<subdomain>.workers.dev/mcp` on the Worker only | OAuth 2.1 **Connect**, or a static bearer for scripts. The Worker forwards with the stored T3 token, applies `MCP_PROXY_DENY_TOOLS`, appends `t3_wake_register_channel` and `t3_wake_bind_thread`, and can bind a thread from `t3_thread_launch`, `t3_thread_send`, or `t3_wake_bind_thread` |
 
 The proxy returns 404 until it is enabled. Header and status details are in [deploy/cloudflare.md](deploy/cloudflare.md).
 

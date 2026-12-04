@@ -125,6 +125,25 @@ button.lang { margin-inline-start: auto; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 summary { cursor: pointer; font-weight: 650; min-block-size: 3rem; display: flex; align-items: center; }
 details .field:first-of-type { margin-block-start: 1rem; }
+.deny-tool .check { margin-block-end: 0; }
+.deny-hint { margin-block: 0 0.75rem; margin-inline-start: 2rem; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.pill {
+  display: inline-block;
+  max-inline-size: 100%;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+details details {
+  margin-block: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding-inline: 0.75rem;
+}
+details details > summary { font-weight: 600; }
 </style>
 </head>
 <body data-setup-mode="${mode}" data-admin-configured="${configured}">
@@ -297,6 +316,81 @@ details .field:first-of-type { margin-block-start: 1rem; }
     };
   }
 
+  function denyTool(name, hintKey, checked) {
+    var box = check("deny-" + name, name, checked);
+    var hintId = "deny-hint-" + name;
+    var hint = el("p", { id: hintId, className: "hint deny-hint", text: t(hintKey) });
+    box.input.setAttribute("aria-describedby", hintId);
+    return {
+      wrap: el("div", { className: "deny-tool" }, box.wrap, hint),
+      input: box.input
+    };
+  }
+
+  function tagRow(label, values) {
+    if (!Array.isArray(values) || values.length === 0) return null;
+    var pills = [];
+    values.forEach(function (value) {
+      if (typeof value !== "string") return;
+      var trimmed = value.trim();
+      if (!trimmed) return;
+      pills.push(trimmed);
+    });
+    if (pills.length === 0) return null;
+    var line = el("p", { className: "meta" }, el("span", { className: "hint", text: label }));
+    pills.forEach(function (value) {
+      line.append(el("span", { className: "pill", text: value }));
+    });
+    return line;
+  }
+
+  function oauthClientsSection(state) {
+    var clients = state && Array.isArray(state.oauthClients) ? state.oauthClients : [];
+    var enabled = !!(state && state.mcpProxyEnabled);
+    if (!enabled && clients.length === 0) return null;
+    var block = el("div", { id: "oauth-clients" });
+    block.append(el("p", { className: "badge", text: t("oauthClientsTitle") }));
+    if (clients.length === 0) {
+      block.append(el("p", { className: "hint", text: t("oauthClientsEmpty") }));
+      return block;
+    }
+    clients.forEach(function (client) {
+      var clientId = client && typeof client.clientId === "string" ? client.clientId : "";
+      var clientName = client && typeof client.clientName === "string" && client.clientName ? client.clientName : clientId;
+      var tokenCount = client && typeof client.tokenCount === "number" ? client.tokenCount : 0;
+      var lastUsed = client && typeof client.lastUsedAt === "string" ? client.lastUsedAt : "";
+      var item = el("article", { className: "event" });
+      if (clientName) item.append(el("p", { text: clientName }));
+      item.append(el("p", { className: "hint", text: t("oauthTokenCount").replace("{count}", String(tokenCount)) }));
+      if (lastUsed) item.append(el("p", { className: "hint", text: t("oauthLastUsed") + " " + lastUsed }));
+      var revoke = el("button", { type: "button", className: "ghost", text: t("revokeClient") });
+      if (clientName) revoke.setAttribute("aria-label", t("revokeClient") + " " + clientName);
+      revoke.addEventListener("click", function () {
+        if (!clientId) {
+          say(t("revokeFail"));
+          return;
+        }
+        revoke.disabled = true;
+        api("/setup/api/oauth/revoke", { clientId: clientId }).then(function (result) {
+          revoke.disabled = false;
+          if (!result.ok) {
+            say(t("revokeFail"));
+            return;
+          }
+          var revoked = result.data && typeof result.data.revokedTokens === "number" ? result.data.revokedTokens : 0;
+          say(t("revokedClient").replace("{count}", String(revoked)));
+          return load();
+        }).catch(function () {
+          revoke.disabled = false;
+          say(t("reachFail"));
+        });
+      });
+      item.append(revoke);
+      block.append(item);
+    });
+    return block;
+  }
+
   function badge(kind, text) {
     return el("p", { className: "badge " + kind },
       el("span", { className: "dot", "aria-hidden": "true" }),
@@ -399,6 +493,10 @@ details .field:first-of-type { margin-block-start: 1rem; }
       item.append(el("p", { text: name }));
       if (kind) item.append(badge("ok", t("channel_" + kind)));
       if (row.fanOut) item.append(el("p", { className: "badge warn", text: t("fanOutTag") }));
+      var projectBadges = tagRow(t("extraProjectIds"), row.projectIds);
+      var prefixBadges = tagRow(t("extraTitlePrefixes"), row.titlePrefixes);
+      if (projectBadges) item.append(projectBadges);
+      if (prefixBadges) item.append(prefixBadges);
       if (state.mcpProxyEnabled && typeof row.mcpPath === "string" && row.mcpPath) {
         item.append(copyControl("mcp-path-" + name, row.mcpPath, t("copyPath"), t("copiedPath")));
       }
@@ -437,6 +535,14 @@ details .field:first-of-type { margin-block-start: 1rem; }
     var bot = passwordField("extra-bot", t("botToken"), "off", t("revealSecret"));
     var chat = textField("extra-chat", t("chatId"));
     var fan = check("extra-fanout", t("fanOut"), true);
+    var projectIdsField = textField("extra-project-ids", t("extraProjectIds"));
+    projectIdsField.input.setAttribute("placeholder", "proj-alpha");
+    projectIdsField.input.setAttribute("aria-describedby", "extra-project-ids-hint");
+    projectIdsField.wrap.append(el("p", { id: "extra-project-ids-hint", className: "hint", text: t("extraProjectIdsHint") }));
+    var titlePrefixesField = textField("extra-title-prefixes", t("extraTitlePrefixes"));
+    titlePrefixesField.input.setAttribute("placeholder", "[bot-alpha]");
+    titlePrefixesField.input.setAttribute("aria-describedby", "extra-title-prefixes-hint");
+    titlePrefixesField.wrap.append(el("p", { id: "extra-title-prefixes-hint", className: "hint", text: t("extraTitlePrefixesHint") }));
     var error = el("p", { id: "extra-error", className: "error" });
     error.hidden = true;
     function applyExtra() {
@@ -463,6 +569,8 @@ details .field:first-of-type { margin-block-start: 1rem; }
       token.wrap,
       bot.wrap,
       chat.wrap,
+      projectIdsField.wrap,
+      titlePrefixesField.wrap,
       fan.wrap,
       error,
       submit
@@ -515,6 +623,10 @@ details .field:first-of-type { margin-block-start: 1rem; }
       } else {
         payload.url = url.input.value.trim();
       }
+      var routedProjects = projectIdsField.input.value.trim();
+      var routedPrefixes = titlePrefixesField.input.value.trim();
+      if (routedProjects) payload.projectIds = routedProjects;
+      if (routedPrefixes) payload.titlePrefixes = routedPrefixes;
       submit.disabled = true;
       api("/setup/api/channels", payload).then(function (result) {
         submit.disabled = false;
@@ -980,9 +1092,14 @@ details .field:first-of-type { margin-block-start: 1rem; }
       });
     });
 
+    var DENY_HINTS = {
+      pull_request_merge: "denyMerge",
+      pull_request_create: "denyCreate",
+      t3_project_delete: "denyDelete"
+    };
     var denyBoxes = QUICK.map(function (name) {
       var listed = Array.isArray(state.mcpProxyDenyTools) ? state.mcpProxyDenyTools : [];
-      return check("deny-" + name, name, listed.indexOf(name) !== -1);
+      return denyTool(name, DENY_HINTS[name] || name, listed.indexOf(name) !== -1);
     });
     var custom = el("input", {
       id: "deny-custom",
@@ -1026,21 +1143,31 @@ details .field:first-of-type { margin-block-start: 1rem; }
     }
     var saveProxy = el("button", { type: "submit", className: "primary", text: t("saveProxy") });
     var rotate = el("button", { type: "button", className: "ghost", text: t("rotate") });
+    var advanced = el("details", { id: "static-bearer" });
+    if (oneTime) advanced.open = true;
+    advanced.append(
+      el("summary", { text: t("staticBearer") }),
+      el("p", { className: "hint", text: t("staticBearerHint") }),
+      el("p", { className: "hint", text: t("rotateWarn") }),
+      secretBox,
+      el("div", { className: "actions" }, rotate)
+    );
     var proxyForm = el("form", { method: "post", action: "/setup/api/proxy", "aria-labelledby": "step3-title" });
     var summary = el("summary", { id: "step3-title", text: t("step3Title") });
     var details = el("details");
     if (state.mcpProxyEnabled || oneTime) details.open = true;
     details.append(summary, proxyForm);
+    var clientsBlock = oauthClientsSection(state);
     proxyForm.append(
       proxyOn.wrap,
-      el("p", { className: "hint", text: t("proxyHint") }),
+      el("p", { id: "proxy-hint", className: "hint", text: t("proxyHint") }),
+      el("p", { className: "hint", text: t("denyIntro") }),
       denyBoxes[0].wrap, denyBoxes[1].wrap, denyBoxes[2].wrap,
       el("div", { className: "field" }, el("label", { htmlFor: "deny-custom", text: t("denyCustom") }), custom),
-      el("div", { className: "field" }, el("label", { htmlFor: "mcp-url", text: t("mcpUrl") }), copyControl("mcp-url", mcpUrl(), t("copyMcp"), t("copiedMcp"))),
-      secretBox,
-      proxyError,
-      el("div", { className: "actions" }, saveProxy, rotate)
+      el("div", { className: "field" }, el("label", { htmlFor: "mcp-url", text: t("mcpUrl") }), copyControl("mcp-url", mcpUrl(), t("copyMcp"), t("copiedMcp")))
     );
+    if (clientsBlock) proxyForm.append(clientsBlock);
+    proxyForm.append(advanced, proxyError, el("div", { className: "actions" }, saveProxy));
     function sendProxy(rotateSecret) {
       proxyError.hidden = true;
       saveProxy.disabled = true;

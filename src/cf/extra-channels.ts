@@ -10,6 +10,8 @@ import {
 
 export const EXTRA_CHANNELS_META = "setup:extra_channels";
 export const MAX_EXTRA_CHANNELS = 16;
+export const MAX_CHANNEL_ROUTING_RULES = 16;
+export const MAX_CHANNEL_RULE_LENGTH = 128;
 export const EXTRA_CHANNEL_NAME = /^[a-zA-Z0-9._-]{1,64}$/;
 
 export type ExtraChannel = {
@@ -20,6 +22,8 @@ export type ExtraChannel = {
   secret: string;
   chatId?: string;
   fanOut: boolean;
+  projectIds?: string[];
+  titlePrefixes?: string[];
 };
 
 export type ExtraChannelView = {
@@ -31,6 +35,8 @@ export type ExtraChannelView = {
   secretSet: boolean;
   chatIdSet: boolean;
   mcpPath: string;
+  projectIds: string[];
+  titlePrefixes: string[];
 };
 
 export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
@@ -43,6 +49,8 @@ export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
     secretSet: channel.secret.trim().length > 0,
     chatIdSet: (channel.chatId ?? "").trim().length > 0,
     mcpPath: `/mcp/${encodeURIComponent(channel.name)}`,
+    projectIds: channel.projectIds ? [...channel.projectIds] : [],
+    titlePrefixes: channel.titlePrefixes ? [...channel.titlePrefixes] : [],
   };
 }
 
@@ -89,6 +97,10 @@ export function prepareExtraChannel(
   if (chatField.invalid) return { ok: false, error: "chatId must be a string" };
   const normalized = normalizeFields(kind, urlField, secretField, chatField, previous);
   if (!normalized.ok) return normalized;
+  const projectIds = readRoutingRules(body, "projectIds", previous?.projectIds);
+  if (!projectIds.ok) return projectIds;
+  const titlePrefixes = readRoutingRules(body, "titlePrefixes", previous?.titlePrefixes);
+  if (!titlePrefixes.ok) return titlePrefixes;
   if (!previous && existing.length >= MAX_EXTRA_CHANNELS) return { ok: false, error: "too many channels" };
   const channel: ExtraChannel = {
     id: previous?.id ?? newId,
@@ -98,6 +110,8 @@ export function prepareExtraChannel(
     secret: normalized.secret,
     fanOut,
     ...(normalized.chatId ? { chatId: normalized.chatId } : {}),
+    ...(projectIds.values ? { projectIds: projectIds.values } : {}),
+    ...(titlePrefixes.values ? { titlePrefixes: titlePrefixes.values } : {}),
   };
   const channels = previous
     ? existing.map((item) => (item.name === name ? channel : item))
@@ -129,6 +143,31 @@ export function removeExtraChannel(
   return { ok: true, channels };
 }
 
+export function matchExtraChannelTarget(
+  channels: readonly ExtraChannel[],
+  input: { projectId: string | null; title: string | null },
+): string | undefined {
+  const projectId = input.projectId?.trim() ?? "";
+  if (projectId.length > 0) {
+    for (const channel of channels) {
+      if (!isChannelConfigured(channelConfig(channel))) continue;
+      if (channel.projectIds?.includes(projectId)) return channel.name;
+    }
+  }
+  const title = input.title?.trim() ?? "";
+  if (title.length > 0) {
+    const haystack = title.toLowerCase();
+    for (const channel of channels) {
+      if (!isChannelConfigured(channelConfig(channel))) continue;
+      for (const prefix of channel.titlePrefixes ?? []) {
+        if (prefix.length === 0) continue;
+        if (haystack.startsWith(prefix.toLowerCase())) return channel.name;
+      }
+    }
+  }
+  return undefined;
+}
+
 function channelConfig(channel: ExtraChannel): ChannelConfig {
   return {
     kind: channel.kind,
@@ -147,6 +186,8 @@ function asExtraChannel(value: unknown): ExtraChannel | undefined {
   if (typeof record.url !== "string" || typeof record.secret !== "string") return undefined;
   if (record.chatId !== undefined && typeof record.chatId !== "string") return undefined;
   if (typeof record.fanOut !== "boolean") return undefined;
+  const projectIds = storedRoutingRules(record.projectIds);
+  const titlePrefixes = storedRoutingRules(record.titlePrefixes);
   const channel: ExtraChannel = {
     id: record.id,
     name: record.name,
@@ -156,7 +197,75 @@ function asExtraChannel(value: unknown): ExtraChannel | undefined {
     fanOut: record.fanOut,
   };
   if (typeof record.chatId === "string" && record.chatId.length > 0) channel.chatId = record.chatId;
+  if (projectIds) channel.projectIds = projectIds;
+  if (titlePrefixes) channel.titlePrefixes = titlePrefixes;
   return channel;
+}
+
+type RoutingKey = "projectIds" | "titlePrefixes";
+
+function storedRoutingRules(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const parts: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") parts.push(item);
+  }
+  const normalized = normalizeRoutingParts(parts, "projectIds", false);
+  if (!normalized.ok || normalized.values.length === 0) return undefined;
+  return normalized.values;
+}
+
+function readRoutingRules(
+  body: Record<string, unknown>,
+  key: RoutingKey,
+  previous: readonly string[] | undefined,
+): { ok: true; values: string[] | undefined } | { ok: false; error: string } {
+  if (body[key] === undefined) {
+    return { ok: true, values: previous && previous.length > 0 ? [...previous] : undefined };
+  }
+  const parsed = routingParts(body[key], key);
+  if (!parsed.ok) return parsed;
+  const normalized = normalizeRoutingParts(parsed.parts, key, true);
+  if (!normalized.ok) return normalized;
+  return { ok: true, values: normalized.values.length > 0 ? normalized.values : undefined };
+}
+
+function routingParts(
+  value: unknown,
+  key: RoutingKey,
+): { ok: true; parts: string[] } | { ok: false; error: string } {
+  const error = `${key} must be a string or string array`;
+  if (typeof value === "string") return { ok: true, parts: value.split(/[,\r\n]+/) };
+  if (!Array.isArray(value)) return { ok: false, error };
+  const parts: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") return { ok: false, error };
+    parts.push(item);
+  }
+  return { ok: true, parts };
+}
+
+function normalizeRoutingParts(
+  parts: readonly string[],
+  key: RoutingKey,
+  strict: boolean,
+): { ok: true; values: string[] } | { ok: false; error: string } {
+  const values: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    if (strict && trimmed.length > MAX_CHANNEL_RULE_LENGTH) {
+      return { ok: false, error: `${key} entry exceeds ${MAX_CHANNEL_RULE_LENGTH} characters` };
+    }
+    seen.add(trimmed);
+    values.push(trimmed);
+    if (!strict && values.length >= MAX_CHANNEL_ROUTING_RULES) break;
+  }
+  if (strict && values.length > MAX_CHANNEL_ROUTING_RULES) {
+    return { ok: false, error: `too many ${key}` };
+  }
+  return { ok: true, values };
 }
 
 type StringField = { present: boolean; value?: string; invalid: boolean };

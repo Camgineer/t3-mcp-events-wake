@@ -12,6 +12,7 @@
 - **v0.6.1 内置 `/setup` 网页向导**：点击 **Deploy to Cloudflare** 时**不填任何 Secret、不填任何环境变量**。第一次打开页面时自己创建访问密码，全程在浏览器内完成 T3 连接、通知渠道校验与可选代理配置，**0 终端、0 Node 环境、0 `wrangler`**。
 - **v0.7.0 多渠道与双语**：6 种 1-URL / 少字段预设、按浏览器语言切换 **简体中文 / English**、最近事件面板，以及输入自动修正（补 `/mcp`、去掉 `Bearer ` 前缀、把 ntfy 主题名展开成 URL）。
 - **v0.8.0**：登录防爆破锁定、`*/25` Cron 双保险续约、多渠道同时推送（最多 16 个额外渠道）、页面上的一键静音、修改密码、失败重发、立即同步，以及子机器人在共享 `/mcp` 上自助登记。Deploy to Cloudflare 仍是零提示：所有 Secret 与环境变量都不要填。
+- **v0.9.0**：`/mcp` 成为 **MCP OAuth 2.1** 服务。Grok Bot 与其他 OAuth MCP 客户端只需添加 `https://<worker>.<subdomain>.workers.dev/mcp`，在浏览器里点 **连接 / Connect** 并批准，不必再手填 HTTP `Authorization` 头。每个客户端的令牌可单独吊销。脚本和 CLI 仍使用静态 Bearer。额外渠道也可按项目 ID（如 `proj-alpha`）或标题前缀（如 `[bot-alpha]`）自动路由，不开 `/mcp` 代理也能把多个机器人分开。第 3 步写明了建议拦截的工具。伴侣模板保持只读。
 
 本仓库采用 MIT 开源协议。`package.json` 保留 `"private": true`（不发布到 npm），直接从 GitHub 仓库部署或安装即可。
 
@@ -52,13 +53,13 @@ Grok Bot MCP 目前尚未原生支持 MCP Events 或订阅推送，本仓库专�
      - **Telegram**：填写 Bot Token 和 Chat ID。
      - **Grok Bot Routine / Cursor Automations / Bearer Webhook**：填写 URL 和 Bearer Secret。误粘贴的 `Authorization: Bearer ` 或 `Bearer ` 前缀会自动去掉；若测试失败会直接显示具体状态码（如 `HTTP 401`）。
    - **顶部总状态横幅**：完成第 1 步和第 2 步后，页面最顶部会亮起绿色 **「全部配置完成！」** 横幅。勾选 **监听全部线程** 时，新开启的 T3 线程会在收到首条实时推送时自动纳管，无需等待 Cron。
-   - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 单入口调用 T3 并在发任务时自动绑定线程，展开此项开启 **启用 /mcp 代理**（**Enable /mcp proxy**），可勾选拦截高危工具（`pull_request_merge`、`pull_request_create`、`t3_project_delete` 或自定义工具名），保存后复制 MCP URL 和仅展示一次的 Bearer Token（点 **轮换 / Rotate** 可随时轮换）。多个子机器人共用这一个 `/mcp` URL 和代理 Bearer：每个子机器人自己创建 Webhook Routine，调用 `t3_wake_register_channel` 登记（最多 16 个额外渠道，`fanOut` 默认 false，只收回自己的线程），再用 `t3_wake_bind_thread` 绑定线程，或改用返回的 `/mcp/<name>`。不用把 URL 和 Secret 粘贴进 `/setup`。`MCP_PROXY_DENY_TOOLS` 可以隐藏这两个工具。
+   - **第 3 步（可选 `/mcp` 代理，默认折叠）**：如需让 Bot 通过 Worker 调用 T3，展开并开启 **启用 /mcp 代理**。v0.9.0 起，在 Grok Bot 里添加 `https://<worker>.<subdomain>.workers.dev/mcp`，点 **连接 / Connect**，再用 `/setup` 密码在浏览器里批准。不必填写 HTTP `Authorization` 头。每个 OAuth 客户端可单独吊销。页面仍会给出给脚本和 CLI 用的静态 Bearer，**轮换 / Rotate** 只更换这枚静态密钥。建议勾选拦截 `pull_request_merge` 和 `t3_project_delete`；若机器人需要开 PR，不要勾选 `pull_request_create`。连上之后，子机器人调用 `t3_wake_register_channel`，再调用 `t3_wake_bind_thread`，或改用返回的 `/mcp/<name>`。`fanOut` 默认 false，最多 16 个额外渠道。即使不开启代理，第 2 步的额外渠道也可以填写项目 ID（`proj-alpha`）或标题前缀（`[bot-alpha]`）来自动路由。
    - **最近事件**：同一页直接列出最近 10 条唤醒和投递状态。点 **刷新** 重新加载。
    - **v0.8.0 控件**：同一页可一键静音、修改密码、失败重发、立即同步。连续输错访问密码会触发防爆破锁定。多渠道扇出会把同一次唤醒推到每个选中的渠道。Worker 用 `*/25` Cron 为订阅续约再加一层定时器。
 
 `ADMIN_SECRET` 只是可选退路。只有忘记页面密码、要用 CLI 调 `/admin/*`，或运行 `cf-init` 时，才在 Cloudflare Settings 里设置它。普通上手不要填。
 
-> **Grok Bot 用户专属模板**：可参考 [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) 制作并分享 **Add to Grok Bot** 伴侣机器人（预装安装引导 Skill + 唤醒分级核验 Skill + Webhook Routine）。每个使用者仍独立部署自己的 Cloudflare Worker（不填 Secret），在页面上创建密码，并授权自己的 T3。Token 完全留在各自账号内。
+> **Grok Bot 用户专属模板**：可参考 [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) 制作并分享 **Add to Grok Bot** 伴侣机器人（预装安装引导 Skill + 唤醒分级核验 Skill + Webhook Routine）。该伴侣故意只读，不向 T3 线程发消息，也不合并 PR。每个使用者仍独立部署自己的 Cloudflare Worker（不填 Secret），在页面上创建密码，并授权自己的 T3。Token 完全留在各自账号内。
 
 ---
 
@@ -106,7 +107,7 @@ npm start -- cf-init --deploy
 - **不替代 `t3_thread_wait`**：如果当前对话本就可以同步阻塞等待短任务，继续直接用 `t3_thread_wait`。
 - **唤醒 Routine 而非强插原对话**：Webhook POST 会唤醒你配置的 Routine / Automation，不会直接向原发起聊天的上下文注入消息；但会透传 `chatId`、`conversationId`、`sessionId`、`replyTo`、`title`、`link` 等路由元数据供 Routine 使用。
 - **默认纯只读安全边界**：守护进程本身不合并 PR、不审批、不部署、不改写 T3 环境。可选的审批建议与受限自动合 PR 仅存在于 [`recipes/`](recipes/) 的显式 Routine 配方中，需你主动启用。
-- **可选 `/mcp` 代理默认关闭**：只有在 `/setup` 第 3 步开启或设置 `ENABLE_MCP_PROXY=true` 时才启用 `/mcp` 与 `/mcp/:target`（默认返回 `404`），强烈建议设置独立的 `MCP_PROXY_SECRET` 并配置 `MCP_PROXY_DENY_TOOLS` 屏蔽写/合 PR 工具。
+- **可选 `/mcp` 代理默认关闭**：只有在 `/setup` 第 3 步开启或设置 `ENABLE_MCP_PROXY=true` 时才启用 `/mcp` 与 `/mcp/:target`（默认返回 `404`）。v0.9.0 的 OAuth 登录和静态 Bearer 都要等这个开关打开。建议用 `MCP_PROXY_DENY_TOOLS` 拦截 `pull_request_merge` 与 `t3_project_delete`。
 - **协议差异**：Node 运行时使用 `events/poll`；Cloudflare Workers 运行时优先使用 SEP-3415 `events/subscribe`（Standard Webhooks），服务端不支持时自动降级 `events/poll`。两者均不使用 `events/stream`。
 
 ---
@@ -158,7 +159,7 @@ npm start -- service install --apply
 | [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) | 默认，纯只读 | 仅核验真值并汇报 |
 | [recipes/grok-bot-assist.md](recipes/grok-bot-assist.md) | 推荐，辅助决策 | 核验后给出建议，由人确认执行 |
 | [recipes/grok-bot-autopilot.md](recipes/grok-bot-autopilot.md) | 可选，带护栏自治 | 仅在 Grok Bot 连接器内执行受限 `t3_thread_send` 与合 PR |
-| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | 可分享的 Grok Bot 伴侣模板（只读） | 引导 `/setup` 部署与唤醒分级汇报，不做写操作 |
+| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | 可分享的 Grok Bot 伴侣模板 | 引导部署与唤醒分级汇报。故意保持只读 |
 | [recipes/generic-webhook.md](recipes/generic-webhook.md) | 任意 Bearer JSON 接收端 | 由接收端自行定义 |
 
 ---
@@ -181,7 +182,7 @@ npm start -- service install --apply
 | 模式 | 适用位置 | 调用方式 |
 | --- | --- | --- |
 | **默认只读唤醒旁路** | Node CLI、systemd、launchd、Docker 或 Cloudflare Workers 默认配置 | 客户端继续直连 T3 MCP；本桥只读事件并按所选渠道推送唤醒 |
-| **可选统一 MCP 代理** | 仅 Cloudflare Worker（`https://<worker>/mcp` 与 `/mcp/:target`） | 客户端把 MCP 指向 Worker；Worker 注入上游 T3 Token 转发、按 `MCP_PROXY_DENY_TOOLS` 拦截工具，在 `tools/list` 中追加 `t3_wake_register_channel` 与 `t3_wake_bind_thread`，并在调用 `t3_thread_launch`/`t3_thread_send`/`t3_wake_bind_thread` 时自动注册并绑定对应目标 |
+| **可选统一 MCP 代理** | 仅 Cloudflare Worker（`https://<worker>.<subdomain>.workers.dev/mcp` 与 `/mcp/:target`） | 客户端用 OAuth 2.1 **连接 / Connect**，或由脚本发送静态 Bearer。Worker 注入上游 T3 Token 转发、按 `MCP_PROXY_DENY_TOOLS` 拦截工具，在 `tools/list` 中追加 `t3_wake_register_channel` 与 `t3_wake_bind_thread`，并在调用 `t3_thread_launch`/`t3_thread_send`/`t3_wake_bind_thread` 时自动注册并绑定对应目标 |
 
 ---
 
