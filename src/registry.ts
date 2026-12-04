@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import type { Registration } from "./domain.ts";
@@ -56,12 +56,36 @@ export function registryDocument(registrations: readonly Registration[], updated
   };
 }
 
+function registrationJson(registrations: readonly Registration[]): string {
+  return JSON.stringify(registryDocument(registrations, "").registrations);
+}
+
+function sameRegistrations(path: string, registrations: readonly Registration[]): boolean {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const existing = (parsed as { registrations?: unknown }).registrations;
+    return JSON.stringify(existing) === registrationJson(registrations);
+  } catch {
+    return false;
+  }
+}
+
 export function writeRegistry(path: string, registrations: readonly Registration[], updatedAt: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  if (sameRegistrations(path, registrations)) {
+    try {
+      if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+    } catch {
+      // A missing file falls through to the rewrite below on the next call.
+    }
+    return;
+  }
   const temporary = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   const body = `${JSON.stringify(registryDocument(registrations, updatedAt), null, 2)}\n`;
   try {
-    writeFileSync(temporary, body, { mode: 0o644 });
+    writeFileSync(temporary, body, { mode: 0o600 });
+    chmodSync(temporary, 0o600);
     renameSync(temporary, path);
   } catch (error) {
     try {
