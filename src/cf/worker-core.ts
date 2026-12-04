@@ -586,6 +586,7 @@ export class WakeBridgeRuntime {
           csrfSecret: () => this.setupCsrfSecret(),
           denyTools: this.live().mcpProxyDenyTools,
           extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
+          log: (line) => this.logLine(line),
         });
       }
       return json({ error: "not found" }, 404);

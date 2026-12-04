@@ -177,6 +177,7 @@ type HandlerExtras = {
   denyTools?: readonly string[];
   extraTargets?: readonly string[];
   csrfSecret?: () => string;
+  log?: (line: string) => void;
 };
 
 function call(request: Request, extras: HandlerExtras = {}): Promise<Response> {
@@ -193,6 +194,7 @@ function call(request: Request, extras: HandlerExtras = {}): Promise<Response> {
     csrfSecret: extras.csrfSecret ?? (() => SECRET),
     denyTools: extras.denyTools ?? [],
     extraTargets: extras.extraTargets,
+    ...(extras.log ? { log: extras.log } : {}),
   };
   return handleMcpOAuthRequest(options);
 }
@@ -752,6 +754,7 @@ test("the consent page signs in with the setup password, locks out, and retries"
   assert.match(lockedHtml, /name="password"/);
   assert.equal(store.codes.size, 1);
 
+  const logs: string[] = [];
   const custom = await consentHtml(store, clientId, challenge, {
     isSetupAuthorized: async () => true,
     params: { redirect_uri: "grokbot://callback", state: "state-1" },
@@ -759,13 +762,21 @@ test("the consent page signs in with the setup password, locks out, and retries"
   const customApproved = await call(postForm("/mcp-oauth/authorize", { ...custom.fields, decision: "approve" }), {
     store,
     isSetupAuthorized: async () => true,
+    log: (line) => logs.push(line),
   });
-  assert.equal(customApproved.status, 302);
-  const customLocation = customApproved.headers.get("location") ?? "";
-  assert.equal(customLocation.startsWith("grokbot://callback?"), true);
+  assert.equal(customApproved.status, 200);
+  const customHtml = await customApproved.text();
+  assert.match(customHtml, /Approved — returning to client/);
+  const hrefMatch = /href="(grokbot:\/\/callback\?[^"]+)"/.exec(customHtml);
+  assert.ok(hrefMatch?.[1]);
+  const customLocation = hrefMatch[1].replaceAll("&amp;", "&");
   const customUrl = new URL(customLocation);
-  assert.match(customUrl.searchParams.get("code") ?? "", /^mcp_code_/);
+  const issuedCode = customUrl.searchParams.get("code") ?? "";
+  assert.match(issuedCode, /^mcp_code_/);
   assert.equal(customUrl.searchParams.get("state"), "state-1");
+  assert.match(customHtml, /<meta http-equiv="refresh" content="0;url=grokbot:\/\/callback\?/);
+  assert.deepEqual(logs, ["mcp oauth authorize post status=200 scheme=grokbot"]);
+  assert.equal(logs.join("\n").includes(issuedCode), false);
 });
 
 test("deny does not ask for the setup password", async () => {

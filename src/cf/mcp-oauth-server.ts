@@ -110,6 +110,7 @@ export type McpOAuthHandlerOptions = {
   csrfSecret: () => string;
   denyTools: readonly string[];
   extraTargets?: readonly string[];
+  log?: (line: string) => void;
 };
 
 export type McpOAuthAccessCheck =
@@ -179,6 +180,12 @@ type PageCopy = {
   csrfBody: string;
   originTitle: string;
   originBody: string;
+  handoffApprovedTitle: string;
+  handoffApprovedBody: string;
+  handoffDeniedTitle: string;
+  handoffDeniedBody: string;
+  handoffButton: string;
+  handoffCloseHint: string;
 };
 
 const ENGLISH: PageCopy = {
@@ -204,6 +211,12 @@ const ENGLISH: PageCopy = {
   csrfBody: "Consent could not be confirmed. Reload the authorization page and try again.",
   originTitle: "Request origin was rejected",
   originBody: "The request origin was rejected.",
+  handoffApprovedTitle: "Approved — returning to client",
+  handoffApprovedBody: "Connection approved. Returning to the client now. If it did not open automatically, click the button below.",
+  handoffDeniedTitle: "Denied — returning to client",
+  handoffDeniedBody: "Connection denied. Returning to the client now. If it did not open automatically, click the button below.",
+  handoffButton: "Open client",
+  handoffCloseHint: "You can close this tab once the client confirms it is connected.",
 };
 
 const CHINESE: PageCopy = {
@@ -229,6 +242,12 @@ const CHINESE: PageCopy = {
   csrfBody: "无法确认授权。请重新打开授权页面后再试。",
   originTitle: "请求来源已被拒绝",
   originBody: "请求来源已被拒绝。",
+  handoffApprovedTitle: "已批准，正在返回客户端",
+  handoffApprovedBody: "已批准连接，正在返回客户端。如果没有自动跳转或弹出应用，请点击下方按钮。",
+  handoffDeniedTitle: "已拒绝，正在返回客户端",
+  handoffDeniedBody: "已拒绝连接，正在返回客户端。如果没有自动返回，请点击下方按钮。",
+  handoffButton: "返回客户端",
+  handoffCloseHint: "客户端提示连接完成后，你可以关闭此标签页。",
 };
 
 const PAGE_STYLE = `:root {
@@ -304,11 +323,12 @@ input[type="password"] {
   color: var(--text);
 }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-button { padding-inline: 1rem; border-radius: 0.5rem; border: 1px solid transparent; cursor: pointer; }
-button.primary { background: var(--accent); color: var(--accent-text); }
+button, a.btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; font: inherit; font-size: max(1rem, 1em); min-block-size: 3rem; padding-inline: 1rem; border-radius: 0.5rem; border: 1px solid transparent; cursor: pointer; }
+button.primary, a.btn.primary { background: var(--accent); color: var(--accent-text); }
 button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
 button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .error { color: var(--danger); font-weight: 650; margin-block-end: 1rem; }
+.hint { color: var(--muted); font-size: 0.9rem; margin-block-start: 0.75rem; }
 a { color: var(--accent); }
 `;
 
@@ -646,12 +666,89 @@ function appendQuery(redirectUri: string, entries: Array<[string, string]>): str
   return `${before}${join}${encoded}${hash}`;
 }
 
+function redirectScheme(redirectUri: string): string {
+  try {
+    return new URL(redirectUri).protocol.replace(/:$/, "").toLowerCase();
+  } catch {
+    return "unknown";
+  }
+}
+
+function isHttpRedirect(redirectUri: string): boolean {
+  const scheme = redirectScheme(redirectUri);
+  return scheme === "https" || scheme === "http";
+}
+
 function clientRedirect(redirectUri: string, entries: Array<[string, string]>, extra?: HeadersInit): Response {
   const headers = new Headers(extra);
   headers.set("location", appendQuery(redirectUri, entries));
   headers.set("cache-control", "no-store");
   headers.set("referrer-policy", "no-referrer");
   return new Response(null, { status: 302, headers });
+}
+
+function clientHandoffPage(input: {
+  request: Request;
+  redirectUri: string;
+  entries: Array<[string, string]>;
+  approved: boolean;
+  extra?: HeadersInit;
+}): Response {
+  const copy = copyFor(input.request);
+  const target = appendQuery(input.redirectUri, input.entries);
+  const escaped = escapeHtml(target);
+  const heading = input.approved ? copy.handoffApprovedTitle : copy.handoffDeniedTitle;
+  const bodyText = input.approved ? copy.handoffApprovedBody : copy.handoffDeniedBody;
+  const html = `<!doctype html>
+<html lang="${copy.lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="0;url=${escaped}">
+<title>${escapeHtml(heading)}</title>
+<style>${PAGE_STYLE}</style>
+</head>
+<body>
+<main class="card">
+<p class="kicker">${escapeHtml(copy.kicker)}</p>
+<h1>${escapeHtml(heading)}</h1>
+<p>${escapeHtml(bodyText)}</p>
+<div class="actions" style="margin-block-start:1rem">
+<a class="btn primary" href="${escaped}">${escapeHtml(copy.handoffButton)}</a>
+</div>
+<p class="hint">${escapeHtml(copy.handoffCloseHint)}</p>
+</main>
+</body>
+</html>`;
+  const headers = new Headers(input.extra);
+  headers.set("referrer-policy", "no-referrer");
+  return htmlResponse(html, 200, headers);
+}
+
+function respondToClientCallback(input: {
+  options: McpOAuthHandlerOptions;
+  redirectUri: string;
+  entries: Array<[string, string]>;
+  approved: boolean;
+  extra?: HeadersInit;
+}): Response {
+  const scheme = redirectScheme(input.redirectUri);
+  if (isHttpRedirect(input.redirectUri)) {
+    input.options.log?.(`mcp oauth authorize post status=302 scheme=${scheme}`);
+    return clientRedirect(input.redirectUri, input.entries, input.extra);
+  }
+  // Custom app schemes (e.g. cursor://, grokbot://) stay on the page in browsers after a bare 302;
+  // render a visible handoff page with meta refresh plus a clickable fallback button.
+  input.options.log?.(`mcp oauth authorize post status=200 scheme=${scheme}`);
+  return clientHandoffPage({
+    request: input.options.request,
+    redirectUri: input.redirectUri,
+    entries: input.entries,
+    approved: input.approved,
+    extra: input.extra,
+  });
 }
 
 function errorQuery(error: string, state: string): Array<[string, string]> {
@@ -664,7 +761,7 @@ function htmlResponse(body: string, status: number, extra?: HeadersInit): Respon
   const headers = new Headers(extra);
   headers.set("content-type", "text/html; charset=utf-8");
   headers.set("cache-control", "no-store");
-  headers.set("referrer-policy", "same-origin");
+  if (!headers.has("referrer-policy")) headers.set("referrer-policy", "same-origin");
   headers.set("content-security-policy", HTML_CSP);
   headers.set("x-content-type-options", "nosniff");
   headers.set("vary", "accept-language");
@@ -1173,7 +1270,12 @@ async function finishConsent(
 ): Promise<Response> {
   switch (decision) {
     case "deny":
-      return clientRedirect(fields.redirectUri, errorQuery("access_denied", fields.state));
+      return respondToClientCallback({
+        options,
+        redirectUri: fields.redirectUri,
+        entries: errorQuery("access_denied", fields.state),
+        approved: false,
+      });
     case "approve":
       return approveConsent(options, issuer, fields, password);
     default:
@@ -1223,7 +1325,13 @@ async function approveConsent(
   if (fields.state.length > 0) entries.push(["state", fields.state]);
   const headers = new Headers();
   applySetCookie(headers, setCookie);
-  return clientRedirect(fields.redirectUri, entries, headers);
+  return respondToClientCallback({
+    options,
+    redirectUri: fields.redirectUri,
+    entries,
+    approved: true,
+    extra: headers,
+  });
 }
 
 function parseTokenRequest(fields: Map<string, string> | undefined): TokenRequest {
