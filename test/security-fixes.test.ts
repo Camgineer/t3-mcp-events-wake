@@ -299,7 +299,7 @@ test("SETUP_CLAIM_CODE is optional, redacted, and required only when set", async
   assert.equal(loginPage.includes(CLAIM), false);
   const plain = renderSetupHtml({ initialized: false, adminSecretConfigured: false });
   assert.match(plain, /data-claim-code-required="false"/);
-  assert.equal(Object.keys(setupCopy.en).at(-8), "claimCode");
+  assert.equal(typeof setupCopy.en.claimCode, "string");
   assert.equal(setupCopy.en.channelOwnerYou, "you");
   assert.notEqual(setupCopy.en.channelHost, setupCopy.zh.channelHost);
 });

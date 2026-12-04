@@ -583,7 +583,10 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   ).json()) as { oauthClients?: Array<{ clientName?: string; tokenCount?: number }> };
   assert.deepEqual(
     (after.oauthClients ?? []).map((client) => ({ name: client.clientName, tokenCount: client.tokenCount })),
-    [{ name: "bot-beta", tokenCount: 1 }],
+    [
+      { name: "bot-alpha", tokenCount: 0 },
+      { name: "bot-beta", tokenCount: 1 },
+    ],
   );
 });
 

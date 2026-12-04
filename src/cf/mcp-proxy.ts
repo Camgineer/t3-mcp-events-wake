@@ -3,7 +3,7 @@ import type { FetchLike } from "../webhook.ts";
 import type { CfConfig } from "./config.ts";
 
 const TARGET_NAME = /^[A-Za-z0-9._-]{1,64}$/;
-const WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send", "t3_thread_read"]);
+const WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
 export const WAKE_REGISTER_CHANNEL_TOOL = "t3_wake_register_channel";
 export const WAKE_BIND_THREAD_TOOL = "t3_wake_bind_thread";
 export const WAKE_INBOX_TOOL = "t3_wake_inbox";

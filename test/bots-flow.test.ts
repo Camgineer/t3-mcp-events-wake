@@ -19,6 +19,9 @@ import { ReauthRequiredError } from "../src/session.ts";
 import { generateWebhookSecret, REAUTH_LINK_PURPOSE, signStandardWebhook, verifySignedLinkToken } from "../src/standard-webhooks.ts";
 import type { FetchLike } from "../src/webhook.ts";
 
+// postWake retries a retryable failure once inline, so one failed wake is two HTTP hits.
+const POST_ATTEMPTS_PER_WAKE = 2;
+
 const ENV = "11111111-1111-4111-8111-111111111111";
 const PUBLIC = "https://wake.example";
 const T3 = "https://alpha.example/hook/upstream";
@@ -382,7 +385,7 @@ test("two bots approve a wake method, route, inbox, and ack only their own wakes
   const alphaId = await registerClient(runtime, "Bot A");
   const alphaChallenge = await pkceS256Challenge(ALPHA_VERIFIER);
   const alphaHtml = await (await runtime.fetch(new Request(authorizeUrl(alphaId, alphaChallenge, "state-a")))).text();
-  assert.match(alphaHtml, /Where should this bot's wakes go\?/);
+  assert.match(alphaHtml, /Where should this bot&#39;s wakes go\?/);
   assert.match(alphaHtml, /name="wake_secret" type="password"/);
   const alphaApproved = await postConsent(runtime, alphaHtml, {
     password: ADMIN,
@@ -401,7 +404,7 @@ test("two bots approve a wake method, route, inbox, and ack only their own wakes
   const betaChallenge = await pkceS256Challenge(BETA_VERIFIER);
   const betaPage = await runtime.fetch(new Request(authorizeUrl(betaId, betaChallenge, "state-b"), { headers: { cookie } }));
   const betaHtml = await betaPage.text();
-  assert.match(betaHtml, /Where should this bot's wakes go\?/);
+  assert.match(betaHtml, /Where should this bot&#39;s wakes go\?/);
   const betaApproved = await postConsent(runtime, betaHtml, {
     cookie,
     wake: { kind: "bearer", url: B_URL, secret: SECRET_B, chatId: "chat-b" },
@@ -496,7 +499,7 @@ test("two bots approve a wake method, route, inbox, and ack only their own wakes
   failA = true;
   hits.length = 0;
   assert.equal((await postSettled(runtime, signing, "thread-a", "run-failed")).status, 200);
-  assert.equal(hits.filter((hit) => hit.url === A_URL).length, 1);
+  assert.equal(hits.filter((hit) => hit.url === A_URL).length, POST_ATTEMPTS_PER_WAKE);
   assert.equal(hits.some((hit) => hit.url === B_URL), false);
   const failed = await toolCall(runtime, tokenA, "t3_wake_inbox", {});
   const failedItems = failed.result?.structuredContent?.items as Array<Record<string, unknown>>;
@@ -712,7 +715,10 @@ test("send budgets are counted per target and failures do not spend the success 
   for (let index = 0; index < FAILURE_SENDS_PER_HOUR; index += 1) {
     assert.equal((await postSettled(failed.runtime, failedSigning, "tc", `run-c-${index}`)).status, 200);
   }
-  assert.equal(failedHits.filter((hit) => hit.url === "https://c.example/hook").length, FAILURE_SENDS_PER_HOUR);
+  assert.equal(
+    failedHits.filter((hit) => hit.url === "https://c.example/hook").length,
+    FAILURE_SENDS_PER_HOUR * POST_ATTEMPTS_PER_WAKE,
+  );
   assert.equal(failed.runtime.store.countSendsSince("bot-c", 0), 0);
   assert.equal(failed.runtime.store.countFailuresSince("bot-c", 0), FAILURE_SENDS_PER_HOUR);
   const before = failedHits.length;
@@ -778,8 +784,8 @@ test("setup page speaks in bots and keeps the legacy control snippets", () => {
   assert.match(html, /机器人/);
   assert.match(html, /Add a wake method manually/);
   assert.match(html, /手动添加唤醒方式/);
-  assert.match(html, /id: "environment-id"/);
-  assert.match(html, /id: "bot-mcp-url"/);
+  assert.match(html, /copyControl\("environment-id"/);
+  assert.match(html, /copyControl\("bot-mcp-url"/);
   assert.match(html, /\/setup\/api\/bots\/delete/);
   assert.match(html, /id: "oauth-clients"/);
   assert.match(html, /state\.oauthClients/);
