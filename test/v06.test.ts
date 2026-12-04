@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import type { OAuthClientMetadata } from "@modelcontextprotocol/client";
 
+import { derivePurposeKey } from "../src/cf/auth-crypto.ts";
 import type { CfConfig } from "../src/cf/config.ts";
 import type { CfDurableObjectNamespace, CfEnv, CfSqlCursor, CfSqlStorage, SqlValue } from "../src/cf/cf-types.ts";
 import worker, { WakeBridgeDO } from "../src/cf/index.ts";
@@ -227,7 +228,7 @@ async function login(runtime: WakeBridgeRuntime, url = "https://wake.example.inv
   assert.equal(raw.includes(ADMIN), false);
   assert.equal(
     await verifySignedLinkToken({
-      secret: ADMIN,
+      secret: await derivePurposeKey(ADMIN, SETUP_SESSION_PURPOSE),
       token: cookieToken(pair),
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
@@ -465,7 +466,7 @@ test("setup login is fail-closed and the session cookie authorizes state", async
   assert.equal(fresh.store.getMeta("setup:public_base_url"), PUBLIC_BASE);
   assert.equal(
     await verifySignedLinkToken({
-      secret: sessionKey,
+      secret: await derivePurposeKey(sessionKey, SETUP_SESSION_PURPOSE),
       token: cookieToken(bootstrapPair),
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
@@ -496,7 +497,7 @@ test("setup login is fail-closed and the session cookie authorizes state", async
   const loginPair = cookiePair(signedIn);
   assert.equal(
     await verifySignedLinkToken({
-      secret: sessionKey,
+      secret: await derivePurposeKey(sessionKey, SETUP_SESSION_PURPOSE),
       token: cookieToken(loginPair),
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
@@ -546,7 +547,7 @@ test("setup login is fail-closed and the session cookie authorizes state", async
   assert.equal(adminLogin.status, 200);
   assert.equal(
     await verifySignedLinkToken({
-      secret: ADMIN,
+      secret: await derivePurposeKey(ADMIN, SETUP_SESSION_PURPOSE),
       token: cookieToken(cookiePair(adminLogin)),
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
@@ -811,7 +812,11 @@ test("step 1 saves the T3 URL and the callback still says Signed in", async () =
   );
   assert.equal(bearer.status, 302);
   const nowSec = Math.floor(NOW / 1000);
-  const link = await signedLinkToken({ secret: ADMIN, purpose: REAUTH_LINK_PURPOSE, expSec: nowSec + 900 });
+  const link = await signedLinkToken({
+    secret: await derivePurposeKey(ADMIN, REAUTH_LINK_PURPOSE),
+    purpose: REAUTH_LINK_PURPOSE,
+    expSec: nowSec + 900,
+  });
   const linked = await runtime.fetch(
     new Request(`${PUBLIC_BASE}/oauth/start?token=${encodeURIComponent(link)}`, {
       headers: { authorization: "Bearer wrong-token", accept: "application/json" },

@@ -228,7 +228,7 @@ function jsonResponse(body: unknown, headers: Record<string, string> = {}): Resp
   });
 }
 
-test("parseCfConfig proxy defaults, secret fallback, deny list, and redaction", () => {
+test("parseCfConfig proxy defaults, no admin fallback, deny list, and redaction", () => {
   const defaults = parseCfConfig({} as unknown as CfEnv);
   assert.equal(defaults.enableMcpProxy, false);
   assert.deepEqual(defaults.mcpProxyDenyTools, []);
@@ -236,7 +236,11 @@ test("parseCfConfig proxy defaults, secret fallback, deny list, and redaction", 
 
   const disabled = parseCfConfig({ ENABLE_MCP_PROXY: "false", ADMIN_SECRET: ADMIN } as unknown as CfEnv);
   assert.equal(disabled.enableMcpProxy, false);
-  assert.equal(disabled.mcpProxySecret, ADMIN);
+  assert.equal(disabled.mcpProxySecret, "");
+
+  const enabledWithoutStatic = parseCfConfig({ ENABLE_MCP_PROXY: "true", ADMIN_SECRET: ADMIN } as unknown as CfEnv);
+  assert.equal(enabledWithoutStatic.enableMcpProxy, true);
+  assert.equal(enabledWithoutStatic.mcpProxySecret, "");
 
   const enabled = parseCfConfig({
     ENABLE_MCP_PROXY: "true",

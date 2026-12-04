@@ -129,6 +129,12 @@ export class SqlOAuthClientProvider implements OAuthClientProvider {
     return typeof value === "string" && value.length > 0 ? value : undefined;
   }
 
+  clearOAuthState(): void {
+    this.data = this.load();
+    delete this.data.oauthState;
+    this.persist();
+  }
+
   saveDiscoveryState(state: OAuthDiscoveryState): void {
     this.data = this.load();
     this.data.discoveryState = state;

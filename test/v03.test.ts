@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
 
+import { derivePurposeKey } from "../src/cf/auth-crypto.ts";
 import type { CfConfig } from "../src/cf/config.ts";
 import { parseCfConfig } from "../src/cf/config.ts";
 import type { CfDurableObjectNamespace, CfEnv, CfSqlCursor, CfSqlStorage, SqlValue } from "../src/cf/cf-types.ts";
@@ -880,7 +881,7 @@ test("reauth records status and posts one signed oauth link without secrets", as
   assert.equal(reauthUrl.startsWith(`${PUBLIC_BASE}/oauth/start?token=`), true);
   assert.equal(
     await verifySignedLinkToken({
-      secret: ADMIN,
+      secret: await derivePurposeKey(ADMIN, REAUTH_LINK_PURPOSE),
       token,
       purpose: REAUTH_LINK_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
@@ -923,10 +924,11 @@ test("oauth start accepts a bearer or signed token and callback finishes auth", 
     log: { log: () => undefined },
   });
   const nowSec = Math.floor(NOW / 1000);
-  const token = await signedLinkToken({ secret: ADMIN, purpose: REAUTH_LINK_PURPOSE, expSec: nowSec + 900 });
+  const reauthKey = await derivePurposeKey(ADMIN, REAUTH_LINK_PURPOSE);
+  const token = await signedLinkToken({ secret: reauthKey, purpose: REAUTH_LINK_PURPOSE, expSec: nowSec + 900 });
   const denied = await runtime.fetch(new Request(`${PUBLIC_BASE}/oauth/start`));
   assert.equal(denied.status, 401);
-  const expired = await signedLinkToken({ secret: ADMIN, purpose: REAUTH_LINK_PURPOSE, expSec: nowSec - 1 });
+  const expired = await signedLinkToken({ secret: reauthKey, purpose: REAUTH_LINK_PURPOSE, expSec: nowSec - 1 });
   assert.equal((await runtime.fetch(new Request(`${PUBLIC_BASE}/oauth/start?token=${expired}`))).status, 401);
   const [payload, signature] = token.split(".");
   assert.ok(payload && signature);

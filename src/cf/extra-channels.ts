@@ -24,6 +24,7 @@ export type ExtraChannel = {
   fanOut: boolean;
   projectIds?: string[];
   titlePrefixes?: string[];
+  ownerClientId: string | null;
 };
 
 export type ExtraChannelView = {
@@ -37,6 +38,14 @@ export type ExtraChannelView = {
   mcpPath: string;
   projectIds: string[];
   titlePrefixes: string[];
+  webhookHost: string;
+  ownerClientId: string | null;
+};
+
+export type PrepareExtraChannelOptions = {
+  allowPendingSecret?: boolean;
+  ownerClientId?: string | null;
+  restrictOwner?: boolean;
 };
 
 export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
@@ -51,6 +60,8 @@ export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
     mcpPath: `/mcp/${encodeURIComponent(channel.name)}`,
     projectIds: channel.projectIds ? [...channel.projectIds] : [],
     titlePrefixes: channel.titlePrefixes ? [...channel.titlePrefixes] : [],
+    webhookHost: webhookHost(channel.url),
+    ownerClientId: channel.ownerClientId ?? null,
   };
 }
 
@@ -78,12 +89,16 @@ export function prepareExtraChannel(
   body: Record<string, unknown>,
   existing: readonly ExtraChannel[],
   newId: string,
-  options?: { allowPendingSecret?: boolean },
+  options?: PrepareExtraChannelOptions,
 ): { ok: true; channels: ExtraChannel[]; channel: ExtraChannel } | { ok: false; error: string } {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   if (!EXTRA_CHANNEL_NAME.test(name)) return { ok: false, error: "invalid name" };
-  if (body.kind !== undefined && !isReceiverKind(body.kind)) return { ok: false, error: "invalid kind" };
   const previous = existing.find((channel) => channel.name === name);
+  const callerOwner = ownerId(options?.ownerClientId);
+  if (options?.restrictOwner === true && previous && (previous.ownerClientId ?? null) !== callerOwner) {
+    return { ok: false, error: "channel owned by another client" };
+  }
+  if (body.kind !== undefined && !isReceiverKind(body.kind)) return { ok: false, error: "invalid kind" };
   const kind = body.kind === undefined ? previous?.kind : body.kind;
   if (!isReceiverKind(kind)) return { ok: false, error: "invalid kind" };
   if (body.fanOut !== undefined && typeof body.fanOut !== "boolean") {
@@ -120,6 +135,7 @@ export function prepareExtraChannel(
     ...(normalized.chatId ? { chatId: normalized.chatId } : {}),
     ...(projectIds.values ? { projectIds: projectIds.values } : {}),
     ...(titlePrefixes.values ? { titlePrefixes: titlePrefixes.values } : {}),
+    ownerClientId: previous ? (previous.ownerClientId ?? null) : options?.restrictOwner === true ? callerOwner : null,
   };
   const channels = previous
     ? existing.map((item) => (item.name === name ? channel : item))
@@ -203,11 +219,28 @@ function asExtraChannel(value: unknown): ExtraChannel | undefined {
     url: record.url,
     secret: record.secret,
     fanOut: record.fanOut,
+    ownerClientId: ownerId(record.ownerClientId),
   };
   if (typeof record.chatId === "string" && record.chatId.length > 0) channel.chatId = record.chatId;
   if (projectIds) channel.projectIds = projectIds;
   if (titlePrefixes) channel.titlePrefixes = titlePrefixes;
   return channel;
+}
+
+function ownerId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return null;
+  return trimmed;
+}
+
+function webhookHost(url: string): string {
+  if (url.trim().length === 0) return "";
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
 }
 
 type RoutingKey = "projectIds" | "titlePrefixes";
@@ -300,6 +333,7 @@ function normalizeFields(
   const prevUrl = sameKind && previous ? previous.url : "";
   const prevSecret = sameKind && previous ? previous.secret : "";
   const prevChat = sameKind && previous ? (previous.chatId ?? "") : "";
+  const kindChanged = previous !== undefined && previous.kind !== kind;
   if (kind === "telegram") {
     let secret = prevSecret;
     if (secretField.present) {
@@ -313,10 +347,14 @@ function normalizeFields(
       if (trimmed.length === 0) return { ok: false, error: "chatId is required" };
       chatId = trimmed;
     }
-    if (secret.length === 0 && !allowPendingSecret) {
+    const chatChanged = previous !== undefined && chatId !== (previous.chatId ?? "");
+    if ((kindChanged || chatChanged) && !secretField.present) secret = "";
+    if (chatId.length === 0) return { ok: false, error: "chatId is required" };
+    if (secret.length === 0) {
+      const bindingChanged = previous !== undefined && (kindChanged || chatChanged);
+      if (allowPendingSecret || bindingChanged) return { ok: true, url: "", secret, chatId };
       return { ok: false, error: "webhookSecret must be a non-empty string" };
     }
-    if (chatId.length === 0) return { ok: false, error: "chatId is required" };
     return { ok: true, url: "", secret, chatId };
   }
   let url = prevUrl;
@@ -340,8 +378,11 @@ function normalizeFields(
     }
     secret = normalized;
   }
+  const urlChanged = previous !== undefined && url !== previous.url;
+  if ((kindChanged || urlChanged) && !secretField.present) secret = "";
   const channel: ChannelConfig = { kind, url, secret };
-  if (allowPendingSecret && kind === "bearer" && secret.length === 0) {
+  const bindingChanged = previous !== undefined && (kindChanged || urlChanged);
+  if (kind === "bearer" && secret.length === 0 && (allowPendingSecret || bindingChanged)) {
     if (isHttpsNoUserinfo(url)) return { ok: true, url, secret };
     return { ok: false, error: "webhookUrl must be https" };
   }

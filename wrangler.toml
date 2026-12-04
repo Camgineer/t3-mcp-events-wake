@@ -31,9 +31,12 @@ crons = ["*/25 * * * *"]
 #   wrangler secret put ADMIN_SECRET
 #   wrangler secret put GROK_BOT_WEBHOOK_SECRET
 #   wrangler secret put WEBHOOK_SECRET
-# Optional Bearer token for /mcp and /mcp/:target. Falls back to ADMIN_SECRET
-# when unset:
+# Optional Bearer token for /mcp and /mcp/:target. When ENABLE_MCP_PROXY is on
+# and this secret is unset, only MCP OAuth can call /mcp. ADMIN_SECRET is never
+# accepted on those routes.
 #   wrangler secret put MCP_PROXY_SECRET
+# Optional claim code for the first /setup password. Leave it unset for zero-prompt Deploy.
+#   wrangler secret put SETUP_CLAIM_CODE
 # Named target secrets belong in their own secret bindings, referenced by
 # WEBHOOK_TARGETS secretEnv, not inlined here.
 

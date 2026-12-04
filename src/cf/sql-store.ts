@@ -4,12 +4,16 @@ import { readActivity } from "../registration-state.ts";
 import type { CfSqlCursor, CfSqlStorage, SqlValue } from "./cf-types.ts";
 import { isReceiverKind, type ReceiverKind } from "./channels.ts";
 import { EXTRA_CHANNELS_META, parseExtraChannels, type ExtraChannel } from "./extra-channels.ts";
-import type {
-  McpOAuthStore,
-  OAuthAuthCodeRecord,
-  OAuthClientRecord,
-  OAuthRefreshRecord,
-  OAuthTokenRecord,
+import {
+  MCP_OAUTH_REGISTER_LIMIT,
+  MCP_OAUTH_REGISTER_WINDOW_MS,
+  type McpOAuthStore,
+  type OAuthAuthCodeRecord,
+  type OAuthClientRecord,
+  type OAuthRefreshRecord,
+  type OAuthSpentRecord,
+  type OAuthTokenRecord,
+  type RegistrationSlot,
 } from "./mcp-oauth-server.ts";
 
 type Row = Record<string, unknown>;
@@ -93,6 +97,8 @@ const SETUP_MCP_PROXY_SECRET = "setup:mcp_proxy_secret";
 const SETUP_MCP_PROXY_DENY_TOOLS = "setup:mcp_proxy_deny_tools";
 const SETUP_PASSWORD_HASH = "setup:password_hash";
 const SETUP_SESSION_KEY = "setup:session_key";
+const SETUP_PASSWORD_CREATED_AT = "setup:password_created_at";
+const SETUP_SESSION_EPOCH = "setup:session_epoch";
 const SETUP_LOGIN_FAILURES = "setup:login_failures";
 const SETUP_LOGIN_LOCKED_UNTIL = "setup:login_locked_until";
 const SETUP_MUTED = "setup:muted";
@@ -259,6 +265,8 @@ export class SqlStore implements McpOAuthStore {
     this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
     this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
+    this.ensureColumn("mcp_oauth_tokens", "family_id", "ALTER TABLE mcp_oauth_tokens ADD COLUMN family_id TEXT");
+    this.ensureColumn("mcp_oauth_refreshes", "family_id", "ALTER TABLE mcp_oauth_refreshes ADD COLUMN family_id TEXT");
   }
 
   private ensureSchema(): void {
@@ -306,6 +314,20 @@ export class SqlStore implements McpOAuthStore {
         scope TEXT NOT NULL,
         resource TEXT,
         expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_spent (
+        token_hash TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        family_id TEXT
+      )`,
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_register_hits (
+        id INTEGER PRIMARY KEY,
         created_at INTEGER NOT NULL
       )`,
     );
@@ -901,14 +923,30 @@ export class SqlStore implements McpOAuthStore {
     return this.getMeta(SETUP_SESSION_KEY);
   }
 
-  claimSetupPassword(passwordHash: string, sessionKey: string): boolean {
+  claimSetupPassword(passwordHash: string, sessionKey: string, createdAt = new Date().toISOString()): boolean {
     return this.transaction(() => {
       const existing = this.getMeta(SETUP_PASSWORD_HASH);
       if (existing !== null && existing.length > 0) return false;
       this.setMeta(SETUP_PASSWORD_HASH, passwordHash);
       this.setMeta(SETUP_SESSION_KEY, sessionKey);
+      this.setMeta(SETUP_PASSWORD_CREATED_AT, createdAt);
       return true;
     });
+  }
+
+  getPasswordCreatedAt(): string | null {
+    const value = this.getMeta(SETUP_PASSWORD_CREATED_AT);
+    return value !== null && value.length > 0 ? value : null;
+  }
+
+  getSessionEpoch(): number {
+    return metaNonNegativeInt(this.getMeta(SETUP_SESSION_EPOCH));
+  }
+
+  bumpSessionEpoch(): number {
+    const next = this.getSessionEpoch() + 1;
+    this.setMeta(SETUP_SESSION_EPOCH, String(next));
+    return next;
   }
 
   loginLock(): { failures: number; lockedUntil: number } {
@@ -940,9 +978,46 @@ export class SqlStore implements McpOAuthStore {
     this.deleteMeta([SETUP_LOGIN_FAILURES, SETUP_LOGIN_LOCKED_UNTIL]);
   }
 
-  replaceSetupPassword(passwordHash: string, sessionKey: string): void {
+  // Reserve a failure slot before any slow password check. Already-locked callers do not increment.
+  reserveLoginAttempt(nowMs: number): { status: "reserved" | "locked"; failures: number; retryAfterSec: number } {
+    return this.transaction(() => {
+      const lockedUntil = metaNonNegativeInt(this.getMeta(SETUP_LOGIN_LOCKED_UNTIL));
+      const failures = metaNonNegativeInt(this.getMeta(SETUP_LOGIN_FAILURES));
+      if (nowMs < lockedUntil) {
+        return {
+          status: "locked",
+          failures,
+          retryAfterSec: Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)),
+        };
+      }
+      const next = failures + 1;
+      this.setMeta(SETUP_LOGIN_FAILURES, String(next));
+      const retryAfterSec = setupLoginLockoutSeconds(next);
+      if (retryAfterSec > 0) {
+        const until = Math.trunc(nowMs) + retryAfterSec * 1000;
+        this.setMeta(SETUP_LOGIN_LOCKED_UNTIL, String(until));
+      }
+      return { status: "reserved", failures: next, retryAfterSec };
+    });
+  }
+
+  refundLoginAttempt(): void {
+    this.transaction(() => {
+      const failures = metaNonNegativeInt(this.getMeta(SETUP_LOGIN_FAILURES));
+      if (failures <= 1) {
+        this.deleteMeta([SETUP_LOGIN_FAILURES, SETUP_LOGIN_LOCKED_UNTIL]);
+        return;
+      }
+      const next = failures - 1;
+      this.setMeta(SETUP_LOGIN_FAILURES, String(next));
+      if (setupLoginLockoutSeconds(next) === 0) this.deleteMeta([SETUP_LOGIN_LOCKED_UNTIL]);
+    });
+  }
+
+  replaceSetupPassword(passwordHash: string, sessionKey: string, createdAt = new Date().toISOString()): void {
     this.setMeta(SETUP_PASSWORD_HASH, passwordHash);
     this.setMeta(SETUP_SESSION_KEY, sessionKey);
+    this.setMeta(SETUP_PASSWORD_CREATED_AT, createdAt);
   }
 
   isMuted(): boolean {
@@ -1054,8 +1129,8 @@ export class SqlStore implements McpOAuthStore {
   saveMcpOAuthToken(record: OAuthTokenRecord): void {
     this.run(
       `INSERT INTO mcp_oauth_tokens (
-         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at, family_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(token_id) DO UPDATE SET
          token_hash = excluded.token_hash,
          client_id = excluded.client_id,
@@ -1064,7 +1139,8 @@ export class SqlStore implements McpOAuthStore {
          resource = excluded.resource,
          expires_at = excluded.expires_at,
          created_at = excluded.created_at,
-         last_used_at = excluded.last_used_at`,
+         last_used_at = excluded.last_used_at,
+         family_id = excluded.family_id`,
       record.tokenId,
       record.tokenHash,
       record.clientId,
@@ -1074,12 +1150,13 @@ export class SqlStore implements McpOAuthStore {
       record.expiresAt,
       record.createdAt,
       record.lastUsedAt,
+      record.familyId ?? null,
     );
   }
 
   getMcpOAuthTokenByHash(tokenHash: string): OAuthTokenRecord | undefined {
     const row = this.query(
-      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
+      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at, family_id
        FROM mcp_oauth_tokens WHERE token_hash = ?`,
       tokenHash,
     )[0];
@@ -1092,7 +1169,7 @@ export class SqlStore implements McpOAuthStore {
 
   listMcpOAuthTokens(): OAuthTokenRecord[] {
     return this.query(
-      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
+      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at, family_id
        FROM mcp_oauth_tokens ORDER BY created_at ASC, token_id ASC`,
     ).map((row) => this.oauthTokenFromRow(row));
   }
@@ -1112,8 +1189,8 @@ export class SqlStore implements McpOAuthStore {
   saveMcpOAuthRefresh(record: OAuthRefreshRecord): void {
     this.run(
       `INSERT INTO mcp_oauth_refreshes (
-         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, family_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(token_id) DO UPDATE SET
          token_hash = excluded.token_hash,
          client_id = excluded.client_id,
@@ -1121,7 +1198,8 @@ export class SqlStore implements McpOAuthStore {
          scope = excluded.scope,
          resource = excluded.resource,
          expires_at = excluded.expires_at,
-         created_at = excluded.created_at`,
+         created_at = excluded.created_at,
+         family_id = excluded.family_id`,
       record.tokenId,
       record.tokenHash,
       record.clientId,
@@ -1130,13 +1208,14 @@ export class SqlStore implements McpOAuthStore {
       record.resource,
       record.expiresAt,
       record.createdAt,
+      record.familyId ?? null,
     );
   }
 
   consumeMcpOAuthRefresh(tokenHash: string, nowMs: number): OAuthRefreshRecord | undefined {
     return this.transaction(() => {
       const row = this.query(
-        `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at
+        `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, family_id
          FROM mcp_oauth_refreshes WHERE token_hash = ?`,
         tokenHash,
       )[0];
@@ -1154,6 +1233,76 @@ export class SqlStore implements McpOAuthStore {
 
   revokeMcpOAuthRefreshesByClient(clientId: string): number {
     return this.run("DELETE FROM mcp_oauth_refreshes WHERE client_id = ?", clientId);
+  }
+
+  listMcpOAuthRefreshes(): OAuthRefreshRecord[] {
+    return this.query(
+      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, family_id
+       FROM mcp_oauth_refreshes ORDER BY created_at ASC, token_id ASC`,
+    ).map((row) => this.oauthRefreshFromRow(row));
+  }
+
+  noteMcpOAuthSpent(record: OAuthSpentRecord): void {
+    this.run(
+      `INSERT INTO mcp_oauth_spent (token_hash, kind, client_id, family_id)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(token_hash) DO UPDATE SET
+         kind = excluded.kind,
+         client_id = excluded.client_id,
+         family_id = excluded.family_id`,
+      record.tokenHash,
+      record.kind,
+      record.clientId,
+      record.familyId,
+    );
+  }
+
+  findMcpOAuthSpent(tokenHash: string): OAuthSpentRecord | undefined {
+    const row = this.query(
+      "SELECT token_hash, kind, client_id, family_id FROM mcp_oauth_spent WHERE token_hash = ?",
+      tokenHash,
+    )[0];
+    if (!row) return undefined;
+    const kind = text(row, "kind");
+    if (kind !== "code" && kind !== "refresh") return undefined;
+    return {
+      tokenHash: text(row, "token_hash") ?? tokenHash,
+      kind,
+      clientId: text(row, "client_id") ?? "",
+      familyId: text(row, "family_id"),
+    };
+  }
+
+  revokeMcpOAuthFamily(clientId: string, familyId: string): void {
+    this.transaction(() => {
+      this.run("DELETE FROM mcp_oauth_tokens WHERE client_id = ? AND family_id = ?", clientId, familyId);
+      this.run("DELETE FROM mcp_oauth_refreshes WHERE client_id = ? AND family_id = ?", clientId, familyId);
+    });
+  }
+
+  revokeAllMcpOAuthGrants(): void {
+    this.transaction(() => {
+      this.run("DELETE FROM mcp_oauth_tokens");
+      this.run("DELETE FROM mcp_oauth_refreshes");
+      this.run("DELETE FROM mcp_oauth_codes");
+      this.run("DELETE FROM mcp_oauth_spent");
+    });
+  }
+
+  consumeRegistrationSlot(nowMs: number): RegistrationSlot {
+    return this.transaction(() => {
+      const windowStart = nowMs - MCP_OAUTH_REGISTER_WINDOW_MS;
+      this.run("DELETE FROM mcp_oauth_register_hits WHERE created_at < ?", windowStart);
+      const row = this.query("SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM mcp_oauth_register_hits")[0];
+      const count = row ? numberValue(row, "n") : 0;
+      if (count >= MCP_OAUTH_REGISTER_LIMIT) {
+        const oldest = row ? numberValue(row, "oldest") : nowMs;
+        const retryAfterSec = Math.max(1, Math.ceil((oldest + MCP_OAUTH_REGISTER_WINDOW_MS - nowMs) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      this.run("INSERT INTO mcp_oauth_register_hits (created_at) VALUES (?)", nowMs);
+      return { allowed: true };
+    });
   }
 
   pruneExpiredMcpOAuth(nowMs: number): void {
@@ -1198,6 +1347,7 @@ export class SqlStore implements McpOAuthStore {
       expiresAt: numberValue(row, "expires_at"),
       createdAt: numberValue(row, "created_at"),
       lastUsedAt: numberValue(row, "last_used_at"),
+      familyId: text(row, "family_id"),
     };
   }
 
@@ -1211,6 +1361,7 @@ export class SqlStore implements McpOAuthStore {
       resource: text(row, "resource"),
       expiresAt: numberValue(row, "expires_at"),
       createdAt: numberValue(row, "created_at"),
+      familyId: text(row, "family_id"),
     };
   }
 }

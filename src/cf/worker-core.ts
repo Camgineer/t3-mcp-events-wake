@@ -62,6 +62,7 @@ import {
 } from "./channels.ts";
 import {
   clearSetupCookie,
+  derivePurposeKey,
   hashPassword,
   isHttpsNoUserinfo,
   parseCookie,
@@ -69,7 +70,9 @@ import {
   secretEqual,
   SETUP_COOKIE_NAME,
   setupCookie,
+  signSetupSession,
   verifyPassword,
+  verifySetupSession,
 } from "./auth-crypto.ts";
 import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
@@ -91,6 +94,7 @@ import {
   handleMcpProxy,
   WAKE_BIND_THREAD_TOOL,
   WAKE_REGISTER_CHANNEL_TOOL,
+  type McpProxyCaller,
   type McpProxyRegistration,
   type SyntheticToolOutcome,
 } from "./mcp-proxy.ts";
@@ -456,42 +460,50 @@ export class WakeBridgeRuntime {
     return key ?? "";
   }
 
-  private setupSessionKey(): string | undefined {
-    const key = this.store.getSetupSessionKey();
-    return key && key.length > 0 ? key : undefined;
+  private setupCsrfSecret(): string {
+    return this.sessionSigningSecret();
   }
 
-  private setupCsrfSecret(): string {
-    return this.setupSessionKey() ?? this.live().adminSecret;
+  private async setupSessionKeyMaterial(): Promise<string> {
+    return derivePurposeKey(this.sessionSigningSecret(), SETUP_SESSION_PURPOSE);
+  }
+
+  private async reauthKeyMaterial(): Promise<string> {
+    return derivePurposeKey(this.sessionSigningSecret(), REAUTH_LINK_PURPOSE);
+  }
+
+  private async issueSetupCookie(epoch: number): Promise<string | undefined> {
+    const secret = await this.setupSessionKeyMaterial();
+    if (secret.length === 0) return undefined;
+    const token = await signSetupSession({
+      secret,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+      epoch,
+    });
+    return setupCookie(token, SETUP_SESSION_TTL_SEC);
   }
 
   private async verifySetupPasswordForOAuth(password: string, url: URL): Promise<SetupPasswordResult> {
     const nowMs = this.clock.now();
-    const { lockedUntil } = this.store.loginLock();
-    if (nowMs < lockedUntil) {
-      return { ok: false, lockedRetryAfterSec: Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)) };
-    }
     const admin = this.live().adminSecret;
-    let accepted = admin.length > 0 && password.length > 0 && (await secretEqual(password, admin));
+    if (admin.length > 0 && (await secretEqual(password, admin))) return this.finishCredentialSession(url);
+    const reservation = this.store.reserveLoginAttempt(nowMs);
+    if (reservation.status === "locked") return { ok: false, lockedRetryAfterSec: reservation.retryAfterSec };
+    const hash = this.store.getSetupPasswordHash();
+    const accepted = Boolean(hash && hash.length > 0 && password.length > 0 && (await verifyPassword(password, hash)));
     if (!accepted) {
-      const hash = this.store.getSetupPasswordHash();
-      if (hash && hash.length > 0 && password.length > 0) accepted = await verifyPassword(password, hash);
-    }
-    if (!accepted) {
-      const failure = this.store.recordLoginFailure(nowMs);
-      if (failure.retryAfterSec > 0) return { ok: false, lockedRetryAfterSec: failure.retryAfterSec };
+      if (reservation.retryAfterSec > 0) return { ok: false, lockedRetryAfterSec: reservation.retryAfterSec };
       return { ok: false };
     }
-    const signing = this.sessionSigningSecret();
-    if (signing.length === 0) return { ok: false };
+    return this.finishCredentialSession(url);
+  }
+
+  private async finishCredentialSession(url: URL): Promise<SetupPasswordResult> {
+    const cookie = await this.issueSetupCookie(this.store.getSessionEpoch());
+    if (!cookie) return { ok: false };
     this.store.clearLoginLock();
     this.notePublicBase(url);
-    const token = await signedLinkToken({
-      secret: signing,
-      purpose: SETUP_SESSION_PURPOSE,
-      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
-    });
-    return { ok: true, setCookie: setupCookie(token, SETUP_SESSION_TTL_SEC) };
+    return { ok: true, setCookie: cookie };
   }
 
   hasBootstrapPassword(): boolean {
@@ -829,16 +841,30 @@ export class WakeBridgeRuntime {
   }
 
   private async guardAdmin(request: Request): Promise<Response | undefined> {
-    if (!(await this.requireAdmin(request))) return json({ error: "unauthorized" }, 401);
-    this.notePublicBase(new URL(request.url));
-    return undefined;
+    const auth = await this.adminAccess(request);
+    if (auth === "ok") {
+      this.notePublicBase(new URL(request.url));
+      return undefined;
+    }
+    if (typeof auth === "object") {
+      return json({ error: "unauthorized" }, 429, { "retry-after": String(auth.retryAfterSec) });
+    }
+    return json({ error: "unauthorized" }, 401);
   }
 
-  private async requireAdmin(request: Request): Promise<boolean> {
-    if (this.live().adminSecret.length === 0) return false;
+  private async adminAccess(request: Request): Promise<"ok" | "unauthorized" | { retryAfterSec: number }> {
+    if (this.live().adminSecret.length === 0) return "unauthorized";
     const token = bearerToken(request);
-    if (!token) return false;
-    return secretEqual(token, this.live().adminSecret);
+    if (!token) return "unauthorized";
+    if (await secretEqual(token, this.live().adminSecret)) {
+      this.store.clearLoginLock();
+      return "ok";
+    }
+    const reservation = this.store.reserveLoginAttempt(this.clock.now());
+    if (reservation.status === "locked" || reservation.retryAfterSec > 0) {
+      return { retryAfterSec: reservation.retryAfterSec };
+    }
+    return "unauthorized";
   }
 
   private async webhook(request: Request): Promise<Response> {
@@ -1049,9 +1075,13 @@ export class WakeBridgeRuntime {
       upstreamAccessToken: typeof accessToken === "string" && accessToken.length > 0 ? accessToken : undefined,
       onUpstreamReauth: (status) => this.noteReauth(status),
       onAutoRegister: (registration) => this.autoRegisterFromProxy(registration),
-      onSyntheticTool: (name, args) => this.syntheticMcpTool(name, args),
+      onSyntheticTool: (name, args, caller) => this.syntheticMcpTool(name, args, caller),
       extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
-      verifyOAuthToken: async (token) => (await verifyMcpOAuthAccessToken(token, this.store, this.clock.now())).valid,
+      verifyOAuthToken: async (token) => {
+        const check = await verifyMcpOAuthAccessToken(token, this.store, this.clock.now());
+        if (!check.valid) return { valid: false };
+        return { valid: true, clientId: check.clientId, resource: check.resource };
+      },
       wwwAuthenticate: buildMcpWwwAuthenticate(this.live().publicBaseUrl || url.origin, url.pathname),
       ...(waitUntil ? { waitUntil } : {}),
       log: (line) => this.logLine(line),
@@ -1103,13 +1133,20 @@ export class WakeBridgeRuntime {
     }
   }
 
-  private async syntheticMcpTool(name: string, args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
-    if (name === WAKE_REGISTER_CHANNEL_TOOL) return this.registerChannelFromProxy(args);
-    if (name === WAKE_BIND_THREAD_TOOL) return this.bindThreadFromProxy(args);
+  private async syntheticMcpTool(
+    name: string,
+    args: Record<string, unknown>,
+    caller: McpProxyCaller,
+  ): Promise<SyntheticToolOutcome> {
+    if (name === WAKE_REGISTER_CHANNEL_TOOL) return this.registerChannelFromProxy(args, caller);
+    if (name === WAKE_BIND_THREAD_TOOL) return this.bindThreadFromProxy(args, caller);
     return { isError: true, payload: { ok: false, error: "unknown tool" } };
   }
 
-  private async registerChannelFromProxy(args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
+  private async registerChannelFromProxy(
+    args: Record<string, unknown>,
+    caller: McpProxyCaller,
+  ): Promise<SyntheticToolOutcome> {
     if (Object.prototype.hasOwnProperty.call(args, "fanOut") && typeof args.fanOut !== "boolean") {
       return { isError: true, payload: { ok: false, error: "fanOut must be a boolean" } };
     }
@@ -1128,6 +1165,8 @@ export class WakeBridgeRuntime {
     if (Object.prototype.hasOwnProperty.call(args, "titlePrefixes")) body.titlePrefixes = args.titlePrefixes;
     const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16), {
       allowPendingSecret: true,
+      restrictOwner: caller.kind === "oauth",
+      ownerClientId: caller.kind === "oauth" ? caller.clientId : null,
     });
     if (!prepared.ok) return { isError: true, payload: { ok: false, error: prepared.error } };
     this.store.setExtraChannels(prepared.channels);
@@ -1152,7 +1191,10 @@ export class WakeBridgeRuntime {
     return { isError: false, payload };
   }
 
-  private async bindThreadFromProxy(args: Record<string, unknown>): Promise<SyntheticToolOutcome> {
+  private async bindThreadFromProxy(
+    args: Record<string, unknown>,
+    caller: McpProxyCaller,
+  ): Promise<SyntheticToolOutcome> {
     if (typeof args.threadId !== "string" || args.threadId.trim().length === 0) {
       return { isError: true, payload: { ok: false, error: "threadId is required" } };
     }
@@ -1162,6 +1204,12 @@ export class WakeBridgeRuntime {
     const threadId = args.threadId.trim();
     const target = args.target.trim();
     if (!this.knownProxyWakeTarget(target)) return { isError: true, payload: { ok: false, error: "unknown target" } };
+    if (caller.kind === "oauth" && !Object.hasOwn(this.live().webhookTargets, target)) {
+      const extra = this.extraByName(target);
+      if (extra && (extra.ownerClientId ?? null) !== caller.clientId) {
+        return { isError: true, payload: { ok: false, error: "channel owned by another client" } };
+      }
+    }
     let environmentId = this.live().environmentId;
     if (Object.prototype.hasOwnProperty.call(args, "environmentId")) {
       if (typeof args.environmentId !== "string") {
@@ -1336,7 +1384,7 @@ export class WakeBridgeRuntime {
 
   private async authorizedStart(request: Request, url: URL): Promise<boolean> {
     if (await this.isSetupAuthorized(request)) return true;
-    const signing = this.sessionSigningSecret();
+    const signing = await this.reauthKeyMaterial();
     if (signing.length === 0) return false;
     const link = url.searchParams.get("token");
     if (!link) return false;
@@ -1392,6 +1440,7 @@ export class WakeBridgeRuntime {
     } catch {
       return html("The sign-in request was rejected.", 400);
     }
+    provider.clearOAuthState();
     this.store.clearAuthStatus();
     await this.syncTick();
     return new Response(
@@ -1706,7 +1755,7 @@ export class WakeBridgeRuntime {
     }
     if (!isChannelConfigured(this.defaultChannel())) return;
     let reauthUrl: string | undefined;
-    const signing = this.sessionSigningSecret();
+    const signing = await this.reauthKeyMaterial();
     if (this.live().publicBaseUrl.startsWith("https://") && signing.length > 0) {
       const token = await signedLinkToken({
         secret: signing,
@@ -1814,16 +1863,21 @@ export class WakeBridgeRuntime {
     const admin = this.live().adminSecret;
     const token = bearerToken(request);
     if (admin.length > 0 && token && (await secretEqual(token, admin))) return true;
-    const signing = this.sessionSigningSecret();
-    if (signing.length === 0) return false;
+    return (await this.sessionEpochFromCookie(request)) !== undefined;
+  }
+
+  private async sessionEpochFromCookie(request: Request): Promise<number | undefined> {
     const cookie = parseCookie(request.headers.get("cookie"), SETUP_COOKIE_NAME);
-    if (!cookie) return false;
-    return verifySignedLinkToken({
-      secret: signing,
+    if (!cookie) return undefined;
+    const secret = await this.setupSessionKeyMaterial();
+    if (secret.length === 0) return undefined;
+    const verified = await verifySetupSession({
+      secret,
       token: cookie,
-      purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(this.clock.now() / 1000),
     });
+    if (!verified.ok || verified.epoch !== this.store.getSessionEpoch()) return undefined;
+    return verified.epoch;
   }
 
   private rejectCsrf(request: Request, url: URL): Response | undefined {
@@ -1840,6 +1894,8 @@ export class WakeBridgeRuntime {
       renderSetupHtml({
         initialized: this.isSetupInitialized(),
         adminSecretConfigured: this.live().adminSecret.length > 0,
+        claimCodeRequired: (this.config.setupClaimCode ?? "").length > 0,
+        passwordCreatedAt: this.store.getPasswordCreatedAt() ?? "",
       }),
       {
         status: 200,
@@ -1879,7 +1935,7 @@ export class WakeBridgeRuntime {
     let response: Response;
     if (request.method === "POST" && path === "/setup/api/bootstrap") response = await this.setupBootstrap(request, url);
     else if (request.method === "POST" && path === "/setup/api/login") response = await this.setupLogin(request, url);
-    else if (request.method === "POST" && path === "/setup/api/logout") response = this.setupLogout();
+    else if (request.method === "POST" && path === "/setup/api/logout") response = await this.setupLogout(request);
     else if (request.method === "GET" && path === "/setup/api/state") response = await this.setupState(request, url);
     else if (request.method === "POST" && path === "/setup/api/t3") response = await this.setupT3(request, url);
     else if (request.method === "POST" && path === "/setup/api/webhook") response = await this.setupWebhook(request, url);
@@ -1912,16 +1968,19 @@ export class WakeBridgeRuntime {
     ) {
       return json({ error: "password must be at least 8 characters" }, 400);
     }
+    const claimCode = this.config.setupClaimCode ?? "";
+    if (claimCode.length > 0) {
+      const presented = typeof body.claimCode === "string" ? body.claimCode : "";
+      if (!(await secretEqual(presented, claimCode))) return json({ error: "invalid claim code" }, 401);
+    }
     const hash = await hashPassword(password);
     const sessionKey = randomHex(32);
-    if (!this.store.claimSetupPassword(hash, sessionKey)) return json({ error: "already initialized" }, 409);
+    const createdAt = new Date(this.clock.now()).toISOString();
+    if (!this.store.claimSetupPassword(hash, sessionKey, createdAt)) return json({ error: "already initialized" }, 409);
     this.notePublicBase(url);
-    const token = await signedLinkToken({
-      secret: sessionKey,
-      purpose: SETUP_SESSION_PURPOSE,
-      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
-    });
-    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+    const cookie = await this.issueSetupCookie(this.store.getSessionEpoch());
+    if (!cookie) return json({ error: "unauthorized" }, 401);
+    return json({ ok: true }, 200, { "set-cookie": cookie });
   }
 
   private loginLockedResponse(retryAfterSec: number): Response {
@@ -1935,39 +1994,33 @@ export class WakeBridgeRuntime {
 
   private async setupLogin(request: Request, url: URL): Promise<Response> {
     if (!this.isSetupInitialized()) return json({ error: "unauthorized" }, 401);
-    const nowMs = this.clock.now();
-    const { lockedUntil } = this.store.loginLock();
-    // Reject before PBKDF2 (and before the admin-secret compare) while the window is open.
-    if (nowMs < lockedUntil) {
-      return this.loginLockedResponse(Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)));
-    }
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const presented = typeof body.secret === "string" ? body.secret : "";
+    const nowMs = this.clock.now();
     const admin = this.live().adminSecret;
-    let accepted = admin.length > 0 && (await secretEqual(presented, admin));
+    if (admin.length > 0 && (await secretEqual(presented, admin))) return this.finishLogin(url);
+    const reservation = this.store.reserveLoginAttempt(nowMs);
+    if (reservation.status === "locked") return this.loginLockedResponse(reservation.retryAfterSec);
+    const hash = this.store.getSetupPasswordHash();
+    const accepted = Boolean(hash && hash.length > 0 && presented.length > 0 && (await verifyPassword(presented, hash)));
     if (!accepted) {
-      const hash = this.store.getSetupPasswordHash();
-      if (hash && hash.length > 0 && presented.length > 0) accepted = await verifyPassword(presented, hash);
-    }
-    if (!accepted) {
-      const failure = this.store.recordLoginFailure(nowMs);
-      if (failure.retryAfterSec > 0) return this.loginLockedResponse(failure.retryAfterSec);
+      if (reservation.retryAfterSec > 0) return this.loginLockedResponse(reservation.retryAfterSec);
       return json({ error: "unauthorized" }, 401);
     }
-    const signing = this.sessionSigningSecret();
-    if (signing.length === 0) return json({ error: "unauthorized" }, 401);
-    this.store.clearLoginLock();
-    this.notePublicBase(url);
-    const token = await signedLinkToken({
-      secret: signing,
-      purpose: SETUP_SESSION_PURPOSE,
-      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
-    });
-    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+    return this.finishLogin(url);
   }
 
-  private setupLogout(): Response {
+  private async finishLogin(url: URL): Promise<Response> {
+    const cookie = await this.issueSetupCookie(this.store.getSessionEpoch());
+    if (!cookie) return json({ error: "unauthorized" }, 401);
+    this.store.clearLoginLock();
+    this.notePublicBase(url);
+    return json({ ok: true }, 200, { "set-cookie": cookie });
+  }
+
+  private async setupLogout(request: Request): Promise<Response> {
+    if ((await this.sessionEpochFromCookie(request)) !== undefined) this.store.bumpSessionEpoch();
     return json({ ok: true }, 200, { "set-cookie": clearSetupCookie() });
   }
 
@@ -2285,27 +2338,49 @@ export class WakeBridgeRuntime {
     const body = await readJson(request);
     if (!body) return json({ error: "invalid json" }, 400);
     const currentSecret = typeof body.currentSecret === "string" ? body.currentSecret : "";
+    const nowMs = this.clock.now();
     const admin = this.live().adminSecret;
-    let accepted = admin.length > 0 && currentSecret.length > 0 && (await secretEqual(currentSecret, admin));
-    if (!accepted) {
+    const adminHit = admin.length > 0 && (await secretEqual(currentSecret, admin));
+    let reserved = false;
+    if (!adminHit) {
+      const reservation = this.store.reserveLoginAttempt(nowMs);
+      if (reservation.status === "locked") return this.loginLockedResponse(reservation.retryAfterSec);
+      reserved = true;
       const hash = this.store.getSetupPasswordHash();
-      if (hash && hash.length > 0 && currentSecret.length > 0) accepted = await verifyPassword(currentSecret, hash);
+      const accepted = Boolean(
+        hash && hash.length > 0 && currentSecret.length > 0 && (await verifyPassword(currentSecret, hash)),
+      );
+      if (!accepted) {
+        if (reservation.retryAfterSec > 0) return this.loginLockedResponse(reservation.retryAfterSec);
+        return json({ error: "unauthorized" }, 401);
+      }
     }
-    if (!accepted) return json({ error: "unauthorized" }, 401);
     const newPassword = body.newPassword;
     if (typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 256) {
+      if (reserved) this.store.refundLoginAttempt();
       return json({ error: "password must be 8 to 256 characters" }, 400);
     }
+    const rotatedSecret = this.rotateProxySecretForPasswordChange();
+    this.store.revokeAllMcpOAuthGrants();
     const passwordHash = await hashPassword(newPassword);
     const sessionKey = randomHex(32);
-    this.store.replaceSetupPassword(passwordHash, sessionKey);
+    const createdAt = new Date(this.clock.now()).toISOString();
+    this.store.replaceSetupPassword(passwordHash, sessionKey, createdAt);
     this.store.clearLoginLock();
-    const token = await signedLinkToken({
-      secret: sessionKey,
-      purpose: SETUP_SESSION_PURPOSE,
-      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
-    });
-    return json({ ok: true }, 200, { "set-cookie": setupCookie(token, SETUP_SESSION_TTL_SEC) });
+    const epoch = this.store.bumpSessionEpoch();
+    const cookie = await this.issueSetupCookie(epoch);
+    const payload: { ok: true; generatedSecret?: string } = { ok: true };
+    if (rotatedSecret) payload.generatedSecret = rotatedSecret;
+    return json(payload, 200, cookie ? { "set-cookie": cookie } : undefined);
+  }
+
+  private rotateProxySecretForPasswordChange(): string | undefined {
+    const saved = this.store.getSetupOverrides();
+    const envSecret = this.config.mcpProxySecret;
+    if ((saved.mcpProxySecret?.length ?? 0) === 0 && envSecret.length === 0) return undefined;
+    const generated = randomHex(32);
+    this.store.setSetupOverrides({ mcpProxySecret: generated });
+    return generated;
   }
 
   private async setupRetry(request: Request, url: URL): Promise<Response> {

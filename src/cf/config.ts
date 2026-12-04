@@ -37,6 +37,8 @@ export type CfConfig = {
   enableMcpProxy: boolean;
   mcpProxySecret: string;
   mcpProxyDenyTools: string[];
+  // Optional. Empty means the first /setup visitor can still claim the password.
+  setupClaimCode?: string;
 };
 
 const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -192,8 +194,9 @@ export function parseCfConfig(env: CfEnv): CfConfig {
     reauthAlertEnabled: flag(envString(env, "REAUTH_ALERT_ENABLED")),
     retentionDays: nonNegative(envString(env, "RETENTION_DAYS"), 30, "RETENTION_DAYS"),
     enableMcpProxy: flag(envString(env, "ENABLE_MCP_PROXY")),
-    mcpProxySecret: pickString([envString(env, "MCP_PROXY_SECRET"), envString(env, "ADMIN_SECRET")], ""),
+    mcpProxySecret: envString(env, "MCP_PROXY_SECRET") ?? "",
     mcpProxyDenyTools: list(envString(env, "MCP_PROXY_DENY_TOOLS")),
+    setupClaimCode: envString(env, "SETUP_CLAIM_CODE") ?? "",
   };
 }
 
@@ -214,6 +217,7 @@ export function cfRedactionSecrets(config: CfConfig): string[] {
   const values = [
     config.adminSecret,
     config.mcpProxySecret,
+    config.setupClaimCode ?? "",
     config.webhookSecret,
     config.webhookUrl,
     config.publicBaseUrl,
