@@ -5,6 +5,14 @@ import type { CfSqlCursor, CfSqlStorage, SqlValue } from "./cf-types.ts";
 import { isReceiverKind, type ReceiverKind } from "./channels.ts";
 import { EXTRA_CHANNELS_META, parseExtraChannels, type ExtraChannel } from "./extra-channels.ts";
 import {
+  WAKE_INBOX_CAP_PER_TARGET,
+  wakeInboxDraft,
+  type WakeDeliveryStatus,
+  type WakeInboxDraft,
+  type WakeInboxRow,
+  type WakeInboxSummary,
+} from "./wake-inbox.ts";
+import {
   MCP_OAUTH_REGISTER_LIMIT,
   MCP_OAUTH_REGISTER_WINDOW_MS,
   type McpOAuthStore,
@@ -19,6 +27,8 @@ import {
 type Row = Record<string, unknown>;
 
 export const SEND_WINDOW_MS = 3_600_000;
+export const FAILURE_SENDS_PER_HOUR = 8;
+export const DEFAULT_SEND_TARGET = "default";
 
 export type OutboxRow = {
   id: number;
@@ -105,6 +115,12 @@ const SETUP_MUTED = "setup:muted";
 const LAST_SYNC_AT = "last_sync_at";
 const LAST_SYNC_ERROR = "last_sync_error";
 
+function sendTarget(target: string | null | undefined): string {
+  if (typeof target !== "string") return DEFAULT_SEND_TARGET;
+  const trimmed = target.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_SEND_TARGET;
+}
+
 function metaNonNegativeInt(value: string | null): number {
   if (value === null || !/^[0-9]+$/.test(value)) return 0;
   const parsed = Number(value);
@@ -178,8 +194,34 @@ const SCHEMA = [
   )`,
   `CREATE TABLE IF NOT EXISTS send_log (
     id INTEGER PRIMARY KEY,
+    sent_at INTEGER NOT NULL,
+    target TEXT NOT NULL DEFAULT 'default'
+  )`,
+  `CREATE INDEX IF NOT EXISTS send_log_target_time ON send_log(target, sent_at)`,
+  `CREATE TABLE IF NOT EXISTS send_fail_log (
+    id INTEGER PRIMARY KEY,
+    target TEXT NOT NULL,
     sent_at INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS send_fail_target_time ON send_fail_log(target, sent_at)`,
+  `CREATE TABLE IF NOT EXISTS wake_inbox (
+    id INTEGER PRIMARY KEY,
+    target TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    run_id TEXT,
+    request_id TEXT,
+    outcome TEXT,
+    notice_class TEXT,
+    pr_url TEXT,
+    title TEXT,
+    delivery_status TEXT NOT NULL,
+    acked_at TEXT,
+    UNIQUE(target, dedup_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS wake_inbox_target_id ON wake_inbox(target, id)`,
   `CREATE TABLE IF NOT EXISTS registration (
     environment_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -265,6 +307,7 @@ export class SqlStore implements McpOAuthStore {
     this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
     this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
+    this.ensureColumn("send_log", "target", "ALTER TABLE send_log ADD COLUMN target TEXT NOT NULL DEFAULT 'default'");
     this.ensureColumn("mcp_oauth_tokens", "family_id", "ALTER TABLE mcp_oauth_tokens ADD COLUMN family_id TEXT");
     this.ensureColumn("mcp_oauth_refreshes", "family_id", "ALTER TABLE mcp_oauth_refreshes ADD COLUMN family_id TEXT");
   }
@@ -482,6 +525,7 @@ export class SqlStore implements McpOAuthStore {
       acceptedAt,
       webhookTarget,
     );
+    this.insertWakeInbox(wakeInboxDraft(wake, sendTarget(webhookTarget)), "queued");
     return true;
   }
 
@@ -537,8 +581,12 @@ export class SqlStore implements McpOAuthStore {
     };
   }
 
-  canSend(max: number, now: number, windowMs: number): boolean {
-    return this.countSendsSince(now - windowMs) < max;
+  canSend(target: string, max: number, now: number, windowMs: number): boolean {
+    return this.countSendsSince(sendTarget(target), now - windowMs) < max;
+  }
+
+  canFail(target: string, max: number, now: number, windowMs: number): boolean {
+    return this.countFailuresSince(sendTarget(target), now - windowMs) < max;
   }
 
   markOutbox(id: number, state: "accepted" | "failed", now: string, lastError: string | null): void {
@@ -565,14 +613,32 @@ export class SqlStore implements McpOAuthStore {
     );
   }
 
-  countSendsSince(epochMs: number): number {
-    const row = this.query("SELECT COUNT(*) AS n FROM send_log WHERE sent_at >= ?", epochMs)[0];
+  countSendsSince(target: string, epochMs: number): number {
+    const row = this.query(
+      "SELECT COUNT(*) AS n FROM send_log WHERE target = ? AND sent_at >= ?",
+      sendTarget(target),
+      epochMs,
+    )[0];
     return row ? numberValue(row, "n") : 0;
   }
 
-  recordSend(epochMs: number): void {
-    this.run("INSERT INTO send_log (sent_at) VALUES (?)", epochMs);
+  countFailuresSince(target: string, epochMs: number): number {
+    const row = this.query(
+      "SELECT COUNT(*) AS n FROM send_fail_log WHERE target = ? AND sent_at >= ?",
+      sendTarget(target),
+      epochMs,
+    )[0];
+    return row ? numberValue(row, "n") : 0;
+  }
+
+  recordSend(target: string, epochMs: number): void {
+    this.run("INSERT INTO send_log (sent_at, target) VALUES (?, ?)", epochMs, sendTarget(target));
     this.run("DELETE FROM send_log WHERE sent_at < ?", epochMs - 86_400_000);
+  }
+
+  recordFailure(target: string, epochMs: number): void {
+    this.run("INSERT INTO send_fail_log (target, sent_at) VALUES (?, ?)", sendTarget(target), epochMs);
+    this.run("DELETE FROM send_fail_log WHERE sent_at < ?", epochMs - 86_400_000);
   }
 
   recentOutbox(limit = 10): RecentOutboxRow[] {
@@ -661,7 +727,136 @@ export class SqlStore implements McpOAuthStore {
         beforeIso,
       );
       this.run("DELETE FROM outbox WHERE state = 'accepted' AND updated_at < ?", beforeIso);
+      this.run("DELETE FROM wake_inbox WHERE received_at < ?", beforeIso);
     });
+  }
+
+  setWakeDelivery(target: string | null, dedupKey: string, status: WakeDeliveryStatus): void {
+    this.run(
+      "UPDATE wake_inbox SET delivery_status = ? WHERE target = ? AND dedup_key = ?",
+      status,
+      sendTarget(target),
+      dedupKey,
+    );
+  }
+
+  noteWakeInbox(wake: Wake, target: string | null, status: WakeDeliveryStatus): void {
+    const draft = wakeInboxDraft(wake, sendTarget(target));
+    this.insertWakeInbox(draft, status);
+    if (status !== "queued") this.setWakeDelivery(target, draft.dedupKey, status);
+  }
+
+  listWakeInbox(query: {
+    targets: string[] | null;
+    limit: number;
+    includeAcked: boolean;
+    threadId: string | null;
+  }): WakeInboxRow[] {
+    if (query.targets && query.targets.length === 0) return [];
+    const filters = ["(? = 1 OR acked_at IS NULL)", "(? IS NULL OR thread_id = ?)"];
+    const bindings: SqlValue[] = [query.includeAcked ? 1 : 0, query.threadId, query.threadId];
+    if (query.targets) {
+      filters.push(`target IN (${query.targets.map(() => "?").join(", ")})`);
+      bindings.push(...query.targets);
+    }
+    bindings.push(query.limit);
+    return this.query(
+      `SELECT id, target, dedup_key, received_at, event_type, thread_id, run_id, request_id,
+              outcome, notice_class, pr_url, title, delivery_status, acked_at
+       FROM wake_inbox
+       WHERE ${filters.join(" AND ")}
+       ORDER BY id DESC
+       LIMIT ?`,
+      ...bindings,
+    ).map((row) => this.wakeInboxFromRow(row));
+  }
+
+  ackWakeInbox(ids: readonly number[], targets: string[] | null, nowIso: string): { acked: number; missing: number } {
+    let acked = 0;
+    let missing = 0;
+    for (const id of ids) {
+      const row = this.query("SELECT target, acked_at FROM wake_inbox WHERE id = ?", id)[0];
+      if (!row) {
+        missing += 1;
+        continue;
+      }
+      const target = text(row, "target") ?? "";
+      if (targets && !targets.includes(target)) {
+        missing += 1;
+        continue;
+      }
+      if (text(row, "acked_at")) {
+        acked += 1;
+        continue;
+      }
+      this.run("UPDATE wake_inbox SET acked_at = ? WHERE id = ? AND acked_at IS NULL", nowIso, id);
+      acked += 1;
+    }
+    return { acked, missing };
+  }
+
+  wakeInboxSummary(target: string): WakeInboxSummary {
+    const pending = this.query(
+      "SELECT COUNT(*) AS n FROM wake_inbox WHERE target = ? AND acked_at IS NULL",
+      target,
+    )[0];
+    const last = this.query(
+      "SELECT received_at, delivery_status FROM wake_inbox WHERE target = ? ORDER BY id DESC LIMIT 1",
+      target,
+    )[0];
+    return {
+      pending: pending ? numberValue(pending, "n") : 0,
+      lastAt: last ? text(last, "received_at") : null,
+      lastStatus: last ? text(last, "delivery_status") : null,
+    };
+  }
+
+  private insertWakeInbox(draft: WakeInboxDraft, status: WakeDeliveryStatus): void {
+    this.run(
+      `INSERT OR IGNORE INTO wake_inbox (
+         target, dedup_key, received_at, event_type, thread_id, run_id, request_id,
+         outcome, notice_class, pr_url, title, delivery_status
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      draft.target,
+      draft.dedupKey,
+      draft.receivedAt,
+      draft.eventType,
+      draft.threadId,
+      draft.runId,
+      draft.requestId,
+      draft.outcome,
+      draft.noticeClass,
+      draft.prUrl,
+      draft.title,
+      status,
+    );
+    this.run(
+      `DELETE FROM wake_inbox WHERE target = ? AND id NOT IN (
+         SELECT id FROM wake_inbox WHERE target = ? ORDER BY id DESC LIMIT ?
+       )`,
+      draft.target,
+      draft.target,
+      WAKE_INBOX_CAP_PER_TARGET,
+    );
+  }
+
+  private wakeInboxFromRow(row: Row): WakeInboxRow {
+    return {
+      id: numberValue(row, "id"),
+      target: text(row, "target") ?? DEFAULT_SEND_TARGET,
+      dedupKey: text(row, "dedup_key") ?? "",
+      receivedAt: text(row, "received_at") ?? "",
+      eventType: text(row, "event_type") ?? "",
+      threadId: text(row, "thread_id") ?? "",
+      runId: text(row, "run_id"),
+      requestId: text(row, "request_id"),
+      outcome: text(row, "outcome"),
+      noticeClass: text(row, "notice_class"),
+      prUrl: text(row, "pr_url"),
+      title: text(row, "title"),
+      deliveryStatus: text(row, "delivery_status") ?? "queued",
+      ackedAt: text(row, "acked_at"),
+    };
   }
 
   recordRetiredThread(

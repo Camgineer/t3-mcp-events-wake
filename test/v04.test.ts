@@ -432,7 +432,7 @@ test("tools/list, t3_thread_read, GET, and DELETE pass through session headers",
   assert.deepEqual(listedJson.result.tools.slice(0, listBody.result.tools.length), listBody.result.tools);
   assert.deepEqual(
     listedJson.result.tools.slice(listBody.result.tools.length).map((tool) => tool.name),
-    ["t3_wake_register_channel", "t3_wake_bind_thread"],
+    ["t3_wake_register_channel", "t3_wake_bind_thread", "t3_wake_inbox", "t3_wake_ack", "t3_wake_status"],
   );
 
   const read = await runtime.fetch(
@@ -903,7 +903,7 @@ test("deny list strips tools/list entries and blocks tools/call before upstream"
   const tools = (await listed.json()) as { result: { tools: Array<{ name: string }> } };
   assert.deepEqual(
     tools.result.tools.map((tool) => tool.name),
-    ["t3_thread_launch", "t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread"],
+    ["t3_thread_launch", "t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread", "t3_wake_inbox", "t3_wake_ack", "t3_wake_status"],
   );
   assert.equal(hits.length, 1);
 

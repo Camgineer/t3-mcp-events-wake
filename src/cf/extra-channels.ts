@@ -13,6 +13,7 @@ export const MAX_EXTRA_CHANNELS = 16;
 export const MAX_CHANNEL_ROUTING_RULES = 16;
 export const MAX_CHANNEL_RULE_LENGTH = 128;
 export const EXTRA_CHANNEL_NAME = /^[a-zA-Z0-9._-]{1,64}$/;
+export const CONTEXT_TEXT_MAX = 200;
 
 export type ExtraChannel = {
   id: string;
@@ -21,6 +22,9 @@ export type ExtraChannel = {
   url: string;
   secret: string;
   chatId?: string;
+  conversationId?: string;
+  sessionId?: string;
+  replyTo?: string;
   fanOut: boolean;
   projectIds?: string[];
   titlePrefixes?: string[];
@@ -47,6 +51,28 @@ export type PrepareExtraChannelOptions = {
   ownerClientId?: string | null;
   restrictOwner?: boolean;
 };
+
+export function sanitizeChannelName(raw: string): string {
+  const cleaned = raw
+    .normalize("NFKC")
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 64);
+  if (EXTRA_CHANNEL_NAME.test(cleaned)) return cleaned;
+  return "bot";
+}
+
+export function uniqueChannelName(base: string, existing: readonly { name: string }[]): string {
+  const root = sanitizeChannelName(base);
+  if (!existing.some((item) => item.name === root)) return root;
+  for (let index = 2; index <= MAX_EXTRA_CHANNELS + 2; index += 1) {
+    const suffix = `-${index}`;
+    const candidate = `${root.slice(0, 64 - suffix.length)}${suffix}`;
+    if (EXTRA_CHANNEL_NAME.test(candidate) && !existing.some((item) => item.name === candidate)) return candidate;
+  }
+  return "bot";
+}
 
 export function extraChannelView(channel: ExtraChannel): ExtraChannelView {
   return {
@@ -124,6 +150,12 @@ export function prepareExtraChannel(
   if (!projectIds.ok) return projectIds;
   const titlePrefixes = readRoutingRules(body, "titlePrefixes", previous?.titlePrefixes);
   if (!titlePrefixes.ok) return titlePrefixes;
+  const conversationId = readContext(body, "conversationId", previous?.conversationId);
+  if (!conversationId.ok) return conversationId;
+  const sessionId = readContext(body, "sessionId", previous?.sessionId);
+  if (!sessionId.ok) return sessionId;
+  const replyTo = readContext(body, "replyTo", previous?.replyTo);
+  if (!replyTo.ok) return replyTo;
   if (!previous && existing.length >= MAX_EXTRA_CHANNELS) return { ok: false, error: "too many channels" };
   const channel: ExtraChannel = {
     id: previous?.id ?? newId,
@@ -133,6 +165,9 @@ export function prepareExtraChannel(
     secret: normalized.secret,
     fanOut,
     ...(normalized.chatId ? { chatId: normalized.chatId } : {}),
+    ...(conversationId.value ? { conversationId: conversationId.value } : {}),
+    ...(sessionId.value ? { sessionId: sessionId.value } : {}),
+    ...(replyTo.value ? { replyTo: replyTo.value } : {}),
     ...(projectIds.values ? { projectIds: projectIds.values } : {}),
     ...(titlePrefixes.values ? { titlePrefixes: titlePrefixes.values } : {}),
     ownerClientId: previous ? (previous.ownerClientId ?? null) : options?.restrictOwner === true ? callerOwner : null,
@@ -221,10 +256,41 @@ function asExtraChannel(value: unknown): ExtraChannel | undefined {
     fanOut: record.fanOut,
     ownerClientId: ownerId(record.ownerClientId),
   };
-  if (typeof record.chatId === "string" && record.chatId.length > 0) channel.chatId = record.chatId;
+  const chatId = storedContext(record.chatId);
+  const conversationId = storedContext(record.conversationId);
+  const sessionId = storedContext(record.sessionId);
+  const replyTo = storedContext(record.replyTo);
+  if (chatId) channel.chatId = chatId;
+  if (conversationId) channel.conversationId = conversationId;
+  if (sessionId) channel.sessionId = sessionId;
+  if (replyTo) channel.replyTo = replyTo;
   if (projectIds) channel.projectIds = projectIds;
   if (titlePrefixes) channel.titlePrefixes = titlePrefixes;
   return channel;
+}
+
+function stripControls(value: string): string {
+  return value.replace(/[\u0000-\u001F\u007F]/g, "");
+}
+
+function storedContext(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = stripControls(value).trim();
+  if (cleaned.length === 0 || cleaned.length > 512) return undefined;
+  return cleaned;
+}
+
+function readContext(
+  body: Record<string, unknown>,
+  key: "conversationId" | "sessionId" | "replyTo",
+  previous: string | undefined,
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  if (!Object.prototype.hasOwnProperty.call(body, key)) return { ok: true, value: previous };
+  const raw = body[key];
+  if (typeof raw !== "string") return { ok: false, error: `${key} must be a string` };
+  const cleaned = stripControls(raw).trim();
+  if (cleaned.length > CONTEXT_TEXT_MAX) return { ok: false, error: `${key} exceeds ${CONTEXT_TEXT_MAX} characters` };
+  return { ok: true, value: cleaned.length > 0 ? cleaned : undefined };
 }
 
 function ownerId(value: unknown): string | null {
@@ -343,8 +409,9 @@ function normalizeFields(
     }
     let chatId = prevChat;
     if (chatField.present) {
-      const trimmed = (chatField.value ?? "").trim();
+      const trimmed = stripControls(chatField.value ?? "").trim();
       if (trimmed.length === 0) return { ok: false, error: "chatId is required" };
+      if (trimmed.length > CONTEXT_TEXT_MAX) return { ok: false, error: `chatId exceeds ${CONTEXT_TEXT_MAX} characters` };
       chatId = trimmed;
     }
     const chatChanged = previous !== undefined && chatId !== (previous.chatId ?? "");
@@ -378,17 +445,25 @@ function normalizeFields(
     }
     secret = normalized;
   }
+  let chatId = prevChat;
+  if (chatField.present) {
+    const trimmed = stripControls(chatField.value ?? "").trim();
+    if (trimmed.length > CONTEXT_TEXT_MAX) return { ok: false, error: `chatId exceeds ${CONTEXT_TEXT_MAX} characters` };
+    chatId = trimmed;
+  }
   const urlChanged = previous !== undefined && url !== previous.url;
   if ((kindChanged || urlChanged) && !secretField.present) secret = "";
   const channel: ChannelConfig = { kind, url, secret };
   const bindingChanged = previous !== undefined && (kindChanged || urlChanged);
+  const withChat = (value: { ok: true; url: string; secret: string }) =>
+    chatId.length > 0 ? { ...value, chatId } : value;
   if (kind === "bearer" && secret.length === 0 && (allowPendingSecret || bindingChanged)) {
-    if (isHttpsNoUserinfo(url)) return { ok: true, url, secret };
+    if (isHttpsNoUserinfo(url)) return withChat({ ok: true, url, secret });
     return { ok: false, error: "webhookUrl must be https" };
   }
   if (!isChannelConfigured(channel)) {
     if (kind === "bearer" && secret.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
     return { ok: false, error: "webhookUrl must be https" };
   }
-  return { ok: true, url, secret };
+  return withChat({ ok: true, url, secret });
 }

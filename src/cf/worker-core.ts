@@ -1,6 +1,5 @@
 import { UnauthorizedError, type OAuthClientMetadata, type OAuthClientProvider } from "@modelcontextprotocol/client";
 
-import { REAUTH_HINT } from "../auth-state.ts";
 import { iso, type Clock } from "../clock.ts";
 import {
   allows,
@@ -76,11 +75,13 @@ import {
 } from "./auth-crypto.ts";
 import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } from "./config.ts";
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
+import { annotateThreadWake, contextFromArgs, registerNextSteps, resolveAutoWebhookTarget } from "./bots.ts";
 import {
   extraChannelView,
   matchExtraChannelTarget,
   prepareExtraChannel,
   removeExtraChannel,
+  uniqueChannelName,
   type ExtraChannel,
 } from "./extra-channels.ts";
 import {
@@ -88,19 +89,32 @@ import {
   handleMcpOAuthRequest,
   isMcpOAuthPath,
   verifyMcpOAuthAccessToken,
+  type ConsentWakeDraft,
+  type ConsentWakeSave,
   type SetupPasswordResult,
 } from "./mcp-oauth-server.ts";
 import {
   handleMcpProxy,
+  WAKE_ACK_TOOL,
   WAKE_BIND_THREAD_TOOL,
+  WAKE_INBOX_TOOL,
   WAKE_REGISTER_CHANNEL_TOOL,
+  WAKE_STATUS_TOOL,
   type McpProxyCaller,
   type McpProxyRegistration,
   type SyntheticToolOutcome,
 } from "./mcp-proxy.ts";
 import { assertCallbackState, SqlOAuthClientProvider } from "./oauth-sql.ts";
 import { renderSetupHtml } from "./setup-ui.ts";
-import { SEND_WINDOW_MS, SqlStore, type RecentOutboxRow, type SetupOverrides, type SubscriptionRow } from "./sql-store.ts";
+import {
+  FAILURE_SENDS_PER_HOUR,
+  SEND_WINDOW_MS,
+  SqlStore,
+  type RecentOutboxRow,
+  type SetupOverrides,
+  type SubscriptionRow,
+} from "./sql-store.ts";
+import { ackToolResult, inboxToolResult, statusToolResult } from "./wake-inbox.ts";
 
 const PLACEHOLDER_ENVIRONMENT_ID = "00000000-0000-4000-8000-000000000000";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -108,6 +122,8 @@ export { SETUP_COOKIE_NAME, hashPassword, verifyPassword };
 export const SETUP_SESSION_PURPOSE = "setup_session";
 export const SETUP_SESSION_TTL_SEC = 43_200;
 const REAUTH_ALERT_WINDOW_MS = 86_400_000;
+const WORKER_REAUTH_HINT = "Open reauthUrl in a browser to sign in again.";
+const WORKER_REAUTH_FALLBACK = "Sign in again from the setup page.";
 const OUTBOX_LEASE_MS = 300_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const AUTO_ENROLL_INTERVAL_MS = 30_000;
@@ -333,6 +349,15 @@ function targetLabel(name: string | null): string {
   return name && name.length > 0 ? name : "default";
 }
 
+function hostOf(url: string): string {
+  if (url.trim().length === 0) return "";
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
 function isThreadWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody): body is Wake["body"] {
   return body.eventType !== "daemon.ping" && body.eventType !== "daemon.reauth_required" && body.threadId.length > 0;
 }
@@ -468,8 +493,15 @@ export class WakeBridgeRuntime {
     return derivePurposeKey(this.sessionSigningSecret(), SETUP_SESSION_PURPOSE);
   }
 
+  private reauthSigningSecret(): string {
+    const session = this.sessionSigningSecret();
+    if (session.length > 0) return session;
+    const signing = this.store.getSigningSecret();
+    return signing && signing.length > 0 ? signing : "";
+  }
+
   private async reauthKeyMaterial(): Promise<string> {
-    return derivePurposeKey(this.sessionSigningSecret(), REAUTH_LINK_PURPOSE);
+    return derivePurposeKey(this.reauthSigningSecret(), REAUTH_LINK_PURPOSE);
   }
 
   private async issueSetupCookie(epoch: number): Promise<string | undefined> {
@@ -598,6 +630,11 @@ export class WakeBridgeRuntime {
           csrfSecret: () => this.setupCsrfSecret(),
           denyTools: this.live().mcpProxyDenyTools,
           extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
+          consentWake: {
+            bound: (clientId) => this.store.getExtraChannels().some((channel) => channel.ownerClientId === clientId),
+            save: (clientId, clientName, draft) => this.saveConsentWake(clientId, clientName, draft),
+            test: (name) => this.deliverPing(name),
+          },
           log: (line) => this.logLine(line),
         });
       }
@@ -781,12 +818,17 @@ export class WakeBridgeRuntime {
         try {
           const channel = this.channelOf(extra);
           if (!isChannelConfigured(channel)) {
+            if (isThreadWake(body)) this.store.noteWakeInbox({ dedupKey, body }, extra.name, "unresolved");
             this.logLine(`${label} outcome=unresolved`);
             return;
           }
           const result = await this.postConfigured(channel, body, dedupKey, timeoutMs);
+          if (isThreadWake(body)) {
+            this.store.noteWakeInbox({ dedupKey, body }, extra.name, result.outcome === "accepted" ? "accepted" : "failed");
+          }
           this.logLine(`${label} outcome=${result.outcome}`);
         } catch {
+          if (isThreadWake(body)) this.store.noteWakeInbox({ dedupKey, body }, extra.name, "failed");
           this.logLine(`${label} outcome=failed`);
         }
       }),
@@ -798,7 +840,8 @@ export class WakeBridgeRuntime {
     rawBody: Wake["body"] | DaemonPingBody | ReauthAlertBody,
     dedupKey: string,
   ): Promise<DeliveryResult | { outcome: "unresolved" }> {
-    const body = await this.enrichWakeBody(rawBody, target);
+    const annotated = annotateThreadWake(rawBody, target ? this.extraByName(target) : undefined);
+    const body = await this.enrichWakeBody(annotated, target);
     const timeoutMs = this.live().webhookTimeoutMs;
     if (target === null) {
       const channel = this.defaultChannel();
@@ -932,8 +975,8 @@ export class WakeBridgeRuntime {
       const registration =
         this.store.listRegistrations().find((row) => sameRegistration(row, ingress.registration)) ??
         ingress.registration;
-      const routed = withRouting(ingress.wake, registration);
-      if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title))) return;
+      const routed = this.routedWake(ingress.wake, registration);
+      if (!this.store.acceptWake(routed.wake, now, routed.target)) return;
       const next = nextRegistration(registration, ingress.wake);
       this.store.upsertRegistration(next);
       this.retireIfDone(next, watch, now);
@@ -1088,10 +1131,22 @@ export class WakeBridgeRuntime {
     });
   }
 
+  private routedWake(wake: Wake, registration: Registration): { wake: Wake; target: string | null } {
+    const routed = withRouting(wake, registration);
+    const target = this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title);
+    const body = annotateThreadWake(routed.body, target ? this.extraByName(target) : undefined);
+    return { wake: { ...routed, body }, target };
+  }
+
   // Thread-scoped (runId null) so later t3_thread_send rounds and pr.watch_wake still match.
   // A near-term alarm refreshes events/subscribe only for a new thread or a changed target
   // while a webhook subscription is live. adminRegister must not arm that alarm.
-  private async autoRegisterFromProxy(input: McpProxyRegistration): Promise<void> {
+  private async autoRegisterFromProxy(
+    input: McpProxyRegistration & {
+      binding?: boolean;
+      context?: Partial<Record<"chatId" | "conversationId" | "sessionId" | "replyTo", string>>;
+    },
+  ): Promise<void> {
     const rows = this.store
       .listRegistrations()
       .filter((row) => row.environmentId === input.environmentId && row.threadId === input.threadId);
@@ -1109,13 +1164,36 @@ export class WakeBridgeRuntime {
         link: input.link,
         registeredAt: now,
       });
+    const channels = this.store.getExtraChannels();
+    const webhookTarget = input.binding
+      ? (input.webhookTarget ?? base.webhookTarget)
+      : resolveAutoWebhookTarget({
+          caller: input.caller,
+          explicit: input.webhookTarget,
+          existing: base.webhookTarget,
+          channels,
+        });
+    const extra = webhookTarget ? channels.find((channel) => channel.name === webhookTarget) : undefined;
+    const contextValue = (key: "chatId" | "conversationId" | "sessionId" | "replyTo"): string | null => {
+      const explicit = input.context?.[key];
+      if (explicit && explicit.length > 0) return explicit;
+      const current = base[key];
+      if (current && current.length > 0) return current;
+      const fromChannel = extra?.[key];
+      if (fromChannel && fromChannel.length > 0) return fromChannel;
+      return current ?? null;
+    };
     const next: Registration = {
       ...base,
       runId: null,
       projectId: input.projectId ?? base.projectId,
       title: input.title ?? base.title,
       link: input.link ?? base.link,
-      webhookTarget: input.webhookTarget ?? base.webhookTarget,
+      chatId: contextValue("chatId"),
+      conversationId: contextValue("conversationId"),
+      sessionId: contextValue("sessionId"),
+      replyTo: contextValue("replyTo"),
+      webhookTarget,
     };
     const targetChanged = existing !== undefined && (existing.webhookTarget ?? null) !== (next.webhookTarget ?? null);
     this.store.transaction(() => {
@@ -1140,6 +1218,9 @@ export class WakeBridgeRuntime {
   ): Promise<SyntheticToolOutcome> {
     if (name === WAKE_REGISTER_CHANNEL_TOOL) return this.registerChannelFromProxy(args, caller);
     if (name === WAKE_BIND_THREAD_TOOL) return this.bindThreadFromProxy(args, caller);
+    if (name === WAKE_INBOX_TOOL) return this.wakeInboxFromProxy(args, caller);
+    if (name === WAKE_ACK_TOOL) return this.wakeAckFromProxy(args, caller);
+    if (name === WAKE_STATUS_TOOL) return this.wakeStatusFromProxy(args, caller);
     return { isError: true, payload: { ok: false, error: "unknown tool" } };
   }
 
@@ -1160,7 +1241,13 @@ export class WakeBridgeRuntime {
     };
     if (Object.prototype.hasOwnProperty.call(args, "webhookUrl")) body.webhookUrl = args.webhookUrl;
     if (Object.prototype.hasOwnProperty.call(args, "webhookSecret")) body.webhookSecret = args.webhookSecret;
-    if (Object.prototype.hasOwnProperty.call(args, "chatId")) body.chatId = args.chatId;
+    const context = contextFromArgs(args);
+    if (!context.ok) return { isError: true, payload: { ok: false, error: context.error } };
+    if (context.values.chatId) body.chatId = context.values.chatId;
+    else if (Object.prototype.hasOwnProperty.call(args, "chatId")) body.chatId = args.chatId;
+    if (context.values.conversationId) body.conversationId = context.values.conversationId;
+    if (context.values.sessionId) body.sessionId = context.values.sessionId;
+    if (context.values.replyTo) body.replyTo = context.values.replyTo;
     if (Object.prototype.hasOwnProperty.call(args, "projectIds")) body.projectIds = args.projectIds;
     if (Object.prototype.hasOwnProperty.call(args, "titlePrefixes")) body.titlePrefixes = args.titlePrefixes;
     const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16), {
@@ -1174,10 +1261,22 @@ export class WakeBridgeRuntime {
     const needsSecret = !channel.configured;
     const payload: Record<string, unknown> = { ok: true, channel, needsSecret };
     const base = this.live().publicBaseUrl.replace(/\/+$/, "");
+    const setupUrl = base.startsWith("https://") ? `${base}/setup` : undefined;
     if (base.startsWith("https://")) {
       payload.mcpUrl = `${base}${channel.mcpPath}`;
-      if (needsSecret) payload.setupUrl = `${base}/setup`;
+      if (needsSecret && setupUrl) payload.setupUrl = setupUrl;
     }
+    const routing = prepared.channel.ownerClientId ? "automatic" : "manual";
+    payload.environmentId = this.live().environmentId;
+    payload.projectIds = channel.projectIds;
+    payload.routing = routing;
+    payload.nextSteps = registerNextSteps({
+      needsSecret,
+      routing,
+      setupUrl,
+      mcpPath: channel.mcpPath,
+      name: channel.name,
+    });
     const test = args.test === false ? false : true;
     if (needsSecret) {
       if (test) payload.ping = { outcome: "skipped", reason: "secret_required" };
@@ -1225,6 +1324,8 @@ export class WakeBridgeRuntime {
     if (!title.ok) return { isError: true, payload: { ok: false, error: title.error } };
     const link = readOptionalText(args, "link");
     if (!link.ok) return { isError: true, payload: { ok: false, error: link.error } };
+    const context = contextFromArgs(args);
+    if (!context.ok) return { isError: true, payload: { ok: false, error: context.error } };
     await this.autoRegisterFromProxy({
       environmentId,
       threadId,
@@ -1232,6 +1333,8 @@ export class WakeBridgeRuntime {
       title: title.value,
       link: link.value,
       webhookTarget: target,
+      binding: true,
+      context: context.values,
     });
     return { isError: false, payload: { ok: true, threadId, environmentId, target } };
   }
@@ -1271,24 +1374,34 @@ export class WakeBridgeRuntime {
     const dryRun = body.dryRun === true;
     const rows = this.store.failedOutbox(limit, id);
     const items: ReplayItem[] = [];
+    let stoppedForRateLimit = false;
     for (const row of rows) {
       const target = targetLabel(row.webhookTarget);
       if (dryRun) {
         items.push({ id: row.id, target, action: "dry-run" });
         continue;
       }
-      if (!this.store.canSend(this.live().maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
+      const nowMs = this.clock.now();
+      if (!this.store.canSend(target, this.live().maxSendsPerHour, nowMs, SEND_WINDOW_MS)) {
         this.logLine("rate limit reached, replay left failed");
-        return json({ items, stoppedForRateLimit: true });
+        stoppedForRateLimit = true;
+        continue;
+      }
+      if (!this.store.canFail(target, FAILURE_SENDS_PER_HOUR, nowMs, SEND_WINDOW_MS)) {
+        this.logLine("failure budget reached, replay left failed");
+        stoppedForRateLimit = true;
+        continue;
       }
       if (row.webhookTarget === null) {
         if (!isChannelConfigured(this.defaultChannel())) {
           this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+          this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "unresolved");
           items.push({ id: row.id, target, action: "unresolved" });
           continue;
         }
       } else if (!this.namedTargetReady(row.webhookTarget)) {
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "unresolved");
         items.push({ id: row.id, target, action: "unresolved" });
         continue;
       }
@@ -1303,17 +1416,20 @@ export class WakeBridgeRuntime {
       const result = await this.deliverWake(row.webhookTarget, wakeBody, row.dedupKey);
       if (result.outcome === "unresolved") {
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${target}`);
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "unresolved");
         items.push({ id: row.id, target, action: "unresolved" });
         continue;
       }
       const now = iso(this.clock);
       this.store.transaction(() => {
-        this.store.recordSend(this.clock.now());
+        if (result.outcome === "accepted") this.store.recordSend(target, this.clock.now());
+        else this.store.recordFailure(target, this.clock.now());
         this.store.markOutbox(row.id, result.outcome === "accepted" ? "accepted" : "failed", now, result.outcome === "accepted" ? null : "delivery failed");
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, result.outcome === "accepted" ? "accepted" : "failed");
       });
       items.push({ id: row.id, target, action: result.outcome === "accepted" ? "accepted" : "failed" });
     }
-    return json({ items, stoppedForRateLimit: false });
+    return json({ items, stoppedForRateLimit });
   }
 
   private async adminSync(request: Request): Promise<Response> {
@@ -1607,8 +1723,8 @@ export class WakeBridgeRuntime {
         const index = rows.findIndex((row) => sameRegistration(row, item.registration));
         const registration = index >= 0 ? rows[index] : item.registration;
         if (!registration) continue;
-        const routed = withRouting(item.wake, registration);
-        if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title))) continue;
+        const routed = this.routedWake(item.wake, registration);
+        if (!this.store.acceptWake(routed.wake, now, routed.target)) continue;
         const next = nextRegistration(registration, item.wake);
         this.store.upsertRegistration(next);
         this.retireIfDone(next, watch, now);
@@ -1647,8 +1763,7 @@ export class WakeBridgeRuntime {
       }
       let next = registration;
       for (const wake of visible) {
-        const routed = withRouting(wake, registration);
-        queued.push({ wake: routed, target: this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title) });
+        queued.push(this.routedWake(wake, registration));
         next = nextRegistration(next, wake, read.view);
       }
       updates.push(next);
@@ -1773,7 +1888,7 @@ export class WakeBridgeRuntime {
       occurredAt: at,
       environmentId: this.live().environmentId,
       httpStatus: status,
-      hint: REAUTH_HINT,
+      hint: reauthUrl ? WORKER_REAUTH_HINT : WORKER_REAUTH_FALLBACK,
       untrusted: true,
       ...(reauthUrl ? { reauthUrl } : {}),
     };
@@ -1790,18 +1905,42 @@ export class WakeBridgeRuntime {
     const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
     if (this.store.isMuted()) {
       const now = iso(this.clock);
-      for (const row of claimed) this.store.muteOutbox(row.id, now);
+      for (const row of claimed) {
+        this.store.muteOutbox(row.id, now);
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "muted");
+      }
       if (claimed.length > 0) this.logLine("notifications muted");
       return;
     }
     let earliestRetryAt: number | undefined;
+    const blocked = new Set<string>();
+    const logged = new Set<string>();
     for (let index = 0; index < claimed.length; index += 1) {
       const row = claimed[index];
       if (!row) continue;
-      if (!this.store.canSend(this.live().maxSendsPerHour, this.clock.now(), SEND_WINDOW_MS)) {
-        this.logLine("rate limit reached, outbox left pending");
-        for (const pending of claimed.slice(index)) this.store.releaseOutbox(pending.id);
-        break;
+      const label = targetLabel(row.webhookTarget);
+      if (blocked.has(label)) {
+        this.store.releaseOutbox(row.id);
+        continue;
+      }
+      const nowMs = this.clock.now();
+      if (!this.store.canSend(label, this.live().maxSendsPerHour, nowMs, SEND_WINDOW_MS)) {
+        blocked.add(label);
+        if (!logged.has(`send:${label}`)) {
+          this.logLine("rate limit reached, outbox left pending");
+          logged.add(`send:${label}`);
+        }
+        this.store.releaseOutbox(row.id);
+        continue;
+      }
+      if (!this.store.canFail(label, FAILURE_SENDS_PER_HOUR, nowMs, SEND_WINDOW_MS)) {
+        blocked.add(label);
+        if (!logged.has(`fail:${label}`)) {
+          this.logLine("failure budget reached, outbox left pending");
+          logged.add(`fail:${label}`);
+        }
+        this.store.releaseOutbox(row.id);
+        continue;
       }
       let body: Wake["body"];
       try {
@@ -1818,19 +1957,22 @@ export class WakeBridgeRuntime {
         throw error;
       }
       if (result.outcome === "unresolved") {
-        const label = targetLabel(row.webhookTarget);
         this.store.markOutbox(row.id, "failed", iso(this.clock), `webhook target unresolved: ${label}`);
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "unresolved");
         continue;
       }
       const now = iso(this.clock);
       const retrying =
         result.outcome === "failed" && result.retryable && row.attempts + 1 < this.live().outboxMaxAttempts;
       this.store.transaction(() => {
-        this.store.recordSend(this.clock.now());
         if (result.outcome === "accepted") {
+          this.store.recordSend(label, this.clock.now());
           this.store.markOutbox(row.id, "accepted", now, null);
+          this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "accepted");
           return;
         }
+        this.store.recordFailure(label, this.clock.now());
+        this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "failed");
         if (retrying) {
           const delay = outboxDelayMs(row.attempts, result.retryAfterMs);
           const nextAtMs = this.clock.now() + delay;
@@ -1927,7 +2069,8 @@ export class WakeBridgeRuntime {
         path === "/setup/api/password" ||
         path === "/setup/api/events/retry" ||
         path === "/setup/api/sync" ||
-        path === "/setup/api/oauth/revoke");
+        path === "/setup/api/oauth/revoke" ||
+        path === "/setup/api/bots/delete");
     if (post) {
       const blocked = this.rejectCsrf(request, url);
       if (blocked) return blocked;
@@ -1949,6 +2092,8 @@ export class WakeBridgeRuntime {
     else if (request.method === "POST" && path === "/setup/api/sync") response = await this.setupSync(request, url);
     else if (request.method === "POST" && path === "/setup/api/oauth/revoke") {
       response = await this.setupOAuthRevoke(request, url);
+    } else if (request.method === "POST" && path === "/setup/api/bots/delete") {
+      response = await this.setupDeleteBot(request, url);
     } else response = json({ error: "not found" }, 404);
     const headers = new Headers(response.headers);
     headers.set("cache-control", "no-store");
@@ -2024,6 +2169,116 @@ export class WakeBridgeRuntime {
     return json({ ok: true }, 200, { "set-cookie": clearSetupCookie() });
   }
 
+  private botState(): Array<{
+    name: string;
+    ownerClientId: string | null;
+    configured: boolean;
+    needsSecret: boolean;
+    host: string;
+    pendingWakes: number;
+    lastWakeAt: string | null;
+    lastDeliveryStatus: string | null;
+  }> {
+    return this.store.getExtraChannels().map((channel) => {
+      const view = extraChannelView(channel);
+      const summary = this.store.wakeInboxSummary(channel.name);
+      return {
+        name: channel.name,
+        ownerClientId: channel.ownerClientId,
+        configured: view.configured,
+        needsSecret: !view.configured,
+        host: view.webhookHost,
+        pendingWakes: summary.pending,
+        lastWakeAt: summary.lastAt,
+        lastDeliveryStatus: summary.lastStatus,
+      };
+    });
+  }
+
+  private knownWakeTargets(): string[] {
+    return [
+      ...Object.keys(this.live().webhookTargets),
+      ...this.store.getExtraChannels().map((channel) => channel.name),
+      "default",
+    ];
+  }
+
+  private httpsSetupUrl(): string | undefined {
+    const base = this.live().publicBaseUrl.replace(/\/+$/, "");
+    return base.startsWith("https://") ? `${base}/setup` : undefined;
+  }
+
+  private describeWakeTarget(name: string): { name: string; configured: boolean; host: string } | undefined {
+    if (name === "default") {
+      const channel = this.defaultChannel();
+      return { name: "default", configured: isChannelConfigured(channel), host: hostOf(channel.url) };
+    }
+    const extra = this.extraByName(name);
+    if (extra) {
+      const view = extraChannelView(extra);
+      return { name: extra.name, configured: view.configured, host: view.webhookHost };
+    }
+    if (!Object.hasOwn(this.live().webhookTargets, name)) return undefined;
+    const delivery = resolveCfWebhook(this.live(), name);
+    return { name, configured: delivery !== undefined, host: delivery ? hostOf(delivery.url) : "" };
+  }
+
+  private wakeInboxFromProxy(args: Record<string, unknown>, caller: McpProxyCaller): SyntheticToolOutcome {
+    return inboxToolResult({
+      args,
+      caller,
+      channels: this.store.getExtraChannels(),
+      knownTargets: this.knownWakeTargets(),
+      list: (query) => this.store.listWakeInbox(query),
+    });
+  }
+
+  private wakeAckFromProxy(args: Record<string, unknown>, caller: McpProxyCaller): SyntheticToolOutcome {
+    return ackToolResult({
+      args,
+      caller,
+      channels: this.store.getExtraChannels(),
+      knownTargets: this.knownWakeTargets(),
+      ack: (ids, targets) => this.store.ackWakeInbox(ids, targets, iso(this.clock)),
+    });
+  }
+
+  private wakeStatusFromProxy(args: Record<string, unknown>, caller: McpProxyCaller): SyntheticToolOutcome {
+    return statusToolResult({
+      args,
+      caller,
+      channels: this.store.getExtraChannels(),
+      knownTargets: this.knownWakeTargets(),
+      describe: (name) => this.describeWakeTarget(name),
+      summary: (target) => this.store.wakeInboxSummary(target),
+      setupUrl: this.httpsSetupUrl(),
+    });
+  }
+
+  private async saveConsentWake(clientId: string, clientName: string, draft: ConsentWakeDraft): Promise<ConsentWakeSave> {
+    if (!isReceiverKind(draft.kind)) return { ok: false, error: "invalid kind" };
+    const existing = this.store.getExtraChannels();
+    const name = uniqueChannelName(clientName, existing);
+    const body: Record<string, unknown> = {
+      name,
+      kind: draft.kind,
+      fanOut: false,
+      url: draft.url,
+      webhookUrl: draft.url,
+      secret: draft.secret,
+      webhookSecret: draft.secret,
+    };
+    if (draft.chatId.trim().length > 0) body.chatId = draft.chatId;
+    const prepared = prepareExtraChannel(body, existing, randomHex(16), {
+      allowPendingSecret: false,
+      restrictOwner: true,
+      ownerClientId: clientId,
+    });
+    if (!prepared.ok) return prepared;
+    this.store.setExtraChannels(prepared.channels);
+    return { ok: true, name: prepared.channel.name, test: draft.test };
+  }
+
   private async setupOAuthRevoke(request: Request, url: URL): Promise<Response> {
     if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
     this.notePublicBase(url);
@@ -2035,10 +2290,29 @@ export class WakeBridgeRuntime {
     const revokedTokens = this.store.transaction(() => {
       const count = this.store.revokeMcpOAuthTokensByClient(clientId);
       this.store.revokeMcpOAuthRefreshesByClient(clientId);
-      this.store.deleteMcpOAuthClient(clientId);
       return count;
     });
     return json({ ok: true, revokedTokens });
+  }
+
+  private async setupDeleteBot(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const clientId = body.clientId;
+    if (typeof clientId !== "string" || clientId.length === 0) return json({ error: "clientId is required" }, 400);
+    if (!this.store.getMcpOAuthClient(clientId)) return json({ error: "client not found" }, 404);
+    const removed = this.store.transaction(() => {
+      const revokedTokens = this.store.revokeMcpOAuthTokensByClient(clientId);
+      this.store.revokeMcpOAuthRefreshesByClient(clientId);
+      this.store.deleteMcpOAuthClient(clientId);
+      const channels = this.store.getExtraChannels();
+      const kept = channels.filter((channel) => channel.ownerClientId !== clientId);
+      this.store.setExtraChannels(kept);
+      return { revokedTokens, deletedChannels: channels.length - kept.length };
+    });
+    return json({ ok: true, revokedTokens: removed.revokedTokens, deletedChannels: removed.deletedChannels });
   }
 
   private oauthClientState(nowMs: number): Array<{
@@ -2101,6 +2375,7 @@ export class WakeBridgeRuntime {
       muted: this.store.isMuted(),
       extraChannels: this.store.getExtraChannels().map((channel) => extraChannelView(channel)),
       oauthClients,
+      bots: this.botState(),
       ...this.store.lastSyncView(),
     });
   }
