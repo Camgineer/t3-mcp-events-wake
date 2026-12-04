@@ -1986,16 +1986,19 @@ export class WakeBridgeRuntime {
   }> {
     this.store.pruneExpiredMcpOAuth(nowMs);
     const activeTokenCounts = new Map<string, number>();
+    const latestTokenUse = new Map<string, number>();
     for (const token of this.store.listMcpOAuthTokens()) {
       if (token.expiresAt <= nowMs) continue;
       activeTokenCounts.set(token.clientId, (activeTokenCounts.get(token.clientId) ?? 0) + 1);
+      const prev = latestTokenUse.get(token.clientId) ?? 0;
+      if (token.lastUsedAt > prev) latestTokenUse.set(token.clientId, token.lastUsedAt);
     }
     return this.store.listMcpOAuthClients().map((client) => ({
       clientId: client.clientId,
       clientName: client.clientName,
       tokenCount: activeTokenCounts.get(client.clientId) ?? 0,
       createdAt: new Date(client.createdAt).toISOString(),
-      lastUsedAt: new Date(client.lastUsedAt).toISOString(),
+      lastUsedAt: new Date(Math.max(client.lastUsedAt, latestTokenUse.get(client.clientId) ?? 0)).toISOString(),
     }));
   }
 
