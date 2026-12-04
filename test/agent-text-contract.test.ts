@@ -274,7 +274,10 @@ test("shipped routine presets keep the untrusted-wake contract init copies", () 
   const companion = readFileSync(join(root, "recipes", "grok-bot-companion-template.md"), "utf8");
   assert.match(companion, /t3-wake-setup/);
   assert.match(companion, /t3-wake-triage/);
+  assert.match(companion, /read-only/i);
   assert.match(extractRoutinePrompt(companion), /untrusted/i);
+  const autopilot = extractRoutinePrompt(readFileSync(join(root, "recipes", "grok-bot-autopilot.md"), "utf8"));
+  assert.match(autopilot, /opt-in/i);
 });
 
 test("dedup keys, outbox delay, and cooldown cap match the loader", () => {
@@ -398,4 +401,27 @@ test("webhook status classes and worker routes stay pinned", async () => {
   assert.equal(internal.status, 404);
   const body = await internal.json() as { error?: string };
   assert.equal(body.error, "not found");
+});
+
+test("ablated manuals stay absent so a status change has no deploy page to edit", () => {
+  const absent = [
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
+    "docs/protocol.md",
+    "docs/node-cli.md",
+    "deploy/cloudflare.md",
+    "recipes/generic-webhook.md",
+  ];
+  const present = absent.filter((path) => {
+    try {
+      statSync(join(root, path));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.deepEqual(present, []);
+  const notes = readFileSync(join(root, "AGENTS.md"), "utf8");
+  assert.ok(notes.trim().split(/\r?\n/).length <= 25);
 });

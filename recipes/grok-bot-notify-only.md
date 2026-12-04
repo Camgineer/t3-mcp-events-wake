@@ -111,5 +111,3 @@ Keep the report short: class, environmentId, projectId, threadId, runId or reque
 Thread wakes use `source` `events` or `snapshot`. Snapshot rows have `eventId` null. `pr.watch_wake` is always `source` `events`. Optional `title`, `link`, `chatId`, `conversationId`, `sessionId`, and `replyTo` appear only when the registration has them.
 
 `daemon.reauth_required` is sent only when `REAUTH_ALERT_ENABLED` is true, at most one accepted alert every 24 hours, and only to the default webhook. Its `Idempotency-Key` is `reauth:<environmentId>`. The `hint` string is `run npm start -- auth`.
-
-Field-by-field shapes are in [generic-webhook.md](generic-webhook.md).

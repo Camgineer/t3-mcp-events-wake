@@ -180,7 +180,7 @@ If the operator asks you to merge, approve, reply on the thread, send a thread m
 3. On the routine's T3 Code connector, enable `t3_thread_read`. Leave `pull_request_merge`, `pull_request_create`, `t3_project_delete`, and `t3_thread_send` off.
 4. Keep the Webhook URL and Bearer secret out of the routine prompt and this template. In Mode B the bot wires them into the recipient's Cloudflare Worker via the Cloudflare plugin when that plugin can set the secret without an MCP tool argument. In Mode A, and for every extra Grok Bot webhook, the recipient pastes the secret only on `https://<worker>.<subdomain>.workers.dev/setup`: either Step 2, or the **Needs secret / 待补密钥** box on a v0.9.1 pre-registered card. Do not promise that a bot can read that encrypted secret and pass it into `t3_wake_register_channel`.
 
-**Save & Send Test Wake** sends `daemon.ping` with `Idempotency-Key: ping:<epochMs>`. Field shapes are documented in [generic-webhook.md](generic-webhook.md).
+**Save & Send Test Wake** sends `daemon.ping` with `Idempotency-Key: ping:<epochMs>`.
 
 ### Routine Prompt
 
