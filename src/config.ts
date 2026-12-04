@@ -49,7 +49,14 @@ export type Config = {
   startupReconnectMaxAttempts: number;
   reauthAlertEnabled: boolean;
   retentionDays: number;
+  drainBudgetMs?: number;
+  circuitFailureThreshold?: number;
+  maxFailuresPerHour?: number;
 };
+
+export const DEFAULT_DRAIN_BUDGET_MS = 10_000;
+export const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 5;
+export const DEFAULT_MAX_FAILURES_PER_HOUR = 60;
 
 export type ConfigEnv = Record<string, string | undefined>;
 
@@ -61,13 +68,30 @@ function list(value: string | undefined): string[] {
     .filter((part) => part.length > 0);
 }
 
-function integer(value: string | undefined, fallback: number): number {
-  if (value === undefined || value.trim() === "") return fallback;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed)) {
-    throw new Error(`expected an integer, received ${value}`);
+function readBounded(
+  label: string,
+  envValue: string | undefined,
+  fileValue: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const fromEnv = envValue !== undefined && envValue.trim() !== "";
+  const source = fromEnv ? envValue : fileValue !== undefined && fileValue !== null ? fileValue : fallback;
+  const parsed = typeof source === "number" ? source : Number(String(source).trim());
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    const kind = min >= 1 ? "positive" : "non-negative";
+    throw new Error(`${label} must be a ${kind} integer from ${min} to ${max}, received ${String(source)}`);
   }
   return parsed;
+}
+
+function readPollMaxAge(envValue: string | undefined, fileValue: unknown): number | null {
+  if (envValue !== undefined && envValue.trim() !== "") {
+    return readBounded("POLL_MAX_AGE_MS", envValue, undefined, 0, 0, 2_592_000_000);
+  }
+  if (fileValue === undefined || fileValue === null) return null;
+  return readBounded("pollMaxAgeMs", undefined, fileValue, 0, 0, 2_592_000_000);
 }
 
 function flag(value: string | undefined): boolean {
@@ -88,21 +112,7 @@ function secretFilePath(value: string | null | undefined): string {
   return value.trim();
 }
 
-function positiveInteger(value: string | undefined, fallback: number): number {
-  const parsed = integer(value, fallback);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`expected a positive integer, received ${parsed}`);
-  }
-  return parsed;
-}
 
-function nonNegativeInteger(value: string | undefined, fallback: number): number {
-  const parsed = integer(value, fallback);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new Error(`expected a non-negative integer, received ${parsed}`);
-  }
-  return parsed;
-}
 
 type FileConfig = {
   t3McpUrl?: string;
@@ -142,6 +152,9 @@ type FileConfig = {
   startupReconnectMaxAttempts?: number;
   reauthAlertEnabled?: boolean;
   retentionDays?: number;
+  drainBudgetMs?: number;
+  circuitFailureThreshold?: number;
+  maxFailuresPerHour?: number;
 };
 
 const TARGET_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -280,26 +293,27 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
   const threadsFromFile = file.whitelistThreadIds ?? [];
   const runsFromFile = file.whitelistRunIds ?? [];
   const workflowsFromFile = file.workflowRunIds ?? [];
-  const pollMaxAge =
-    env.POLL_MAX_AGE_MS !== undefined && env.POLL_MAX_AGE_MS !== ""
-      ? integer(env.POLL_MAX_AGE_MS, 0)
-      : (file.pollMaxAgeMs ?? null);
+  const oauthCallbackPort = readBounded(
+    "OAUTH_CALLBACK_PORT",
+    env.OAUTH_CALLBACK_PORT,
+    file.oauthCallbackPort,
+    8787,
+    0,
+    65_535,
+  );
   return {
     t3McpUrl: firstString(env.T3_MCP_URL, file.t3McpUrl, ""),
     oauthTokenPath: resolvePath(
       cwd,
       firstString(env.OAUTH_TOKEN_PATH, file.oauthTokenPath, join("data", "oauth-tokens.json")),
     ),
-    oauthCallbackPort: integer(
-      env.OAUTH_CALLBACK_PORT,
-      file.oauthCallbackPort ?? 8787,
-    ),
+    oauthCallbackPort,
     oauthRedirectUrl: firstString(
       env.OAUTH_REDIRECT_URL,
       file.oauthRedirectUrl,
-      `http://127.0.0.1:${integer(env.OAUTH_CALLBACK_PORT, file.oauthCallbackPort ?? 8787)}/callback`,
+      `http://127.0.0.1:${oauthCallbackPort}/callback`,
     ),
-    oauthTimeoutMs: integer(env.OAUTH_TIMEOUT_MS, file.oauthTimeoutMs ?? 600_000),
+    oauthTimeoutMs: readBounded("OAUTH_TIMEOUT_MS", env.OAUTH_TIMEOUT_MS, file.oauthTimeoutMs, 600_000, 1, 86_400_000),
     webhookUrl,
     webhookSecret,
     webhookKind,
@@ -324,20 +338,38 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
     },
     workflowRunIds:
       env.WORKFLOW_RUN_IDS !== undefined ? list(env.WORKFLOW_RUN_IDS) : workflowsFromFile,
-    pollIntervalMs: integer(env.POLL_INTERVAL_MS, file.pollIntervalMs ?? 3000),
-    pollMinIntervalMs: integer(env.POLL_MIN_INTERVAL_MS, file.pollMinIntervalMs ?? 1000),
-    pollMaxEvents: integer(env.POLL_MAX_EVENTS, file.pollMaxEvents ?? 50),
-    pollMaxAgeMs: pollMaxAge,
+    pollIntervalMs: readBounded("POLL_INTERVAL_MS", env.POLL_INTERVAL_MS, file.pollIntervalMs, 3000, 250, 86_400_000),
+    pollMinIntervalMs: readBounded(
+      "POLL_MIN_INTERVAL_MS",
+      env.POLL_MIN_INTERVAL_MS,
+      file.pollMinIntervalMs,
+      1000,
+      250,
+      86_400_000,
+    ),
+    pollMaxEvents: readBounded("POLL_MAX_EVENTS", env.POLL_MAX_EVENTS, file.pollMaxEvents, 50, 1, 500),
+    pollMaxAgeMs: readPollMaxAge(env.POLL_MAX_AGE_MS, file.pollMaxAgeMs),
     includeSubagentChildren:
       env.INCLUDE_SUBAGENT_CHILDREN !== undefined
         ? flag(env.INCLUDE_SUBAGENT_CHILDREN)
         : file.includeSubagentChildren === true,
-    maxSendsPerHour: integer(env.MAX_SENDS_PER_HOUR, file.maxSendsPerHour ?? 60),
-    mcpRequestTimeoutMs: positiveInteger(
+    maxSendsPerHour: readBounded("MAX_SENDS_PER_HOUR", env.MAX_SENDS_PER_HOUR, file.maxSendsPerHour, 60, 1, 10_000),
+    mcpRequestTimeoutMs: readBounded(
+      "MCP_REQUEST_TIMEOUT_MS",
       env.MCP_REQUEST_TIMEOUT_MS,
-      file.mcpRequestTimeoutMs ?? 30_000,
+      file.mcpRequestTimeoutMs,
+      30_000,
+      1,
+      600_000,
     ),
-    webhookTimeoutMs: positiveInteger(env.WEBHOOK_TIMEOUT_MS, file.webhookTimeoutMs ?? 15_000),
+    webhookTimeoutMs: readBounded(
+      "WEBHOOK_TIMEOUT_MS",
+      env.WEBHOOK_TIMEOUT_MS,
+      file.webhookTimeoutMs,
+      15_000,
+      1,
+      600_000,
+    ),
     webhookTargets: loadWebhookTargets(cwd, env, file.webhookTargets),
     webhookTargetByProject:
       env.WEBHOOK_TARGET_BY_PROJECT !== undefined
@@ -363,20 +395,52 @@ export function loadConfig(env: ConfigEnv, options?: { cwd?: string }): Config {
     },
     autoUnregister:
       env.AUTO_UNREGISTER !== undefined ? flag(env.AUTO_UNREGISTER) : file.autoUnregister === true,
-    autoEnrollIntervalMs: nonNegativeInteger(
+    autoEnrollIntervalMs: readBounded(
+      "AUTO_ENROLL_INTERVAL_MS",
       env.AUTO_ENROLL_INTERVAL_MS,
-      file.autoEnrollIntervalMs ?? 30_000,
+      file.autoEnrollIntervalMs,
+      30_000,
+      0,
+      86_400_000,
     ),
-    outboxMaxAttempts: positiveInteger(env.OUTBOX_MAX_ATTEMPTS, file.outboxMaxAttempts ?? 5),
-    startupReconnectMaxAttempts: nonNegativeInteger(
+    outboxMaxAttempts: readBounded("OUTBOX_MAX_ATTEMPTS", env.OUTBOX_MAX_ATTEMPTS, file.outboxMaxAttempts, 5, 1, 20),
+    startupReconnectMaxAttempts: readBounded(
+      "STARTUP_RECONNECT_MAX_ATTEMPTS",
       env.STARTUP_RECONNECT_MAX_ATTEMPTS,
-      file.startupReconnectMaxAttempts ?? 5,
+      file.startupReconnectMaxAttempts,
+      5,
+      0,
+      100,
     ),
     reauthAlertEnabled:
       env.REAUTH_ALERT_ENABLED !== undefined
         ? flag(env.REAUTH_ALERT_ENABLED)
         : file.reauthAlertEnabled === true,
-    retentionDays: nonNegativeInteger(env.RETENTION_DAYS, file.retentionDays ?? 30),
+    retentionDays: readBounded("RETENTION_DAYS", env.RETENTION_DAYS, file.retentionDays, 30, 1, 3650),
+    drainBudgetMs: readBounded(
+      "DRAIN_BUDGET_MS",
+      env.DRAIN_BUDGET_MS,
+      file.drainBudgetMs,
+      DEFAULT_DRAIN_BUDGET_MS,
+      250,
+      600_000,
+    ),
+    circuitFailureThreshold: readBounded(
+      "CIRCUIT_FAILURE_THRESHOLD",
+      env.CIRCUIT_FAILURE_THRESHOLD,
+      file.circuitFailureThreshold,
+      DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+      1,
+      100,
+    ),
+    maxFailuresPerHour: readBounded(
+      "MAX_FAILURES_PER_HOUR",
+      env.MAX_FAILURES_PER_HOUR,
+      file.maxFailuresPerHour,
+      DEFAULT_MAX_FAILURES_PER_HOUR,
+      1,
+      10_000,
+    ),
   };
 }
 
@@ -417,7 +481,7 @@ export function resolveWebhookDelivery(
 ): { url: string; secret: string } | undefined {
   if (name !== null && name.trim() !== "") {
     const target = config.webhookTargets[name];
-    if (!target || !target.url || !target.secret) return undefined;
+    if (!target || !target.url || !target.secret || !isBearerUrl(target.url)) return undefined;
     return { url: target.url, secret: target.secret };
   }
   return resolveDefaultDelivery(config);
@@ -438,8 +502,33 @@ export function defaultChannelConfig(
   };
 }
 
+function decodedPart(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function urlSecretParts(value: string): string[] {
+  const parts: string[] = [];
+  if (value.length >= 4) parts.push(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return parts;
+  }
+  for (const part of [url.username, url.password, ...url.searchParams.values()]) {
+    if (part.length >= 4) parts.push(part);
+    const decoded = decodedPart(part);
+    if (decoded.length >= 4 && decoded !== part) parts.push(decoded);
+  }
+  return parts;
+}
+
 export function redactionSecrets(config: Config): string[] {
-  const values = [config.webhookSecret, config.webhookUrl];
+  const values = [config.webhookSecret, config.webhookUrl, ...urlSecretParts(config.t3McpUrl)];
   if ((config.webhookKind ?? "bearer") === "telegram" && config.webhookSecret.length > 0) {
     const encoded = encodeURIComponent(config.webhookSecret);
     if (encoded !== config.webhookSecret) values.push(encoded);
@@ -488,12 +577,31 @@ function isHttpsNoUserinfo(value: string): boolean {
   return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+function isBearerUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol !== "http:") return false;
+  return isLoopbackHost(url.hostname);
+}
+
 function assertChannelConfig(config: Config): void {
   const kind = config.webhookKind ?? "bearer";
   switch (kind) {
     case "bearer":
       if (!config.webhookUrl) throw new Error("GROK_BOT_WEBHOOK_URL is required");
       if (!config.webhookSecret) throw new Error("GROK_BOT_WEBHOOK_SECRET is required");
+      if (!isBearerUrl(config.webhookUrl)) throw new Error("GROK_BOT_WEBHOOK_URL must be https");
       return;
     case "ntfy":
       if (config.webhookUrl.trim() === "") throw new Error("GROK_BOT_WEBHOOK_URL is required");
@@ -519,7 +627,7 @@ function assertChannelConfig(config: Config): void {
 function resolveDefaultDelivery(config: Config): { url: string; secret: string } | undefined {
   const kind = config.webhookKind ?? "bearer";
   if (kind === "bearer") {
-    if (!config.webhookUrl || !config.webhookSecret) return undefined;
+    if (!config.webhookUrl || !config.webhookSecret || !isBearerUrl(config.webhookUrl)) return undefined;
     return { url: config.webhookUrl, secret: config.webhookSecret };
   }
   if (kind === "telegram") {
