@@ -24,6 +24,7 @@ const DANGEROUS_SCHEMES = new Set(["javascript:", "data:", "vbscript:", "file:",
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource";
 const AUTHORIZATION_SERVER_PATH = "/.well-known/oauth-authorization-server";
+const OPENID_CONFIGURATION_PATH = "/.well-known/openid-configuration";
 const HTML_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -395,7 +396,9 @@ function parseRoute(pathname: string): OAuthRoute | undefined {
     if (!TARGET_NAME.test(target)) return undefined;
     return { kind: "protected-resource", target };
   }
-  if (pathname === AUTHORIZATION_SERVER_PATH) return { kind: "authorization-server" };
+  if (pathname === AUTHORIZATION_SERVER_PATH || pathname === OPENID_CONFIGURATION_PATH) {
+    return { kind: "authorization-server" };
+  }
   if (pathname === "/mcp-oauth/register") return { kind: "register" };
   if (pathname === "/mcp-oauth/authorize") return { kind: "authorize" };
   if (pathname === "/mcp-oauth/token") return { kind: "token" };
@@ -496,8 +499,9 @@ function normalizeScope(raw: string | null | undefined): string | undefined {
   if (raw === null || raw === undefined) return MCP_OAUTH_DEFAULT_SCOPE;
   const trimmed = raw.trim();
   if (trimmed.length === 0) return MCP_OAUTH_DEFAULT_SCOPE;
-  if (trimmed === MCP_OAUTH_DEFAULT_SCOPE) return MCP_OAUTH_DEFAULT_SCOPE;
-  return undefined;
+  // RFC 6749 section 3.3: downscope valid client scope strings to the supported "mcp" scope.
+  if (trimmed.length > 256 || !/^[\x20-\x7e]+$/.test(trimmed)) return undefined;
+  return MCP_OAUTH_DEFAULT_SCOPE;
 }
 
 function normalizeResource(
@@ -506,10 +510,10 @@ function normalizeResource(
   extraTargets: readonly string[] | undefined,
 ): { ok: true; resource: string | null } | { ok: false } {
   if (raw === null || raw === undefined) return { ok: true, resource: null };
-  const value = raw.trim();
+  const value = raw.trim().replace(/\/+$/, "");
   if (value.length === 0) return { ok: true, resource: null };
   if (value.length > MAX_REDIRECT_LENGTH) return { ok: false };
-  if (value === `${issuer}/mcp`) return { ok: true, resource: value };
+  if (value === issuer || value === `${issuer}/mcp`) return { ok: true, resource: `${issuer}/mcp` };
   const prefix = `${issuer}/mcp/`;
   if (!value.startsWith(prefix)) return { ok: false };
   const target = value.slice(prefix.length);
@@ -1227,7 +1231,7 @@ function parseTokenRequest(fields: Map<string, string> | undefined): TokenReques
   if (grant === "refresh_token") {
     const refreshToken = fields.get("refresh_token") ?? "";
     const clientId = fields.get("client_id") ?? "";
-    if (refreshToken.length === 0 || refreshToken.length > MAX_BEARER_CHARS || clientId.length === 0) return { kind: "invalid" };
+    if (refreshToken.length === 0 || refreshToken.length > MAX_BEARER_CHARS) return { kind: "invalid" };
     return { kind: "refresh_token", refreshToken, clientId };
   }
   return { kind: "unsupported" };
@@ -1268,7 +1272,9 @@ async function handleAuthorizationCodeGrant(options: McpOAuthHandlerOptions, req
 
 async function handleRefreshGrant(options: McpOAuthHandlerOptions, request: Extract<TokenRequest, { kind: "refresh_token" }>): Promise<Response> {
   const record = options.store.consumeMcpOAuthRefresh(await sha256Hex(request.refreshToken), options.nowMs);
-  if (!record || record.clientId !== request.clientId) return tokenJson({ error: "invalid_grant" }, 400);
+  if (!record || (request.clientId.length > 0 && record.clientId !== request.clientId)) {
+    return tokenJson({ error: "invalid_grant" }, 400);
+  }
   const client = lookupClient(options.store, record.clientId);
   if (!client) return tokenJson({ error: "invalid_grant" }, 400);
   return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs);
