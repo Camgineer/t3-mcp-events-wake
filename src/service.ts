@@ -16,6 +16,7 @@ export type ServiceSpec = {
   nodePath: string;
   binPath: string;
   cliPath: string;
+  dataDir?: string;
 };
 
 export type ServiceInput = {
@@ -76,10 +77,14 @@ function assertSingleLine(value: string, label: string): void {
 
 function systemdWord(value: string): string {
   assertSingleLine(value, "service path");
-  if (/[\s"'\\#;]/.test(value)) {
-    return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-  }
-  return value;
+  const escaped = value
+    .replaceAll("\\", "\\\\")
+    .replaceAll('"', '\\"')
+    .replaceAll("%", "%%")
+    // replaceAll treats $$ as one literal $, so four dollars are required.
+    .replaceAll("$", "$$$$");
+  if (/[\s"'\\#;%$]/.test(value)) return `"${escaped}"`;
+  return escaped;
 }
 
 function xmlEscape(value: string): string {
@@ -92,11 +97,16 @@ function xmlEscape(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
+function dataDirectory(spec: ServiceSpec): string {
+  return spec.dataDir ?? join(spec.cwd, "data");
+}
+
 export function renderService(spec: ServiceSpec): string {
   if (spec.platform === "linux") {
     return [
       "# Exit status 2 means re-authorization is required.",
       "# RestartPreventExitStatus=2 keeps Restart=on-failure from looping on that status.",
+      "# RestartSec and StartLimitIntervalSec=0 throttle restarts without a start-limit window.",
       "",
       "[Unit]",
       "Description=T3 MCP events wake daemon",
@@ -109,6 +119,8 @@ export function renderService(spec: ServiceSpec): string {
       `EnvironmentFile=${systemdWord(spec.envFile)}`,
       `ExecStart=${systemdWord(spec.nodePath)} ${systemdWord(spec.binPath)} run`,
       "Restart=on-failure",
+      "RestartSec=5",
+      "StartLimitIntervalSec=0",
       "RestartPreventExitStatus=2",
       "NoNewPrivileges=true",
       "",
@@ -118,6 +130,9 @@ export function renderService(spec: ServiceSpec): string {
     ].join("\n");
   }
   const envArg = xmlEscape(`--env-file=${spec.envFile}`);
+  const logs = dataDirectory(spec);
+  const stdoutPath = xmlEscape(join(logs, "launchd.stdout.log"));
+  const stderrPath = xmlEscape(join(logs, "launchd.stderr.log"));
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -135,11 +150,25 @@ export function renderService(spec: ServiceSpec): string {
     `    <string>${xmlEscape(spec.cliPath)}</string>`,
     "    <string>run</string>",
     "  </array>",
-    "  <!-- KeepAlive is false so exit status 2 (re-authorization required) does not restart in a loop. -->",
+    "  <!-- exit status 2 means re-authorization is required. SuccessfulExit false restarts only after a non-zero exit. T3_WAKE_SUPERVISED=launchd makes that exit 0 so launchd does not loop. -->",
     "  <key>KeepAlive</key>",
-    "  <false/>",
+    "  <dict>",
+    "    <key>SuccessfulExit</key>",
+    "    <false/>",
+    "  </dict>",
+    "  <key>ThrottleInterval</key>",
+    "  <integer>10</integer>",
     "  <key>RunAtLoad</key>",
-    "  <false/>",
+    "  <true/>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${stdoutPath}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${stderrPath}</string>`,
+    "  <key>EnvironmentVariables</key>",
+    "  <dict>",
+    "    <key>T3_WAKE_SUPERVISED</key>",
+    "    <string>launchd</string>",
+    "  </dict>",
     "</dict>",
     "</plist>",
     "",
@@ -186,7 +215,10 @@ function activationCommands(platform: ServicePlatform, target: string, uid: numb
       { file: "systemctl", args: ["--user", "enable", "--now", LINUX_UNIT_NAME] },
     ];
   }
-  return [{ file: "launchctl", args: ["bootstrap", `gui/${uid}`, target] }];
+  return [
+    { file: "launchctl", args: ["bootstrap", `gui/${uid}`, target] },
+    { file: "launchctl", args: ["kickstart", "-k", `gui/${uid}/${DARWIN_LABEL}`] },
+  ];
 }
 
 function removalCommands(platform: ServicePlatform, target: string, uid: number): PlannedCommand[] {

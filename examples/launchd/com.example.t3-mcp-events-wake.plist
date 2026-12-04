@@ -14,6 +14,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>T3_WAKE_SUPERVISED</key>
+    <string>launchd</string>
     <key>T3_MCP_URL</key>
     <string>https://example.invalid/mcp</string>
     <key>GROK_BOT_WEBHOOK_URL</key>
@@ -23,10 +25,19 @@
     <key>ENVIRONMENT_ID</key>
     <string>00000000-0000-4000-8000-000000000000</string>
   </dict>
-  <!-- macOS example. Prefer examples/systemd when the daemon can run on the Linux host that runs T3 Code. Replace every path, URL, and secret. KeepAlive is false so exit status 2 (re-authorization required) does not restart in a loop. RunAtLoad is false so the operator starts the agent after auth. -->
+  <!-- macOS example. Prefer examples/systemd when the daemon can run on the Linux host that runs T3 Code. Replace every path, URL, and secret. T3_WAKE_SUPERVISED=launchd makes re-authorization exit 0. KeepAlive restarts only after a non-zero exit, so exit status 2 does not apply under launchd. -->
   <key>KeepAlive</key>
-  <false/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
   <key>RunAtLoad</key>
-  <false/>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/example/t3-mcp-events-wake/data/launchd.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/example/t3-mcp-events-wake/data/launchd.stderr.log</string>
 </dict>
 </plist>

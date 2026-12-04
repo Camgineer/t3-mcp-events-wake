@@ -1,8 +1,9 @@
 import { statSync } from "node:fs";
 
 import { REAUTH_HINT } from "./auth-state.ts";
+import { isChannelConfigured, normalizeNtfyUrl, postChannelWake } from "./channels.ts";
 import { systemClock, type Clock } from "./clock.ts";
-import { redactionSecrets, type Config } from "./config.ts";
+import { defaultChannelConfig, redactionSecrets, resolveWebhookDelivery, type Config } from "./config.ts";
 import { REQUIRED_EVENT_TYPES, type DaemonPingBody } from "./domain.ts";
 import { isAllowedServiceUrl, isUuid } from "./init.ts";
 import { inspectInstanceLock } from "./lock.ts";
@@ -11,7 +12,7 @@ import { redact } from "./redact.ts";
 import { ReauthRequiredError } from "./session.ts";
 import { connectInteractive, type ReadinessReport } from "./sdk-session.ts";
 import { Store } from "./store.ts";
-import { postWake, type FetchLike } from "./webhook.ts";
+import type { FetchLike } from "./webhook.ts";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -68,13 +69,45 @@ export function webhookDeliveryOf(listed: readonly ListedEventType[]): "advertis
   return "partial";
 }
 
+function isHttpsNoUserinfo(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.username === "" && url.password === "";
+  } catch {
+    return false;
+  }
+}
+
+function webhookProblems(config: Config): string[] {
+  const kind = config.webhookKind ?? "bearer";
+  if (kind === "bearer") {
+    const problems: string[] = [];
+    if (!config.webhookUrl) problems.push("GROK_BOT_WEBHOOK_URL");
+    else if (!isAllowedServiceUrl(config.webhookUrl)) problems.push("GROK_BOT_WEBHOOK_URL (invalid)");
+    if (!config.webhookSecret) problems.push("GROK_BOT_WEBHOOK_SECRET");
+    return problems;
+  }
+  if (kind === "telegram") {
+    const problems: string[] = [];
+    if (!config.webhookSecret) problems.push("GROK_BOT_WEBHOOK_SECRET");
+    if (!(config.webhookChatId ?? "").trim()) problems.push("WEBHOOK_CHAT_ID");
+    return problems;
+  }
+  if (kind === "ntfy") {
+    if (!config.webhookUrl.trim()) return ["GROK_BOT_WEBHOOK_URL"];
+    if (!normalizeNtfyUrl(config.webhookUrl)) return ["GROK_BOT_WEBHOOK_URL (invalid)"];
+    return [];
+  }
+  if (!config.webhookUrl.trim()) return ["GROK_BOT_WEBHOOK_URL"];
+  if (!isHttpsNoUserinfo(config.webhookUrl.trim())) return ["GROK_BOT_WEBHOOK_URL (invalid)"];
+  return [];
+}
+
 function checkConfig(config: Config): DoctorCheck {
   const problems: string[] = [];
   if (!config.t3McpUrl) problems.push("T3_MCP_URL");
   else if (!isAllowedServiceUrl(config.t3McpUrl)) problems.push("T3_MCP_URL (invalid)");
-  if (!config.webhookUrl) problems.push("GROK_BOT_WEBHOOK_URL");
-  else if (!isAllowedServiceUrl(config.webhookUrl)) problems.push("GROK_BOT_WEBHOOK_URL (invalid)");
-  if (!config.webhookSecret) problems.push("GROK_BOT_WEBHOOK_SECRET");
+  problems.push(...webhookProblems(config));
   if (!config.environmentId) problems.push("ENVIRONMENT_ID");
   else if (!isUuid(config.environmentId)) problems.push("ENVIRONMENT_ID (invalid)");
   if (problems.length > 0) {
@@ -201,7 +234,15 @@ async function checkMcp(
 }
 
 async function checkPing(config: Config, fetchImpl: FetchLike, clock: Clock): Promise<DoctorCheck> {
-  if (!config.webhookUrl || !config.webhookSecret || !isAllowedServiceUrl(config.webhookUrl)) {
+  const delivery = resolveWebhookDelivery(config, null);
+  const channel = delivery
+    ? (defaultChannelConfig(config, delivery) ?? {
+        kind: "bearer" as const,
+        url: delivery.url,
+        secret: delivery.secret,
+      })
+    : undefined;
+  if (!delivery || !channel || !isChannelConfigured(channel)) {
     return { name: "webhook_ping", status: "fail", detail: "webhook settings are missing" };
   }
   const occurredAt = new Date(clock.now()).toISOString();
@@ -214,9 +255,8 @@ async function checkPing(config: Config, fetchImpl: FetchLike, clock: Clock): Pr
     untrusted: true,
   };
   try {
-    const result = await postWake({
-      url: config.webhookUrl,
-      secret: config.webhookSecret,
+    const result = await postChannelWake({
+      channel,
       body,
       dedupKey: `ping:${clock.now()}`,
       fetchImpl,

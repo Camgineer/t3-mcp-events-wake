@@ -4,7 +4,9 @@
 # or 403 and the process stored auth_status=reauth_required. A policy of always,
 # unless-stopped, or on-failure would start the container again and loop on that
 # status. Re-authorize, then start the service. The systemd unit uses
-# RestartPreventExitStatus=2 for the same reason.
+# RestartPreventExitStatus=2 for the same reason. launchd is different: the
+# generated plist sets T3_WAKE_SUPERVISED=launchd so re-authorization exits 0
+# and KeepAlive does not restart-loop. Docker keeps exit status 2.
 #
 # One-off commands replace `run`:
 #   docker compose run --rm wake status
