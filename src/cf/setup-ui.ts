@@ -1,8 +1,19 @@
 import { setupCopy } from "./setup-i18n.ts";
-export function renderSetupHtml(input: { initialized: boolean; adminSecretConfigured?: boolean }): string {
+function escapeAttr(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function renderSetupHtml(input: {
+  initialized: boolean;
+  adminSecretConfigured?: boolean;
+  claimCodeRequired?: boolean;
+  passwordCreatedAt?: string;
+}): string {
   const copyJson = JSON.stringify(setupCopy).replace(/</g, "\\u003c");
   const configured = input.adminSecretConfigured ? "true" : "false";
   const mode = input.initialized ? "login" : "bootstrap";
+  const claimRequired = input.claimCodeRequired ? "true" : "false";
+  const passwordCreatedAt = escapeAttr(input.passwordCreatedAt ?? "");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -146,7 +157,7 @@ details details {
 details details > summary { font-weight: 600; }
 </style>
 </head>
-<body data-setup-mode="${mode}" data-admin-configured="${configured}">
+<body data-setup-mode="${mode}" data-admin-configured="${configured}" data-claim-code-required="${claimRequired}" data-password-created-at="${passwordCreatedAt}">
 <main id="app"></main>
 <div id="status" role="status" aria-live="polite" class="visually-hidden"></div>
 <noscript><p>This setup page needs JavaScript.</p></noscript>
@@ -155,6 +166,8 @@ details details > summary { font-weight: 600; }
   var app = document.querySelector("#app");
   var live = document.querySelector("#status");
   var mode = document.body.dataset.setupMode === "bootstrap" ? "bootstrap" : "login";
+  var claimRequired = document.body.dataset.claimCodeRequired === "true";
+  var passwordCreatedAt = document.body.dataset.passwordCreatedAt || "";
   var oauthOk = new URLSearchParams(location.search).get("oauth") === "ok";
   var oneTime = "";
   var QUICK = ["pull_request_merge", "pull_request_create", "t3_project_delete"];
@@ -492,6 +505,21 @@ details details > summary { font-weight: 600; }
       var item = el("article", { className: "event" });
       var needsSecret = row.configured === false;
       item.append(el("p", { text: name }));
+      var host = typeof row.webhookHost === "string" ? row.webhookHost : "";
+      if (host) item.append(el("p", { text: t("channelHost") + " " + host }));
+      var ownerLabel = t("channelOwnerYou");
+      if (typeof row.ownerClientId === "string" && row.ownerClientId) {
+        var clients = Array.isArray(state.oauthClients) ? state.oauthClients : [];
+        var namedOwner = "";
+        for (var ownerIndex = 0; ownerIndex < clients.length; ownerIndex += 1) {
+          var client = clients[ownerIndex];
+          if (client && client.clientId === row.ownerClientId && typeof client.clientName === "string" && client.clientName) {
+            namedOwner = client.clientName;
+          }
+        }
+        ownerLabel = namedOwner || row.ownerClientId;
+      }
+      item.append(el("p", { text: t("channelOwner") + " " + ownerLabel }));
       if (kind) item.append(badge("ok", t("channel_" + kind)));
       if (needsSecret) item.append(badge("warn", t("channelNeedsSecret")));
       if (row.fanOut) item.append(el("p", { className: "badge warn", text: t("fanOutTag") }));
@@ -787,6 +815,10 @@ details details > summary { font-weight: 600; }
         next.input.value = "";
         confirm.input.value = "";
         say(t("passwordChanged"));
+        if (result.data && typeof result.data.generatedSecret === "string" && result.data.generatedSecret) {
+          form.append(el("p", { className: "hint", text: t("proxySecretRotated") }));
+          form.append(el("code", { text: result.data.generatedSecret }));
+        }
       }).catch(function () {
         submit.disabled = false;
         say(t("reachFail"));
@@ -806,6 +838,14 @@ details details > summary { font-weight: 600; }
       className: "hint",
       text: t("bootstrapHint")
     });
+    var claim = null;
+    if (claimRequired) {
+      claim = passwordField("setup-claim-code", t("claimCode"), "off", t("revealPassword"));
+      claim.input.required = true;
+      claim.input.setAttribute("aria-describedby", "bootstrap-hint");
+      var claimHint = el("p", { className: "hint", text: t("claimCodeHint") });
+      claim.wrap.append(claimHint);
+    }
     var password = passwordField("setup-password", t("newPassword"), "new-password", t("revealPassword"));
     password.input.required = true;
     password.input.minLength = 8;
@@ -822,6 +862,7 @@ details details > summary { font-weight: 600; }
     var form = el("form", { method: "post", action: "/setup/api/bootstrap", "aria-labelledby": "bootstrap-title" },
       el("h2", { id: "bootstrap-title", text: t("bootstrapTitle") }),
       hint,
+      claim ? claim.wrap : null,
       password.wrap,
       confirm.wrap,
       error,
@@ -851,8 +892,18 @@ details details > summary { font-weight: 600; }
         return;
       }
       submit.disabled = true;
-      api("/setup/api/bootstrap", { password: value }).then(function (result) {
+      var payload = { password: value };
+      if (claim) payload.claimCode = claim.input.value;
+      api("/setup/api/bootstrap", payload).then(function (result) {
         submit.disabled = false;
+        if (result.status === 401) {
+          if (claim) claim.input.setAttribute("aria-invalid", "true");
+          error.hidden = false;
+          error.textContent = t("claimCodeBad");
+          say(t("claimCodeBad"));
+          if (claim) claim.input.focus();
+          return;
+        }
         if (result.status === 409) {
           mode = "login";
           say(t("alreadyLocked"));
@@ -898,12 +949,16 @@ details details > summary { font-weight: 600; }
     var password = passwordField("setup-password", t("setupPassword"), "current-password", t("revealPassword"));
     password.input.required = true;
     password.input.setAttribute("aria-describedby", "login-hint");
+    var created = passwordCreatedAt
+      ? el("p", { id: "password-created", className: "hint", text: t("passwordCreated") + " " + passwordCreatedAt })
+      : null;
     var error = el("p", { id: "login-error", className: "error" });
     error.hidden = true;
     var submit = el("button", { type: "submit", className: "primary", text: t("signIn") });
     var form = el("form", { method: "post", action: "/setup/api/login", "aria-labelledby": "login-title" },
       el("h2", { id: "login-title", text: t("loginTitle") }),
       hint,
+      created,
       password.wrap,
       error,
       submit

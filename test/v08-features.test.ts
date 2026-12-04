@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import type { OAuthClientMetadata } from "@modelcontextprotocol/client";
 
+import { derivePurposeKey } from "../src/cf/auth-crypto.ts";
 import type { CfConfig } from "../src/cf/config.ts";
 import type { CfSqlCursor, CfSqlStorage, SqlValue } from "../src/cf/cf-types.ts";
 import type { ExtraChannel } from "../src/cf/extra-channels.ts";
@@ -472,6 +473,7 @@ test("UI extra channels route /mcp/:target even when WEBHOOK_TARGETS is empty", 
     url: BOT_URL,
     secret: BOT_SECRET,
     fanOut: false,
+    ownerClientId: null,
   };
   priority.store.setExtraChannels([uiChannel]);
   const named = settledWake("thread-priority", "evt-priority", "Priority title");
@@ -490,6 +492,7 @@ test("UI extra channels route /mcp/:target even when WEBHOOK_TARGETS is empty", 
     url: "https://ui.example/hook",
     secret: "",
     fanOut: false,
+    ownerClientId: null,
   };
   priority.store.setExtraChannels([blocked]);
   const blockedWake = settledWake("thread-blocked", "evt-blocked", "Blocked");
@@ -565,7 +568,7 @@ test("changing the setup password invalidates old cookies and old passwords", as
     postJson(`${PUBLIC}/setup/api/password`, { currentSecret: "not-admin", newPassword: "short" }, headers),
   );
   assert.equal(wrong.status, 401);
-  assert.equal(runtime.store.getMeta("setup:login_failures"), null);
+  assert.equal(runtime.store.getMeta("setup:login_failures"), "1");
   const short = await runtime.fetch(
     postJson(`${PUBLIC}/setup/api/password`, { currentSecret: ADMIN, newPassword: "short" }, headers),
   );
@@ -574,6 +577,7 @@ test("changing the setup password invalidates old cookies and old passwords", as
     postJson(`${PUBLIC}/setup/api/password`, { currentSecret: ADMIN, newPassword: "x".repeat(257) }, headers),
   );
   assert.equal(tooLong.status, 400);
+  assert.equal(runtime.store.getMeta("setup:login_failures"), "1");
   assert.equal(runtime.store.getSetupPasswordHash(), null);
 
   const changed = await runtime.fetch(
@@ -591,13 +595,14 @@ test("changing the setup password invalidates old cookies and old passwords", as
   const sessionKey = runtime.store.getSetupSessionKey() ?? "";
   assert.equal(
     await verifySignedLinkToken({
-      secret: sessionKey,
+      secret: await derivePurposeKey(sessionKey, SETUP_SESSION_PURPOSE),
       token: cookieToken(nextPair),
       purpose: SETUP_SESSION_PURPOSE,
       nowSec: Math.floor(NOW / 1000),
     }),
     true,
   );
+  assert.equal(runtime.store.getMeta("setup:login_failures"), null);
   assert.equal((await runtime.fetch(new Request(`${PUBLIC}/setup/api/state`, { headers: auth(oldPair) }))).status, 401);
   assert.equal((await runtime.fetch(new Request(`${PUBLIC}/setup/api/state`, { headers: auth(nextPair) }))).status, 200);
 

@@ -22,6 +22,7 @@ function bearer(name: string, overrides: Partial<ExtraChannel> = {}): ExtraChann
     url: overrides.url ?? HOOK,
     secret: overrides.secret ?? TOKEN,
     fanOut: overrides.fanOut ?? false,
+    ownerClientId: overrides.ownerClientId ?? null,
     ...(overrides.chatId ? { chatId: overrides.chatId } : {}),
     ...(overrides.projectIds ? { projectIds: overrides.projectIds } : {}),
     ...(overrides.titlePrefixes ? { titlePrefixes: overrides.titlePrefixes } : {}),
@@ -59,6 +60,7 @@ test("legacy extra channel JSON without routing rules parses and views as empty 
   assert.ok(channel);
   assert.equal(channel.projectIds, undefined);
   assert.equal(channel.titlePrefixes, undefined);
+  assert.equal(channel.ownerClientId, null);
   assert.equal(Object.prototype.hasOwnProperty.call(channel, "projectIds"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(channel, "titlePrefixes"), false);
   assert.deepEqual(extraChannelView(channel).projectIds, []);
@@ -304,4 +306,100 @@ test("matchExtraChannelTarget skips unconfigured channels", () => {
     }),
     undefined,
   );
+});
+
+test("changing the webhook binding without a new secret clears the saved secret", () => {
+  const created = expectChannel(prepare({ name: "bot-alpha" }));
+  const moved = prepareExtraChannel(
+    { name: "bot-alpha", kind: "bearer", webhookUrl: "https://other.example/hook/path?token=1" },
+    [created],
+    "id-moved",
+  );
+  const movedChannel = expectChannel(moved);
+  assert.equal(movedChannel.secret, "");
+  assert.equal(movedChannel.url, "https://other.example/hook/path?token=1");
+  assert.equal(extraChannelView(movedChannel).webhookHost, "other.example");
+  assert.equal(extraChannelView(movedChannel).configured, false);
+
+  const sameUrl = expectChannel(
+    prepareExtraChannel({ name: "bot-alpha", fanOut: true }, [created], "id-same"),
+  );
+  assert.equal(sameUrl.secret, TOKEN);
+  assert.equal(sameUrl.url, HOOK);
+
+  const blankSecret = prepareExtraChannel({ name: "bot-alpha", webhookSecret: "" }, [created], "id-blank");
+  assert.equal(blankSecret.ok, false);
+  if (!blankSecret.ok) assert.equal(blankSecret.error, "webhookSecret must be a non-empty string");
+
+  const kindChange = expectChannel(
+    prepareExtraChannel(
+      { name: "bot-alpha", kind: "ntfy", webhookUrl: "https://ntfy.example/desk" },
+      [created],
+      "id-kind",
+    ),
+  );
+  assert.equal(kindChange.kind, "ntfy");
+  assert.equal(kindChange.secret, "");
+
+  const telegram = expectChannel(
+    prepareExtraChannel(
+      { name: "bot-tg", kind: "telegram", chatId: "100", webhookSecret: "tg-secret" },
+      [],
+      "id-tg",
+    ),
+  );
+  const chatChange = expectChannel(
+    prepareExtraChannel({ name: "bot-tg", kind: "telegram", chatId: "200" }, [telegram], "id-tg2"),
+  );
+  assert.equal(chatChange.chatId, "200");
+  assert.equal(chatChange.secret, "");
+
+  const fresh = prepareExtraChannel({ name: "bot-new", kind: "bearer", webhookUrl: HOOK }, [], "id-new");
+  assert.equal(fresh.ok, false);
+  if (!fresh.ok) assert.equal(fresh.error, "webhookSecret must be a non-empty string");
+});
+
+test("oauth callers can only change channels they own", () => {
+  const owned = expectChannel(
+    prepareExtraChannel(
+      { name: "bot-alpha", kind: "bearer", url: HOOK, secret: TOKEN },
+      [],
+      "id-owned",
+      { restrictOwner: true, ownerClientId: "client-a" },
+    ),
+  );
+  assert.equal(owned.ownerClientId, "client-a");
+  const stolen = prepareExtraChannel(
+    { name: "bot-alpha", fanOut: true },
+    [owned],
+    "id-stolen",
+    { restrictOwner: true, ownerClientId: "client-b" },
+  );
+  assert.deepEqual(stolen, { ok: false, error: "channel owned by another client" });
+  const kept = expectChannel(
+    prepareExtraChannel({ name: "bot-alpha", fanOut: true }, [owned], "id-kept", {
+      restrictOwner: true,
+      ownerClientId: "client-a",
+    }),
+  );
+  assert.equal(kept.ownerClientId, "client-a");
+  assert.equal(kept.secret, TOKEN);
+
+  const ownerCreated = expectChannel(prepare({ name: "bot-owner" }));
+  assert.equal(ownerCreated.ownerClientId, null);
+  const oauthTouch = prepareExtraChannel(
+    { name: "bot-owner", fanOut: false },
+    [ownerCreated],
+    "id-touch",
+    { restrictOwner: true, ownerClientId: "client-a" },
+  );
+  assert.deepEqual(oauthTouch, { ok: false, error: "channel owned by another client" });
+  const managed = expectChannel(prepareExtraChannel({ name: "bot-owner", fanOut: false }, [ownerCreated], "id-ui"));
+  assert.equal(managed.ownerClientId, null);
+  assert.equal(managed.secret, TOKEN);
+
+  const legacy = parseExtraChannels(JSON.stringify([{ ...owned, ownerClientId: undefined }]));
+  assert.equal(legacy[0]?.ownerClientId, null);
+  const noisy = parseExtraChannels(JSON.stringify([{ ...owned, ownerClientId: "x".repeat(129) }]));
+  assert.equal(noisy[0]?.ownerClientId, null);
 });

@@ -367,9 +367,9 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   assert.equal(locked.headers.get("retry-after"), "60");
   html = await locked.text();
   const duringLock = await postConsent(runtime, html, ADMIN);
-  assert.equal(duringLock.status, 429);
-  assert.equal(duringLock.headers.get("set-cookie"), null);
-  assert.equal(duringLock.headers.get("location"), null);
+  assert.equal(duringLock.status, 302);
+  assert.match(duringLock.headers.get("set-cookie") ?? "", /t3_wake_session=/);
+  assert.ok(duringLock.headers.get("location"));
   await duringLock.text();
 
   now.ms += 60_000;
@@ -409,11 +409,26 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   );
   assert.equal(replay.status, 400);
   assert.deepEqual(await replay.json(), { error: "invalid_grant" });
+  const revokedByReplay = await runtime.fetch(
+    mcp({ jsonrpc: "2.0", id: 11, method: "tools/list", params: {} }, alphaTokens.access_token),
+  );
+  assert.equal(revokedByReplay.status, 401);
+  await revokedByReplay.json();
+  const reauthPage = await runtime.fetch(
+    new Request(authorizeUrl(alphaId, alphaChallenge, "state-alpha-2"), { headers: { cookie } }),
+  );
+  assert.equal(reauthPage.status, 200);
+  const freshAlpha = await exchangeCode(
+    runtime,
+    alphaId,
+    authorizationCode(await postConsent(runtime, await reauthPage.text(), undefined, cookie)),
+    ALPHA_VERIFIER,
+  );
   const betaTokens = await exchangeCode(runtime, betaId, betaCode, BETA_VERIFIER);
 
   hits.length = 0;
   const listed = await runtime.fetch(
-    mcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, alphaTokens.access_token),
+    mcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, freshAlpha.access_token),
   );
   assert.equal(listed.status, 200);
   const listedBody = (await listed.json()) as ToolResult;
@@ -426,7 +441,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   assert.equal(hits.length, 1);
   assert.equal(hits[0]?.url.startsWith(T3), true);
   assert.equal(hits[0]?.headers.authorization, `Bearer ${UPSTREAM}`);
-  assert.equal(hits[0]?.headers.authorization?.includes(alphaTokens.access_token), false);
+  assert.equal(hits[0]?.headers.authorization?.includes(freshAlpha.access_token), false);
 
   hits.length = 0;
   const registered = await runtime.fetch(
@@ -446,7 +461,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
           },
         },
       },
-      alphaTokens.access_token,
+      freshAlpha.access_token,
     ),
   );
   assert.equal(registered.status, 200);
@@ -476,7 +491,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
         method: "tools/call",
         params: { name: "t3_thread_launch", arguments: { title: "alpha notes", projectId: "proj-alpha" } },
       },
-      alphaTokens.access_token,
+      freshAlpha.access_token,
     ),
   );
   assert.equal(launched.status, 200);
@@ -513,7 +528,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
     assert.equal(typeof client.createdAt, "string");
     assert.equal(typeof client.lastUsedAt, "string");
   }
-  for (const secret of [ADMIN, PROXY, UPSTREAM, CHANNEL_SECRET, alphaTokens.access_token, alphaTokens.refresh_token, betaTokens.access_token, betaTokens.refresh_token, REDIRECT]) {
+  for (const secret of [ADMIN, PROXY, UPSTREAM, CHANNEL_SECRET, alphaTokens.access_token, alphaTokens.refresh_token, freshAlpha.access_token, freshAlpha.refresh_token, betaTokens.access_token, betaTokens.refresh_token, REDIRECT]) {
     assert.equal(stateText.includes(secret), false, secret);
   }
 
@@ -533,7 +548,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   assert.deepEqual(await revoked.json(), { ok: true, revokedTokens: 1 });
 
   const alphaRejected = await runtime.fetch(
-    mcp({ jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }, alphaTokens.access_token),
+    mcp({ jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }, freshAlpha.access_token),
   );
   assert.equal(alphaRejected.status, 401);
   assert.deepEqual(await alphaRejected.json(), { error: "unauthorized" });
@@ -543,7 +558,7 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "refresh_token",
-        refresh_token: alphaTokens.refresh_token,
+        refresh_token: freshAlpha.refresh_token,
         client_id: alphaId,
       }).toString(),
     }),

@@ -36,6 +36,14 @@ export type McpProxyRegistration = {
   webhookTarget: string | null;
 };
 
+export type McpOAuthTokenCheck =
+  | { valid: true; clientId: string; resource: string | null }
+  | { valid: false };
+
+export type McpProxyCaller =
+  | { kind: "static" }
+  | { kind: "oauth"; clientId: string; resource: string | null };
+
 export type McpProxyHandlerOptions = {
   request: Request;
   url: URL;
@@ -44,9 +52,9 @@ export type McpProxyHandlerOptions = {
   upstreamAccessToken: string | undefined;
   onUpstreamReauth: (status: 401 | 403) => void | Promise<void>;
   onAutoRegister: (registration: McpProxyRegistration) => void | Promise<void>;
-  onSyntheticTool?: (name: string, args: Record<string, unknown>) => Promise<SyntheticToolOutcome>;
+  onSyntheticTool?: (name: string, args: Record<string, unknown>, caller: McpProxyCaller) => Promise<SyntheticToolOutcome>;
   extraTargets?: readonly string[];
-  verifyOAuthToken?: (token: string) => Promise<boolean>;
+  verifyOAuthToken?: (token: string) => Promise<McpOAuthTokenCheck>;
   wwwAuthenticate?: string;
   waitUntil?: (promise: Promise<unknown>) => void;
   log?: (line: string) => void;
@@ -67,18 +75,44 @@ export function parseMcpProxyPath(pathname: string): { target: string | null } |
   return { target: rest };
 }
 
+function stripSlashPath(pathname: string): string {
+  if (pathname.length > 1 && pathname.endsWith("/")) return pathname.slice(0, -1);
+  return pathname;
+}
+
+export function oauthResourceMatches(resource: string | null, requestUrl: URL): boolean {
+  const requestPath = stripSlashPath(requestUrl.pathname);
+  if (resource === null || resource.trim().length === 0) return requestPath === "/mcp";
+  let parsed: URL;
+  try {
+    parsed = new URL(resource);
+  } catch {
+    return false;
+  }
+  return stripSlashPath(parsed.pathname) === requestPath && parsed.origin === requestUrl.origin;
+}
+
 export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<Response> {
   const route = parseMcpProxyPath(options.url.pathname);
   if (!route) return json({ error: "not found" }, 404);
   const presented = bearerToken(options.request);
-  const staticMatch = await bearerMatches(presented, options.config.mcpProxySecret);
-  const oauthMatch =
-    !staticMatch && presented !== undefined && options.verifyOAuthToken
-      ? await options.verifyOAuthToken(presented)
-      : false;
-  if (!staticMatch && !oauthMatch) {
-    return json({ error: "unauthorized" }, 401, { "www-authenticate": options.wwwAuthenticate ?? "Bearer" });
+  const [adminHit, staticHit] = await Promise.all([
+    bearerMatches(presented, options.config.adminSecret),
+    bearerMatches(presented, options.config.mcpProxySecret),
+  ]);
+  const challenge = { "www-authenticate": options.wwwAuthenticate ?? "Bearer" };
+  if (adminHit) return json({ error: "unauthorized" }, 401, challenge);
+  let caller: McpProxyCaller | undefined;
+  if (staticHit) {
+    caller = { kind: "static" };
+  } else if (presented !== undefined && options.verifyOAuthToken) {
+    const check = await options.verifyOAuthToken(presented);
+    if (check.valid) {
+      if (!oauthResourceMatches(check.resource, options.url)) return json({ error: "unauthorized" }, 401, challenge);
+      caller = { kind: "oauth", clientId: check.clientId, resource: check.resource };
+    }
   }
+  if (!caller) return json({ error: "unauthorized" }, 401, challenge);
   if (route.target !== null && !knownProxyTarget(route.target, options.config, options.extraTargets)) {
     return json({ error: "not found" }, 404);
   }
@@ -99,7 +133,7 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
     const denied = deniedPolicyResponse(bodyText, options.config.mcpProxyDenyTools);
     if (denied) return denied;
     rewriteList = bodyListsTools(bodyText);
-    const synthetic = await dispatchSynthetic(bodyText, options);
+    const synthetic = await dispatchSynthetic(bodyText, options, caller);
     if (synthetic?.kind === "done") return synthetic.response;
     if (synthetic?.kind === "forward") {
       bodyText = synthetic.body;
@@ -396,11 +430,12 @@ function toolEnvelope(id: string | number | null, outcome: SyntheticToolOutcome)
 async function runSynthetic(
   call: SyntheticCall,
   options: McpProxyHandlerOptions,
+  caller: McpProxyCaller,
 ): Promise<SyntheticToolOutcome> {
   if (call.invalidArguments) return { isError: true, payload: { ok: false, error: "arguments must be an object" } };
   if (!options.onSyntheticTool) return { isError: true, payload: { ok: false, error: "tool unavailable" } };
   try {
-    return await options.onSyntheticTool(call.name, call.args);
+    return await options.onSyntheticTool(call.name, call.args, caller);
   } catch {
     options.log?.("mcp proxy synthetic tool failed");
     return { isError: true, payload: { ok: false, error: "request failed" } };
@@ -411,7 +446,11 @@ type SyntheticDispatch =
   | { kind: "done"; response: Response }
   | { kind: "forward"; body: string; merge: (upstreamText: string) => string };
 
-async function dispatchSynthetic(raw: string, options: McpProxyHandlerOptions): Promise<SyntheticDispatch | undefined> {
+async function dispatchSynthetic(
+  raw: string,
+  options: McpProxyHandlerOptions,
+  caller: McpProxyCaller,
+): Promise<SyntheticDispatch | undefined> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -432,7 +471,7 @@ async function dispatchSynthetic(raw: string, options: McpProxyHandlerOptions): 
     if (!record || !call) continue;
     const id = record.id;
     const rpcId = typeof id === "string" || typeof id === "number" ? id : null;
-    localByIndex.set(index, toolEnvelope(rpcId, await runSynthetic(call, options)));
+    localByIndex.set(index, toolEnvelope(rpcId, await runSynthetic(call, options, caller)));
   }
   if (syntheticAt.length === items.length) {
     if (!batch) {

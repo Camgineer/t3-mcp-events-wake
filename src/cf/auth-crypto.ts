@@ -1,4 +1,4 @@
-import { constantTimeEqual } from "../standard-webhooks.ts";
+import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual } from "../standard-webhooks.ts";
 
 export const SETUP_COOKIE_NAME = "t3_wake_session";
 
@@ -96,6 +96,65 @@ export function setupCookie(token: string, maxAge: number): string {
 
 export function clearSetupCookie(): string {
   return `${SETUP_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
+}
+
+function utf8(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+
+async function hmacSha256(secret: string, message: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", bufferOf(utf8(secret)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", key, bufferOf(utf8(message)));
+  return new Uint8Array(signature);
+}
+
+// HMAC-SHA256(secret, purpose) as hex. Callers use that hex string as the next HMAC key.
+export async function derivePurposeKey(secret: string, purpose: string): Promise<string> {
+  if (secret.length === 0) return "";
+  return bytesToHex(await hmacSha256(secret, purpose));
+}
+
+export async function signSetupSession(input: { secret: string; expSec: number; epoch: number }): Promise<string> {
+  if (!Number.isInteger(input.expSec) || !Number.isInteger(input.epoch) || input.epoch < 0) {
+    throw new Error("session expiry and epoch must be integers");
+  }
+  const payload = bytesToBase64Url(
+    utf8(JSON.stringify({ purpose: "setup_session", exp: input.expSec, epoch: input.epoch })),
+  );
+  const signature = await hmacSha256(input.secret, payload);
+  return `${payload}.${bytesToBase64Url(signature)}`;
+}
+
+export async function verifySetupSession(input: {
+  secret: string;
+  token: string;
+  nowSec: number;
+}): Promise<{ ok: true; epoch: number } | { ok: false }> {
+  if (input.secret.length === 0 || input.token.length === 0 || input.token.length > 4096) return { ok: false };
+  const parts = input.token.split(".");
+  if (parts.length !== 2) return { ok: false };
+  const payload = parts[0] ?? "";
+  const presented = parts[1] ?? "";
+  if (payload.length === 0 || presented.length === 0) return { ok: false };
+  const actual = base64UrlToBytes(presented);
+  if (!actual) return { ok: false };
+  const expected = await hmacSha256(input.secret, payload);
+  if (!constantTimeEqual(actual, expected)) return { ok: false };
+  const decoded = base64UrlToBytes(payload);
+  if (!decoded) return { ok: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(decoded)) as unknown;
+  } catch {
+    return { ok: false };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false };
+  const record = parsed as Record<string, unknown>;
+  if (record.purpose !== "setup_session") return { ok: false };
+  if (typeof record.exp !== "number" || !Number.isInteger(record.exp)) return { ok: false };
+  if (!Number.isFinite(input.nowSec) || input.nowSec > record.exp) return { ok: false };
+  if (typeof record.epoch !== "number" || !Number.isInteger(record.epoch) || record.epoch < 0) return { ok: false };
+  return { ok: true, epoch: record.epoch };
 }
 
 export function parseCookie(cookieHeader: string | null, name: string): string | undefined {

@@ -1,13 +1,16 @@
 // Workers-safe MCP OAuth 2.1 authorization server.
 // Storage is injected so this file stays free of D1 and node: imports.
-import { isHttpsNoUserinfo, randomHex } from "./auth-crypto.ts";
+import { derivePurposeKey, isHttpsNoUserinfo, randomHex } from "./auth-crypto.ts";
 import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual } from "../standard-webhooks.ts";
 
-export const MCP_OAUTH_ACCESS_TTL_SEC = 30 * 24 * 3600;
+export const MCP_OAUTH_ACCESS_TTL_SEC = 60 * 60;
 export const MCP_OAUTH_REFRESH_TTL_SEC = 180 * 24 * 3600;
 export const MCP_OAUTH_CODE_TTL_SEC = 120;
 export const MCP_OAUTH_MAX_CLIENTS = 64;
 export const MCP_OAUTH_DEFAULT_SCOPE = "mcp";
+export const MCP_OAUTH_REGISTER_LIMIT = 96;
+export const MCP_OAUTH_REGISTER_WINDOW_MS = 10 * 60 * 1000;
+const CONSENT_PURPOSE = "mcp_oauth_consent";
 
 const CONSENT_TTL_SEC = 5 * 60;
 const MAX_REDIRECT_URIS = 8;
@@ -59,6 +62,7 @@ export type OAuthTokenRecord = {
   expiresAt: number;
   createdAt: number;
   lastUsedAt: number;
+  familyId?: string | null;
 };
 
 export type OAuthRefreshRecord = {
@@ -70,7 +74,17 @@ export type OAuthRefreshRecord = {
   resource: string | null;
   expiresAt: number;
   createdAt: number;
+  familyId?: string | null;
 };
+
+export type OAuthSpentRecord = {
+  tokenHash: string;
+  kind: "code" | "refresh";
+  clientId: string;
+  familyId: string | null;
+};
+
+export type RegistrationSlot = { allowed: true } | { allowed: false; retryAfterSec: number };
 
 export interface McpOAuthStore {
   saveMcpOAuthClient(client: OAuthClientRecord): void;
@@ -90,6 +104,11 @@ export interface McpOAuthStore {
   consumeMcpOAuthRefresh(tokenHash: string, nowMs: number): OAuthRefreshRecord | undefined;
   revokeMcpOAuthRefreshByHash(tokenHash: string): boolean;
   revokeMcpOAuthRefreshesByClient(clientId: string): number;
+  listMcpOAuthRefreshes(): OAuthRefreshRecord[];
+  noteMcpOAuthSpent(record: OAuthSpentRecord): void;
+  findMcpOAuthSpent(tokenHash: string): OAuthSpentRecord | undefined;
+  revokeMcpOAuthFamily(clientId: string, familyId: string): void;
+  consumeRegistrationSlot(nowMs: number): RegistrationSlot;
   pruneExpiredMcpOAuth(nowMs: number): void;
 }
 
@@ -114,7 +133,7 @@ export type McpOAuthHandlerOptions = {
 };
 
 export type McpOAuthAccessCheck =
-  | { valid: true; tokenId: string; clientId: string; clientName: string }
+  | { valid: true; tokenId: string; clientId: string; clientName: string; resource: string | null }
   | { valid: false };
 
 type OAuthRoute =
@@ -186,6 +205,7 @@ type PageCopy = {
   handoffDeniedBody: string;
   handoffButton: string;
   handoffCloseHint: string;
+  sendsToLabel: string;
 };
 
 const ENGLISH: PageCopy = {
@@ -217,6 +237,7 @@ const ENGLISH: PageCopy = {
   handoffDeniedBody: "Connection denied. Returning to the client now. If it did not open automatically, click the button below.",
   handoffButton: "Open client",
   handoffCloseHint: "You can close this tab once the client confirms it is connected.",
+  sendsToLabel: "Sends the sign-in result to:",
 };
 
 const CHINESE: PageCopy = {
@@ -248,6 +269,7 @@ const CHINESE: PageCopy = {
   handoffDeniedBody: "已拒绝连接，正在返回客户端。如果没有自动返回，请点击下方按钮。",
   handoffButton: "返回客户端",
   handoffCloseHint: "客户端提示连接完成后，你可以关闭此标签页。",
+  sendsToLabel: "登录结果将发送到：",
 };
 
 const PAGE_STYLE = `:root {
@@ -570,12 +592,14 @@ function activeClientIds(store: McpOAuthStore, nowMs: number): Set<string> {
   for (const token of store.listMcpOAuthTokens()) {
     if (token.expiresAt > nowMs) active.add(token.clientId);
   }
+  for (const refresh of store.listMcpOAuthRefreshes()) {
+    if (refresh.expiresAt > nowMs) active.add(refresh.clientId);
+  }
   return active;
 }
 
 function ensureClientCapacity(store: McpOAuthStore, nowMs: number): boolean {
-  // Idle means no unexpired access token. Refresh tokens are not listable, so eviction also
-  // revokes that client's refresh tokens instead of leaving an orphan that can no longer rotate.
+  // Idle means no unexpired access token and no unexpired refresh token.
   const active = activeClientIds(store, nowMs);
   while (store.listMcpOAuthClients().length >= MCP_OAUTH_MAX_CLIENTS) {
     const idle = store
@@ -611,7 +635,7 @@ async function hmacSha256(secret: string, message: string): Promise<Uint8Array> 
 
 async function signConsent(ticket: ConsentTicket, secret: string): Promise<string> {
   const payload = bytesToBase64Url(utf8(JSON.stringify(ticket)));
-  const signature = await hmacSha256(secret, payload);
+  const signature = await hmacSha256(await derivePurposeKey(secret, CONSENT_PURPOSE), payload);
   return `${payload}.${bytesToBase64Url(signature)}`;
 }
 
@@ -629,7 +653,7 @@ async function verifyConsent(
   if (payloadPart.length === 0 || signaturePart.length === 0) return false;
   const actual = base64UrlToBytes(signaturePart);
   if (!actual) return false;
-  const signature = await hmacSha256(secret, payloadPart);
+  const signature = await hmacSha256(await derivePurposeKey(secret, CONSENT_PURPOSE), payloadPart);
   if (!constantTimeEqual(actual, signature)) return false;
   const payloadBytes = base64UrlToBytes(payloadPart);
   if (!payloadBytes) return false;
@@ -819,6 +843,16 @@ function setupRequiredPage(): Response {
   return htmlResponse(html, 200);
 }
 
+function redirectDestination(redirectUri: string): string {
+  try {
+    const url = new URL(redirectUri);
+    if (url.protocol === "https:" || url.protocol === "http:") return url.origin;
+    return url.protocol;
+  } catch {
+    return redirectUri;
+  }
+}
+
 function hiddenInput(name: string, value: string): string {
   return `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
 }
@@ -867,6 +901,7 @@ function consentPage(input: {
   const html = documentPage(
     copy,
     `<h1 id="consent-title">${escapeHtml(copy.heading)}</h1>
+<p class="dest"><strong>${escapeHtml(copy.sendsToLabel)}</strong> <code>${escapeHtml(redirectDestination(input.fields.redirectUri))}</code></p>
 <p><strong>${escapeHtml(input.clientName)}</strong> ${escapeHtml(copy.asking)}</p>
 <dl>
 <div><dt>${escapeHtml(copy.clientLabel)}</dt><dd>${escapeHtml(input.clientName)}</dd></div>
@@ -943,6 +978,7 @@ async function issueTokenPair(
   scope: string,
   resource: string | null,
   nowMs: number,
+  familyId: string,
 ): Promise<Response> {
   const accessToken = `mcp_at_${randomHex(32)}`;
   const refreshToken = `mcp_rt_${randomHex(32)}`;
@@ -957,6 +993,7 @@ async function issueTokenPair(
     expiresAt: nowMs + MCP_OAUTH_ACCESS_TTL_SEC * 1000,
     createdAt: nowMs,
     lastUsedAt: nowMs,
+    familyId,
   });
   store.saveMcpOAuthRefresh({
     tokenId: `mcp_rtid_${randomHex(16)}`,
@@ -967,6 +1004,7 @@ async function issueTokenPair(
     resource,
     expiresAt: nowMs + MCP_OAUTH_REFRESH_TTL_SEC * 1000,
     createdAt: nowMs,
+    familyId,
   });
   touchClient(store, client, nowMs);
   return tokenJson(
@@ -990,7 +1028,13 @@ export async function verifyMcpOAuthAccessToken(
   const record = store.getMcpOAuthTokenByHash(await sha256Hex(token));
   if (!record || record.expiresAt <= nowMs) return { valid: false };
   store.touchMcpOAuthToken(record.tokenId, nowMs);
-  return { valid: true, tokenId: record.tokenId, clientId: record.clientId, clientName: record.clientName };
+  return {
+    valid: true,
+    tokenId: record.tokenId,
+    clientId: record.clientId,
+    clientName: record.clientName,
+    resource: record.resource,
+  };
 }
 
 function handleProtectedResource(target: string | null, method: string, issuer: string): Response {
@@ -1031,6 +1075,12 @@ function handleAuthorizationServer(method: string, issuer: string): Response {
 
 async function handleRegister(options: McpOAuthHandlerOptions): Promise<Response> {
   if (options.request.method.toUpperCase() !== "POST") return methodNotAllowed("POST, OPTIONS", true);
+  const slot = options.store.consumeRegistrationSlot(options.nowMs);
+  if (!slot.allowed) {
+    const headers = corsHeaders();
+    headers.set("retry-after", String(slot.retryAfterSec));
+    return json({ error: "rate_limited" }, 429, headers);
+  }
   if (mediaType(options.request.headers.get("content-type")) !== "application/json") {
     return json({ error: "invalid_client_metadata" }, 400, corsHeaders());
   }
@@ -1372,10 +1422,23 @@ async function readTokenFields(request: Request): Promise<Map<string, string> | 
   return firstEntries(new URLSearchParams(text));
 }
 
+function revokeSpentFamily(store: McpOAuthStore, tokenHash: string, kind: OAuthSpentRecord["kind"]): void {
+  const spent = store.findMcpOAuthSpent(tokenHash);
+  if (!spent || spent.kind !== kind) return;
+  if (spent.familyId && spent.familyId.length > 0) {
+    store.revokeMcpOAuthFamily(spent.clientId, spent.familyId);
+    return;
+  }
+  store.revokeMcpOAuthTokensByClient(spent.clientId);
+  store.revokeMcpOAuthRefreshesByClient(spent.clientId);
+}
+
 async function handleAuthorizationCodeGrant(options: McpOAuthHandlerOptions, request: Extract<TokenRequest, { kind: "authorization_code" }>): Promise<Response> {
   // Burn the code before PKCE so a wrong verifier and a replay both fail closed.
-  const record = options.store.consumeMcpOAuthCode(await sha256Hex(request.code), options.nowMs);
+  const codeHash = await sha256Hex(request.code);
+  const record = options.store.consumeMcpOAuthCode(codeHash, options.nowMs);
   if (!record || record.clientId !== request.clientId || record.redirectUri !== request.redirectUri) {
+    if (!record) revokeSpentFamily(options.store, codeHash, "code");
     return tokenJson({ error: "invalid_grant" }, 400);
   }
   if (request.resource.length > 0 && record.resource !== null && request.resource !== record.resource) {
@@ -1387,17 +1450,36 @@ async function handleAuthorizationCodeGrant(options: McpOAuthHandlerOptions, req
   }
   const client = lookupClient(options.store, record.clientId);
   if (!client) return tokenJson({ error: "invalid_grant" }, 400);
-  return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs);
+  const familyId = `mcp_fam_${randomHex(16)}`;
+  options.store.noteMcpOAuthSpent({
+    tokenHash: codeHash,
+    kind: "code",
+    clientId: record.clientId,
+    familyId,
+  });
+  return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs, familyId);
 }
 
 async function handleRefreshGrant(options: McpOAuthHandlerOptions, request: Extract<TokenRequest, { kind: "refresh_token" }>): Promise<Response> {
-  const record = options.store.consumeMcpOAuthRefresh(await sha256Hex(request.refreshToken), options.nowMs);
-  if (!record || (request.clientId.length > 0 && record.clientId !== request.clientId)) {
+  const refreshHash = await sha256Hex(request.refreshToken);
+  const record = options.store.consumeMcpOAuthRefresh(refreshHash, options.nowMs);
+  if (!record) {
+    revokeSpentFamily(options.store, refreshHash, "refresh");
+    return tokenJson({ error: "invalid_grant" }, 400);
+  }
+  if (request.clientId.length > 0 && record.clientId !== request.clientId) {
     return tokenJson({ error: "invalid_grant" }, 400);
   }
   const client = lookupClient(options.store, record.clientId);
   if (!client) return tokenJson({ error: "invalid_grant" }, 400);
-  return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs);
+  const familyId = record.familyId && record.familyId.length > 0 ? record.familyId : `mcp_fam_${randomHex(16)}`;
+  options.store.noteMcpOAuthSpent({
+    tokenHash: refreshHash,
+    kind: "refresh",
+    clientId: record.clientId,
+    familyId,
+  });
+  return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs, familyId);
 }
 
 async function handleToken(options: McpOAuthHandlerOptions): Promise<Response> {

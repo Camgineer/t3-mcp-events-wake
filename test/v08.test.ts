@@ -231,9 +231,11 @@ test("setup login locks out after 5 failures, refuses a valid password, then bac
     }
   }
   const adminLocked = await admin.fetch(loginRequest(ADMIN));
-  await assertLocked(adminLocked, 60);
-  assert.equal(admin.store.getMeta("setup:login_failures"), "5");
-  adminAt.ms += 60_000;
+  assert.equal(adminLocked.status, 200);
+  assert.match(adminLocked.headers.get("set-cookie") ?? "", /t3_wake_session=/);
+  assert.equal(admin.store.getMeta("setup:login_failures"), null);
+  assert.equal(admin.store.getMeta("setup:login_locked_until"), null);
+  await adminLocked.json();
   const adminOk = await admin.fetch(loginRequest(ADMIN));
   assert.equal(adminOk.status, 200);
   assert.equal(admin.store.getMeta("setup:login_failures"), null);

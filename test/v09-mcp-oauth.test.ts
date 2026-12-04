@@ -9,6 +9,8 @@ import {
   MCP_OAUTH_DEFAULT_SCOPE,
   MCP_OAUTH_MAX_CLIENTS,
   MCP_OAUTH_REFRESH_TTL_SEC,
+  MCP_OAUTH_REGISTER_LIMIT,
+  MCP_OAUTH_REGISTER_WINDOW_MS,
   buildMcpWwwAuthenticate,
   handleMcpOAuthRequest,
   isMcpOAuthPath,
@@ -20,7 +22,9 @@ import {
   type OAuthAuthCodeRecord,
   type OAuthClientRecord,
   type OAuthRefreshRecord,
+  type OAuthSpentRecord,
   type OAuthTokenRecord,
+  type RegistrationSlot,
   type SetupPasswordResult,
 } from "../src/cf/mcp-oauth-server.ts";
 
@@ -51,6 +55,8 @@ class MemoryOAuthStore implements McpOAuthStore {
   readonly codes = new Map<string, OAuthAuthCodeRecord>();
   readonly tokens = new Map<string, OAuthTokenRecord>();
   readonly refreshes = new Map<string, OAuthRefreshRecord>();
+  readonly spent = new Map<string, OAuthSpentRecord>();
+  private registerHits: number[] = [];
 
   saveMcpOAuthClient(client: OAuthClientRecord): void {
     this.clients.set(client.clientId, { ...client, redirectUris: [...client.redirectUris] });
@@ -151,6 +157,40 @@ class MemoryOAuthStore implements McpOAuthStore {
       count += 1;
     }
     return count;
+  }
+
+  listMcpOAuthRefreshes(): OAuthRefreshRecord[] {
+    return [...this.refreshes.values()].map((record) => ({ ...record }));
+  }
+
+  noteMcpOAuthSpent(record: OAuthSpentRecord): void {
+    this.spent.set(record.tokenHash, { ...record });
+  }
+
+  findMcpOAuthSpent(tokenHash: string): OAuthSpentRecord | undefined {
+    const record = this.spent.get(tokenHash);
+    return record ? { ...record } : undefined;
+  }
+
+  revokeMcpOAuthFamily(clientId: string, familyId: string): void {
+    for (const [tokenId, record] of this.tokens) {
+      if (record.clientId === clientId && record.familyId === familyId) this.tokens.delete(tokenId);
+    }
+    for (const [tokenId, record] of this.refreshes) {
+      if (record.clientId === clientId && record.familyId === familyId) this.refreshes.delete(tokenId);
+    }
+  }
+
+  consumeRegistrationSlot(nowMs: number): RegistrationSlot {
+    const windowStart = nowMs - MCP_OAUTH_REGISTER_WINDOW_MS;
+    this.registerHits = this.registerHits.filter((at) => at >= windowStart);
+    if (this.registerHits.length >= MCP_OAUTH_REGISTER_LIMIT) {
+      const oldest = this.registerHits[0] ?? nowMs;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + MCP_OAUTH_REGISTER_WINDOW_MS - nowMs) / 1000));
+      return { allowed: false, retryAfterSec };
+    }
+    this.registerHits.push(nowMs);
+    return { allowed: true };
   }
 
   pruneExpiredMcpOAuth(nowMs: number): void {
@@ -527,11 +567,13 @@ test("registration evicts the oldest idle client and refuses when every client i
   const evicted = await registerClient(store, { client_name: "bot-beta", redirect_uris: [REDIRECT] }, NOW + 64);
   assert.equal(store.clients.size, 64);
   assert.ok(store.getMcpOAuthClient(ids[0] ?? ""));
-  assert.equal(store.getMcpOAuthClient(ids[1] ?? ""), undefined);
-  assert.ok(store.getMcpOAuthClient(ids[2] ?? ""));
+  assert.ok(store.getMcpOAuthClient(ids[1] ?? ""));
+  assert.equal(store.getMcpOAuthClient(ids[2] ?? ""), undefined);
   assert.equal(store.getMcpOAuthClient(String(evicted.client_id))?.clientName, "bot-beta");
-  assert.equal(store.refreshes.size, 0);
+  assert.equal(store.refreshes.size, 1);
   assert.equal(store.tokens.size, 1);
+  assert.equal(store.tokens.get("mcp_tid_active")?.clientId, ids[0]);
+  assert.equal(store.tokens.has("mcp_tid_expired"), false);
 
   const blockedStore = new MemoryOAuthStore();
   const activeIds: string[] = [];
@@ -606,6 +648,8 @@ test("a signed-in session approves in one click and can exchange the code", asyn
   assert.equal(page.html.includes('name="password"'), false);
   assert.match(page.html, />Approve</);
   assert.match(page.html, /value="deny" formnovalidate/);
+  assert.match(page.html, /Sends the sign-in result to:/);
+  assert.match(page.html, /<code>https:\/\/client\.example<\/code>/);
   assert.match(page.html, /<strong>bot-alpha<\/strong>/);
   assert.match(page.html, /https:\/\/wake\.example\/mcp\/bot-alpha/);
   assert.match(page.html, /alpha, &lt;b&gt;beta&lt;\/b&gt;/);
@@ -672,6 +716,7 @@ test("a signed-in session approves in one click and can exchange the code", asyn
     assert.equal(fresh.clientId, clientId);
     assert.equal(fresh.clientName, "bot-alpha");
     assert.equal(fresh.tokenId, stored?.tokenId);
+    assert.equal(fresh.resource, `${ISSUER}/mcp/bot-alpha`);
   }
   assert.equal(store.listMcpOAuthTokens()[0]?.lastUsedAt, NOW + 5_000);
   const expiresAt = stored?.expiresAt ?? 0;
@@ -680,6 +725,7 @@ test("a signed-in session approves in one click and can exchange the code", asyn
     tokenId: fresh.tokenId,
     clientId,
     clientName: "bot-alpha",
+    resource: `${ISSUER}/mcp/bot-alpha`,
   } : { valid: false });
   assert.deepEqual(await verifyMcpOAuthAccessToken(accessToken, store, expiresAt), { valid: false });
   assert.deepEqual(await verifyMcpOAuthAccessToken("", store, NOW), { valid: false });
@@ -712,6 +758,7 @@ test("the consent page signs in with the setup password, locks out, and retries"
   });
   assert.match(chinese.html, /lang="zh"/);
   assert.match(chinese.html, /允许连接|登录并允许/);
+  assert.match(chinese.html, /登录结果将发送到：/);
   assert.match(chinese.html, /登录并允许/);
   assert.match(chinese.html, />拒绝</);
   assert.equal(chinese.html.includes(">Approve<"), false);
@@ -1085,6 +1132,7 @@ test("PKCE failures, replay, resource mismatch, and expiry burn the authorizatio
     { store, nowMs: NOW + 20 },
   );
   assert.equal(good.status, 200);
+  const goodBody = await readJson(good);
   const replay = await call(
     postForm("/mcp-oauth/token", {
       grant_type: "authorization_code",
@@ -1097,7 +1145,8 @@ test("PKCE failures, replay, resource mismatch, and expiry burn the authorizatio
   );
   assert.equal(replay.status, 400);
   assert.equal((await readJson(replay)).error, "invalid_grant");
-  assert.equal(store.tokens.size, 1);
+  assert.equal(store.tokens.size, 0);
+  assert.equal((await verifyMcpOAuthAccessToken(String(goodBody.access_token), store, NOW + 20)).valid, false);
 
   const mismatchCode = await issue(NOW + 30, `${ISSUER}/mcp/bot-alpha`);
   const mismatched = await call(
@@ -1248,6 +1297,8 @@ test("refresh tokens rotate once and revocation kills access and refresh tokens"
   });
   assert.equal(replay.status, 400);
   assert.equal((await readJson(replay)).error, "invalid_grant");
+  assert.equal((await verifyMcpOAuthAccessToken(accessToken, store, NOW + 2_000)).valid, false);
+  assert.equal((await verifyMcpOAuthAccessToken(String(rotated.access_token), store, NOW + 2_000)).valid, false);
 
   const stolen = await call(
     postForm("/mcp-oauth/token", {
@@ -1359,4 +1410,41 @@ test("the OAuth server module stays on the Workers runtime", async () => {
     }
     seenBody = true;
   }
+});
+
+test("the consent page shows where the sign-in result is sent", async () => {
+  const store = new MemoryOAuthStore();
+  const created = await registerClient(store, { client_name: "bot-alpha", redirect_uris: ["grokbot://callback"] });
+  const page = await consentHtml(store, String(created.client_id), await pkceS256Challenge(VERIFIER), {
+    isSetupAuthorized: async () => true,
+    params: { redirect_uri: "grokbot://callback" },
+  });
+  assert.equal(page.response.status, 200);
+  assert.match(page.html, /Sends the sign-in result to:/);
+  assert.match(page.html, /<code>grokbot:<\/code>/);
+  assert.match(page.html, /value="grokbot:\/\/callback"/);
+});
+
+test("unauthenticated registration is rate limited per store", async () => {
+  const store = new MemoryOAuthStore();
+  for (let index = 0; index < MCP_OAUTH_REGISTER_LIMIT; index += 1) {
+    const response = await call(postJson("/mcp-oauth/register", { redirect_uris: [] }), { store, nowMs: NOW });
+    assert.equal(response.status, 400, `slot ${index}`);
+    assert.equal((await readJson(response)).error, "invalid_redirect_uri");
+  }
+  const limited = await call(postJson("/mcp-oauth/register", { client_name: "bot-alpha", redirect_uris: [REDIRECT] }), {
+    store,
+    nowMs: NOW,
+  });
+  assert.equal(limited.status, 429);
+  assert.equal((await readJson(limited)).error, "rate_limited");
+  assert.equal(limited.headers.get("retry-after"), "600");
+  assert.equal(store.clients.size, 0);
+
+  const later = await call(postJson("/mcp-oauth/register", { client_name: "bot-alpha", redirect_uris: [REDIRECT] }), {
+    store,
+    nowMs: NOW + MCP_OAUTH_REGISTER_WINDOW_MS + 1,
+  });
+  assert.equal(later.status, 201);
+  assert.equal(store.clients.size, 1);
 });
