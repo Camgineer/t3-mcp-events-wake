@@ -231,7 +231,14 @@ test("tools/list JSON and SSE advertise the self-registration tools unless denie
   const listedBody = (await listed.json()) as {
     result: { tools: Array<{ name: string; inputSchema?: { required?: string[]; properties?: Record<string, unknown> } }> };
   };
-  assert.deepEqual(toolNames(listedBody), ["t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread"]);
+  assert.deepEqual(toolNames(listedBody), [
+    "t3_thread_read",
+    "t3_wake_register_channel",
+    "t3_wake_bind_thread",
+    "t3_wake_inbox",
+    "t3_wake_ack",
+    "t3_wake_status",
+  ]);
   const register = listedBody.result.tools.find((tool) => tool.name === "t3_wake_register_channel");
   const bind = listedBody.result.tools.find((tool) => tool.name === "t3_wake_bind_thread");
   assert.ok(register?.inputSchema);
@@ -245,7 +252,14 @@ test("tools/list JSON and SSE advertise the self-registration tools unless denie
   assert.equal(sse.status, 200);
   const sseText = await sse.text();
   assert.equal(sseText.includes("event: message"), true);
-  assert.deepEqual(namesFromSse(sseText), ["t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread"]);
+  assert.deepEqual(namesFromSse(sseText), [
+    "t3_thread_read",
+    "t3_wake_register_channel",
+    "t3_wake_bind_thread",
+    "t3_wake_inbox",
+    "t3_wake_ack",
+    "t3_wake_status",
+  ]);
 
   const hidden = harness({
     config: { mcpProxyDenyTools: ["t3_wake_register_channel", "t3_wake_bind_thread"] },
@@ -257,10 +271,10 @@ test("tools/list JSON and SSE advertise the self-registration tools unless denie
   const hiddenJson = (await (await hidden.runtime.fetch(mcp("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as {
     result: { tools: Array<{ name: string }> };
   };
-  assert.deepEqual(toolNames(hiddenJson), ["t3_thread_read"]);
+  assert.deepEqual(toolNames(hiddenJson), ["t3_thread_read", "t3_wake_inbox", "t3_wake_ack", "t3_wake_status"]);
   const hiddenSse = await hidden.runtime.fetch(mcp("/mcp", { jsonrpc: "2.0", id: "sse", method: "tools/list" }));
   const hiddenSseText = await hiddenSse.text();
-  assert.deepEqual(namesFromSse(hiddenSseText), ["t3_thread_read"]);
+  assert.deepEqual(namesFromSse(hiddenSseText), ["t3_thread_read", "t3_wake_inbox", "t3_wake_ack", "t3_wake_status"]);
   assert.equal(hiddenSseText.includes("t3_wake_register_channel"), false);
   assert.equal(hiddenSseText.includes("t3_wake_bind_thread"), false);
 
@@ -271,7 +285,13 @@ test("tools/list JSON and SSE advertise the self-registration tools unless denie
   const partial = (await (await oneDenied.runtime.fetch(mcp("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }))).json()) as {
     result: { tools: Array<{ name: string }> };
   };
-  assert.deepEqual(toolNames(partial), ["t3_thread_read", "t3_wake_bind_thread"]);
+  assert.deepEqual(toolNames(partial), [
+    "t3_thread_read",
+    "t3_wake_bind_thread",
+    "t3_wake_inbox",
+    "t3_wake_ack",
+    "t3_wake_status",
+  ]);
 });
 
 test("denied t3_wake_register_channel returns -32003 and does not store the channel", async () => {

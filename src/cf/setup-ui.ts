@@ -497,8 +497,56 @@ details details > summary { font-weight: 600; }
 
   function extraSection(state) {
     var rows = Array.isArray(state.extraChannels) ? state.extraChannels : [];
+    var clients = Array.isArray(state.oauthClients) ? state.oauthClients : [];
     var list = el("div", { id: "extra-channel-list" });
-    if (rows.length === 0) list.append(el("p", { className: "hint", text: t("extraEmpty") }));
+    var channelBuckets = {};
+    if (rows.length === 0 && clients.length === 0) list.append(el("p", { className: "hint", text: t("botsEmpty") }));
+    function botActions(clientId, clientName) {
+      var revoke = el("button", { type: "button", className: "ghost", text: t("revokeAccess") });
+      if (clientName) revoke.setAttribute("aria-label", t("revokeAccess") + " " + clientName);
+      revoke.addEventListener("click", function () {
+        if (!clientId) {
+          say(t("revokeFail"));
+          return;
+        }
+        revoke.disabled = true;
+        api("/setup/api/oauth/revoke", { clientId: clientId }).then(function (result) {
+          revoke.disabled = false;
+          if (!result.ok) {
+            say(t("revokeFail"));
+            return;
+          }
+          var revoked = result.data && typeof result.data.revokedTokens === "number" ? result.data.revokedTokens : 0;
+          say(t("revokedClient").replace("{count}", String(revoked)));
+          return load();
+        }).catch(function () {
+          revoke.disabled = false;
+          say(t("reachFail"));
+        });
+      });
+      var removeBot = el("button", { type: "button", className: "ghost", text: t("deleteBot") });
+      if (clientName) removeBot.setAttribute("aria-label", t("deleteBot") + " " + clientName);
+      removeBot.addEventListener("click", function () {
+        if (!clientId) {
+          say(t("deleteBotFail"));
+          return;
+        }
+        removeBot.disabled = true;
+        api("/setup/api/bots/delete", { clientId: clientId }).then(function (result) {
+          removeBot.disabled = false;
+          if (!result.ok) {
+            say(t("deleteBotFail"));
+            return;
+          }
+          say(t("deletedBot"));
+          return load();
+        }).catch(function () {
+          removeBot.disabled = false;
+          say(t("reachFail"));
+        });
+      });
+      return el("div", { className: "actions" }, revoke, removeBot);
+    }
     rows.forEach(function (row) {
       var name = typeof row.name === "string" ? row.name : "";
       var kind = typeof row.kind === "string" ? row.kind : "";
@@ -507,7 +555,7 @@ details details > summary { font-weight: 600; }
       item.append(el("p", { text: name }));
       var host = typeof row.webhookHost === "string" ? row.webhookHost : "";
       if (host) item.append(el("p", { text: t("channelHost") + " " + host }));
-      var ownerLabel = t("channelOwnerYou");
+      var ownerLabel = t("botsYou");
       if (typeof row.ownerClientId === "string" && row.ownerClientId) {
         var clients = Array.isArray(state.oauthClients) ? state.oauthClients : [];
         var namedOwner = "";
@@ -522,6 +570,7 @@ details details > summary { font-weight: 600; }
       item.append(el("p", { text: t("channelOwner") + " " + ownerLabel }));
       if (kind) item.append(badge("ok", t("channel_" + kind)));
       if (needsSecret) item.append(badge("warn", t("channelNeedsSecret")));
+      else item.append(badge("ok", t("botReady")));
       if (row.fanOut) item.append(el("p", { className: "badge warn", text: t("fanOutTag") }));
       var projectBadges = tagRow(t("extraProjectIds"), row.projectIds);
       var prefixBadges = tagRow(t("extraTitlePrefixes"), row.titlePrefixes);
@@ -605,6 +654,39 @@ details details > summary { font-weight: 600; }
         });
         item.append(completeForm);
       }
+      var stats = null;
+      var botRows = Array.isArray(state.bots) ? state.bots : [];
+      for (var statIndex = 0; statIndex < botRows.length; statIndex += 1) {
+        if (botRows[statIndex] && botRows[statIndex].name === name) stats = botRows[statIndex];
+      }
+      if (stats && typeof stats.lastWakeAt === "string" && stats.lastWakeAt) {
+        var delivery = typeof stats.lastDeliveryStatus === "string" ? stats.lastDeliveryStatus : "";
+        item.append(el("p", { className: "hint", text: t("lastWake") + " " + stats.lastWakeAt + (delivery ? " · " + delivery : "") }));
+      } else {
+        item.append(el("p", { className: "hint", text: t("noWakesYet") }));
+      }
+      if (stats && typeof stats.pendingWakes === "number" && stats.pendingWakes > 0) {
+        item.append(el("p", { className: "hint", text: t("pendingWakes").replace("{count}", String(stats.pendingWakes)) }));
+      }
+      var sendTest = el("button", { type: "button", className: "ghost", text: t("sendTest") });
+      sendTest.addEventListener("click", function () {
+        sendTest.disabled = true;
+        api("/setup/api/channels", { name: name, test: true }).then(function (result) {
+          sendTest.disabled = false;
+          if (!result.ok) {
+            say(t("channelFail"));
+            return;
+          }
+          var testPing = result.data && result.data.ping ? result.data.ping : {};
+          var testOutcome = typeof testPing.outcome === "string" ? testPing.outcome : "";
+          say(testOutcome === "accepted" ? t("testAccepted") : t("testFailed"));
+          return load();
+        }).catch(function () {
+          sendTest.disabled = false;
+          say(t("reachFail"));
+        });
+      });
+      item.append(sendTest);
       var remove = el("button", { type: "button", className: "ghost", text: t("deleteChannel") });
       remove.addEventListener("click", function () {
         remove.disabled = true;
@@ -623,7 +705,41 @@ details details > summary { font-weight: 600; }
         });
       });
       item.append(remove);
-      list.append(item);
+      var ownerKey = typeof row.ownerClientId === "string" && row.ownerClientId ? row.ownerClientId : "";
+      if (!channelBuckets[ownerKey]) channelBuckets[ownerKey] = [];
+      channelBuckets[ownerKey].push(item);
+    });
+    var seenOwners = {};
+    clients.forEach(function (client) {
+      var clientId = client && typeof client.clientId === "string" ? client.clientId : "";
+      var clientName = client && typeof client.clientName === "string" && client.clientName ? client.clientName : clientId;
+      if (clientId) seenOwners[clientId] = true;
+      var card = el("article", { className: "event" });
+      if (clientName) card.append(el("p", { text: clientName }));
+      var tokenCount = client && typeof client.tokenCount === "number" ? client.tokenCount : 0;
+      var lastUsed = client && typeof client.lastUsedAt === "string" ? client.lastUsedAt : "";
+      card.append(el("p", { className: "hint", text: t("oauthTokenCount").replace("{count}", String(tokenCount)) }));
+      if (lastUsed) card.append(el("p", { className: "hint", text: t("oauthLastUsed") + " " + lastUsed }));
+      var owned = clientId && channelBuckets[clientId] ? channelBuckets[clientId] : [];
+      if (owned.length === 0) card.append(badge("warn", t("botNoWakeMethod")));
+      owned.forEach(function (node) { card.append(node); });
+      card.append(botActions(clientId, clientName));
+      list.append(card);
+    });
+    (channelBuckets[""] || []).forEach(function (node) {
+      var card = el("article", { className: "event" });
+      card.append(el("p", { text: t("botsYou") }));
+      card.append(node);
+      list.append(card);
+    });
+    Object.keys(channelBuckets).forEach(function (key) {
+      if (!key || seenOwners[key]) return;
+      channelBuckets[key].forEach(function (node) {
+        var card = el("article", { className: "event" });
+        card.append(el("p", { text: key }));
+        card.append(node);
+        list.append(card);
+      });
     });
     var nameField = textField("extra-name", t("extraName"));
     nameField.input.maxLength = 64;
@@ -666,7 +782,7 @@ details details > summary { font-weight: 600; }
     applyExtra();
     var submit = el("button", { type: "submit", className: "primary", text: t("addAndTest") });
     var form = el("form", { method: "post", action: "/setup/api/channels", id: "extra-channel-form" },
-      el("h2", { id: "extra-add-title", text: t("addExtra") }),
+      el("h2", { id: "extra-add-title", text: t("addWakeMethod") }),
       nameField.wrap,
       el("div", { className: "field" }, el("label", { htmlFor: "extra-kind", text: t("channelLabel") }), kindSelect),
       url.wrap,
@@ -750,10 +866,10 @@ details details > summary { font-weight: 600; }
       });
     });
     var block = el("details", { id: "extra-channels" });
-    if (rows.length > 0) block.open = true;
+    if (rows.length > 0 || clients.length > 0) block.open = true;
     block.append(
-      el("summary", { text: t("extraTitle") }),
-      el("p", { className: "hint", text: t("extraHint") }),
+      el("summary", { text: t("botsTitle") }),
+      el("p", { className: "hint", text: t("botsHint") }),
       list,
       form
     );
@@ -1053,6 +1169,14 @@ details details > summary { font-weight: 600; }
       el("h2", { id: "step1-title", text: t("step1Title") }),
       el("p", { className: "hint", text: t("t3Hint") }),
       badge(badgeKind, connected ? label + " · " + ingress : label),
+      el("div", { className: "field" },
+        el("label", { htmlFor: "environment-id", text: t("environmentId") }),
+        copyControl("environment-id", typeof state.environmentId === "string" ? state.environmentId : "", t("copyEnvironmentId"), t("copiedEnvironmentId"))
+      ),
+      el("div", { className: "field" },
+        el("label", { htmlFor: "bot-mcp-url", text: t("botMcpUrl") }),
+        copyControl("bot-mcp-url", mcpUrl(), t("copyMcp"), t("copiedMcp"))
+      ),
       t3.wrap,
       watch.wrap,
       t3Error,
@@ -1289,7 +1413,6 @@ details details > summary { font-weight: 600; }
     var details = el("details");
     if (state.mcpProxyEnabled || oneTime) details.open = true;
     details.append(summary, proxyForm);
-    var clientsBlock = oauthClientsSection(state);
     proxyForm.append(
       proxyOn.wrap,
       el("p", { id: "proxy-hint", className: "hint", text: t("proxyHint") }),
@@ -1298,7 +1421,6 @@ details details > summary { font-weight: 600; }
       el("div", { className: "field" }, el("label", { htmlFor: "deny-custom", text: t("denyCustom") }), custom),
       el("div", { className: "field" }, el("label", { htmlFor: "mcp-url", text: t("mcpUrl") }), copyControl("mcp-url", mcpUrl(), t("copyMcp"), t("copiedMcp")))
     );
-    if (clientsBlock) proxyForm.append(clientsBlock);
     proxyForm.append(advanced, proxyError, el("div", { className: "actions" }, saveProxy));
     function sendProxy(rotateSecret) {
       proxyError.hidden = true;

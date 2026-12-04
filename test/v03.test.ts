@@ -12,7 +12,7 @@ import { WakeBridgeRuntime, type BridgeSession } from "../src/cf/worker-core.ts"
 import type { Clock } from "../src/clock.ts";
 import { inputDedupKey, settledDedupKey, watchDedupKey, type PollPage, type ThreadReadView } from "../src/domain.ts";
 import type { ListedEventType } from "../src/protocol.ts";
-import { REAUTH_HINT } from "../src/auth-state.ts";
+
 import { ReauthRequiredError } from "../src/session.ts";
 import {
   EVENTS_SUBSCRIBE_METHOD,
@@ -874,7 +874,7 @@ test("reauth records status and posts one signed oauth link without secrets", as
     httpStatus?: number;
   };
   assert.equal(alert.eventType, "daemon.reauth_required");
-  assert.equal(alert.hint, REAUTH_HINT);
+  assert.equal(alert.hint, "Open reauthUrl in a browser to sign in again.");
   assert.equal(alert.httpStatus, 401);
   assert.equal(hits[0]?.headers.authorization, `Bearer ${WEBHOOK_SECRET}`);
   assert.equal(hits[0]?.headers["idempotency-key"], `reauth:${ENV}`);

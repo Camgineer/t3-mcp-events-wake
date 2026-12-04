@@ -129,7 +129,27 @@ export type McpOAuthHandlerOptions = {
   csrfSecret: () => string;
   denyTools: readonly string[];
   extraTargets?: readonly string[];
+  consentWake?: ConsentWake;
   log?: (line: string) => void;
+};
+
+export type ConsentWakeDraft = {
+  kind: string;
+  url: string;
+  secret: string;
+  chatId: string;
+  test: boolean;
+};
+
+export type ConsentWakeSave =
+  | { ok: true; skipped: true }
+  | { ok: true; name: string; test: boolean }
+  | { ok: false; error: string };
+
+export type ConsentWake = {
+  bound(clientId: string): boolean;
+  save(clientId: string, clientName: string, draft: ConsentWakeDraft): Promise<ConsentWakeSave>;
+  test(name: string): Promise<{ outcome: "accepted" | "failed" | "unresolved"; status?: number }>;
 };
 
 export type McpOAuthAccessCheck =
@@ -206,6 +226,29 @@ type PageCopy = {
   handoffButton: string;
   handoffCloseHint: string;
   sendsToLabel: string;
+  wakeTitle: string;
+  wakeHint: string;
+  wakeKindLabel: string;
+  wakeUrlLabel: string;
+  wakeSecretLabel: string;
+  wakeChatLabel: string;
+  wakeTestLabel: string;
+  wakeKindBearer: string;
+  wakeKindNtfy: string;
+  wakeKindDiscord: string;
+  wakeKindSlack: string;
+  wakeKindFeishu: string;
+  wakeKindTelegram: string;
+  wakeUrlError: string;
+  wakeSecretError: string;
+  wakeChatError: string;
+  wakeKindError: string;
+  wakeLimitError: string;
+  wakeInvalid: string;
+  wakeSaved: string;
+  wakeTestAccepted: string;
+  wakeTestFailed: string;
+  wakeTestUnresolved: string;
 };
 
 const ENGLISH: PageCopy = {
@@ -238,6 +281,29 @@ const ENGLISH: PageCopy = {
   handoffButton: "Open client",
   handoffCloseHint: "You can close this tab once the client confirms it is connected.",
   sendsToLabel: "Sends the sign-in result to:",
+  wakeTitle: "Where should this bot's wakes go?",
+  wakeHint: "Optional. Leave this blank to approve access only. The secret is saved on this server and is not sent back to the bot.",
+  wakeKindLabel: "Kind",
+  wakeUrlLabel: "Webhook URL",
+  wakeSecretLabel: "Secret",
+  wakeChatLabel: "Telegram chat ID",
+  wakeTestLabel: "Send a test wake",
+  wakeKindBearer: "Grok Bot Routine / Bearer webhook",
+  wakeKindNtfy: "ntfy",
+  wakeKindDiscord: "Discord",
+  wakeKindSlack: "Slack",
+  wakeKindFeishu: "Feishu",
+  wakeKindTelegram: "Telegram",
+  wakeUrlError: "Use an https URL with no username or password.",
+  wakeSecretError: "Enter a non-empty secret.",
+  wakeChatError: "Telegram needs a chat ID.",
+  wakeKindError: "Choose a wake method.",
+  wakeLimitError: "Too many wake methods are already saved.",
+  wakeInvalid: "That wake method could not be saved.",
+  wakeSaved: "Wake method saved.",
+  wakeTestAccepted: "Test wake accepted.",
+  wakeTestFailed: "Wake method saved, but the test wake failed.",
+  wakeTestUnresolved: "Wake method saved, but the test wake could not be sent.",
 };
 
 const CHINESE: PageCopy = {
@@ -270,6 +336,29 @@ const CHINESE: PageCopy = {
   handoffButton: "返回客户端",
   handoffCloseHint: "客户端提示连接完成后，你可以关闭此标签页。",
   sendsToLabel: "登录结果将发送到：",
+  wakeTitle: "这个机器人的唤醒发到哪里？",
+  wakeHint: "可选。留空则只批准访问。密钥只保存在这台服务器上，不会回传给机器人。",
+  wakeKindLabel: "类型",
+  wakeUrlLabel: "Webhook 地址",
+  wakeSecretLabel: "密钥",
+  wakeChatLabel: "Telegram 聊天 ID",
+  wakeTestLabel: "发送测试唤醒",
+  wakeKindBearer: "Grok Bot Routine / Bearer Webhook",
+  wakeKindNtfy: "ntfy",
+  wakeKindDiscord: "Discord",
+  wakeKindSlack: "Slack",
+  wakeKindFeishu: "飞书",
+  wakeKindTelegram: "Telegram",
+  wakeUrlError: "请使用不含用户名或密码的 https 地址。",
+  wakeSecretError: "请填写非空密钥。",
+  wakeChatError: "Telegram 需要聊天 ID。",
+  wakeKindError: "请选择一种唤醒方式。",
+  wakeLimitError: "已保存的唤醒方式过多。",
+  wakeInvalid: "无法保存该唤醒方式。",
+  wakeSaved: "已保存唤醒方式。",
+  wakeTestAccepted: "测试唤醒已接受。",
+  wakeTestFailed: "唤醒方式已保存，但测试唤醒失败。",
+  wakeTestUnresolved: "唤醒方式已保存，但测试唤醒无法发送。",
 };
 
 const PAGE_STYLE = `:root {
@@ -335,8 +424,8 @@ dt { color: var(--muted); font-size: 0.85rem; }
 dd, code { overflow-wrap: anywhere; }
 .field { margin-block: 1rem; }
 .field label { display: block; margin-block-end: 0.25rem; }
-input[type="password"], button { font: inherit; font-size: max(1rem, 1em); min-block-size: 3rem; }
-input[type="password"] {
+input[type="password"], input[type="url"], input[type="text"], select, button { font: inherit; font-size: max(1rem, 1em); min-block-size: 3rem; }
+input[type="password"], input[type="url"], input[type="text"], select {
   inline-size: 100%;
   padding-inline: 0.75rem;
   border: 1px solid var(--input-border);
@@ -344,6 +433,9 @@ input[type="password"] {
   background: var(--input);
   color: var(--text);
 }
+.wake { margin-block: 1rem; }
+.wake summary { cursor: pointer; min-block-size: 3rem; display: flex; align-items: center; }
+.check { display: flex; gap: 0.5rem; align-items: center; min-block-size: 3rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 button, a.btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; font: inherit; font-size: max(1rem, 1em); min-block-size: 3rem; padding-inline: 1rem; border-radius: 0.5rem; border: 1px solid transparent; cursor: pointer; }
 button.primary, a.btn.primary { background: var(--accent); color: var(--accent-text); }
@@ -717,12 +809,16 @@ function clientHandoffPage(input: {
   entries: Array<[string, string]>;
   approved: boolean;
   extra?: HeadersInit;
+  note?: string;
+  delaySec?: number;
 }): Response {
   const copy = copyFor(input.request);
   const target = appendQuery(input.redirectUri, input.entries);
   const escaped = escapeHtml(target);
   const heading = input.approved ? copy.handoffApprovedTitle : copy.handoffDeniedTitle;
   const bodyText = input.approved ? copy.handoffApprovedBody : copy.handoffDeniedBody;
+  const delay = input.delaySec ?? 0;
+  const note = input.note ? `<p>${escapeHtml(input.note)}</p>` : "";
   const html = `<!doctype html>
 <html lang="${copy.lang}">
 <head>
@@ -730,7 +826,7 @@ function clientHandoffPage(input: {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="refresh" content="0;url=${escaped}">
+<meta http-equiv="refresh" content="${delay};url=${escaped}">
 <title>${escapeHtml(heading)}</title>
 <style>${PAGE_STYLE}</style>
 </head>
@@ -739,6 +835,7 @@ function clientHandoffPage(input: {
 <p class="kicker">${escapeHtml(copy.kicker)}</p>
 <h1>${escapeHtml(heading)}</h1>
 <p>${escapeHtml(bodyText)}</p>
+${note}
 <div class="actions" style="margin-block-start:1rem">
 <a class="btn primary" href="${escaped}">${escapeHtml(copy.handoffButton)}</a>
 </div>
@@ -757,14 +854,16 @@ function respondToClientCallback(input: {
   entries: Array<[string, string]>;
   approved: boolean;
   extra?: HeadersInit;
+  note?: string;
 }): Response {
   const scheme = redirectScheme(input.redirectUri);
-  if (isHttpRedirect(input.redirectUri)) {
+  if (isHttpRedirect(input.redirectUri) && !input.note) {
     input.options.log?.(`mcp oauth authorize post status=302 scheme=${scheme}`);
     return clientRedirect(input.redirectUri, input.entries, input.extra);
   }
   // Custom app schemes (e.g. cursor://, grokbot://) stay on the page in browsers after a bare 302;
   // render a visible handoff page with meta refresh plus a clickable fallback button.
+  // A saved wake method uses the same page so the test result is visible before the redirect.
   input.options.log?.(`mcp oauth authorize post status=200 scheme=${scheme}`);
   return clientHandoffPage({
     request: input.options.request,
@@ -772,6 +871,8 @@ function respondToClientCallback(input: {
     entries: input.entries,
     approved: input.approved,
     extra: input.extra,
+    note: input.note,
+    delaySec: input.note ? 2 : 0,
   });
 }
 
@@ -882,6 +983,7 @@ function consentPage(input: {
   alert?: string;
   status?: number;
   retryAfterSec?: number;
+  wake?: ConsentWakeDraft;
 }): Response {
   const copy = copyFor(input.request);
   const status = input.status ?? 200;
@@ -898,6 +1000,7 @@ function consentPage(input: {
     ? ""
     : `<div class="field"><label for="setup-password">${escapeHtml(copy.passwordLabel)} <span aria-hidden="true">*</span></label><input id="setup-password" name="password" type="password" autocomplete="current-password" enterkeyhint="done" required${invalidAttr}${described}></div>`;
   const approveLabel = input.authorized ? copy.approve : copy.approveLogin;
+  const wake = input.wake ? wakeSection(copy, input.wake) : "";
   const html = documentPage(
     copy,
     `<h1 id="consent-title">${escapeHtml(copy.heading)}</h1>
@@ -920,6 +1023,7 @@ ${hiddenInput("resource", input.fields.resource)}
 ${hiddenInput("scope", input.fields.scope)}
 ${hiddenInput("csrf", input.fields.csrf)}
 ${password}
+${wake}
 <div class="actions">
 <button class="primary" type="submit" name="decision" value="approve">${escapeHtml(approveLabel)}</button>
 <button class="ghost" type="submit" name="decision" value="deny" formnovalidate>${escapeHtml(copy.deny)}</button>
@@ -1151,6 +1255,80 @@ function authorizeRequestError(input: {
   );
 }
 
+function wakeKindOptions(copy: PageCopy, selected: string): string {
+  const options: Array<[string, string]> = [
+    ["bearer", copy.wakeKindBearer],
+    ["ntfy", copy.wakeKindNtfy],
+    ["discord", copy.wakeKindDiscord],
+    ["slack", copy.wakeKindSlack],
+    ["feishu", copy.wakeKindFeishu],
+    ["telegram", copy.wakeKindTelegram],
+  ];
+  return options
+    .map(([value, label]) => {
+      const selectedAttr = value === selected ? " selected" : "";
+      return `<option value="${value}"${selectedAttr}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+}
+
+function wakeSection(copy: PageCopy, draft: ConsentWakeDraft): string {
+  const open = draft.url.length > 0 || draft.secret.length > 0 || draft.chatId.length > 0 ? " open" : "";
+  const checked = draft.test ? " checked" : "";
+  return `<details class="wake"${open}>
+<summary>${escapeHtml(copy.wakeTitle)}</summary>
+<p class="hint">${escapeHtml(copy.wakeHint)}</p>
+<div class="field"><label for="wake-kind">${escapeHtml(copy.wakeKindLabel)}</label><select id="wake-kind" name="wake_kind">${wakeKindOptions(copy, draft.kind)}</select></div>
+<div class="field"><label for="wake-url">${escapeHtml(copy.wakeUrlLabel)}</label><input id="wake-url" name="wake_url" type="url" inputmode="url" autocomplete="off" spellcheck="false" value="${escapeHtml(draft.url)}"></div>
+<div class="field"><label for="wake-secret">${escapeHtml(copy.wakeSecretLabel)}</label><input id="wake-secret" name="wake_secret" type="password" autocomplete="off" value="${escapeHtml(draft.secret)}"></div>
+<div class="field"><label for="wake-chat">${escapeHtml(copy.wakeChatLabel)}</label><input id="wake-chat" name="wake_chat" type="text" autocomplete="off" spellcheck="false" value="${escapeHtml(draft.chatId)}"></div>
+<label class="check"><input id="wake-test" name="wake_test" type="checkbox" value="1"${checked}> ${escapeHtml(copy.wakeTestLabel)}</label>
+</details>`;
+}
+
+function emptyWakeDraft(): ConsentWakeDraft {
+  return { kind: "bearer", url: "", secret: "", chatId: "", test: true };
+}
+
+function wakeDraftFromForm(form: Map<string, string>): ConsentWakeDraft {
+  return {
+    kind: form.get("wake_kind") ?? "bearer",
+    url: form.get("wake_url") ?? "",
+    secret: form.get("wake_secret") ?? "",
+    chatId: form.get("wake_chat") ?? "",
+    test: form.has("wake_test"),
+  };
+}
+
+function wakeDraftBlank(draft: ConsentWakeDraft): boolean {
+  return draft.url.trim().length === 0 && draft.secret.trim().length === 0 && draft.chatId.trim().length === 0;
+}
+
+function wakeErrorText(copy: PageCopy, error: string): string {
+  if (error.includes("https")) return copy.wakeUrlError;
+  if (error.includes("chatId")) return copy.wakeChatError;
+  if (error.includes("webhookSecret") || error.includes("secret")) return copy.wakeSecretError;
+  if (error.includes("kind")) return copy.wakeKindError;
+  if (error.includes("too many")) return copy.wakeLimitError;
+  return copy.wakeInvalid;
+}
+
+function wakeResultNote(
+  copy: PageCopy,
+  ping: { outcome: "accepted" | "failed" | "unresolved"; status?: number },
+): string {
+  if (ping.outcome === "accepted") return copy.wakeTestAccepted;
+  if (ping.outcome === "unresolved") return copy.wakeTestUnresolved;
+  return copy.wakeTestFailed;
+}
+
+function withExtraHeaders(response: Response, extra: Headers): Response {
+  if ([...extra.keys()].length === 0) return response;
+  const headers = new Headers(response.headers);
+  extra.forEach((value, key) => headers.set(key, value));
+  return new Response(response.body, { status: response.status, headers });
+}
+
 async function renderConsent(
   options: McpOAuthHandlerOptions,
   issuer: string,
@@ -1159,6 +1337,7 @@ async function renderConsent(
   alert?: string,
   status?: number,
   retryAfterSec?: number,
+  wakeDraft?: ConsentWakeDraft,
 ): Promise<Response> {
   const secret = options.csrfSecret();
   if (secret.length === 0) return messagePage(options.request, 500, "Authorization server is not configured.", "Authorization server is not configured.");
@@ -1196,6 +1375,9 @@ async function renderConsent(
     alert,
     status,
     retryAfterSec,
+    ...(options.consentWake && !options.consentWake.bound(fields.client.clientId)
+      ? { wake: wakeDraft ?? emptyWakeDraft() }
+      : {}),
   });
 }
 
@@ -1301,14 +1483,21 @@ async function handleAuthorizePost(options: McpOAuthHandlerOptions, issuer: stri
   if (decision !== "approve" && decision !== "deny") {
     return clientRedirect(redirectUri, errorQuery("invalid_request", state));
   }
-  return finishConsent(options, issuer, decision, {
-    client,
-    redirectUri,
-    codeChallenge,
-    state,
-    resource: resource.resource,
-    scope,
-  }, form.get("password") ?? "");
+  return finishConsent(
+    options,
+    issuer,
+    decision,
+    {
+      client,
+      redirectUri,
+      codeChallenge,
+      state,
+      resource: resource.resource,
+      scope,
+    },
+    form.get("password") ?? "",
+    form,
+  );
 }
 
 async function finishConsent(
@@ -1317,6 +1506,7 @@ async function finishConsent(
   decision: ConsentDecision,
   fields: AuthorizeFields,
   password: string,
+  form: Map<string, string>,
 ): Promise<Response> {
   switch (decision) {
     case "deny":
@@ -1327,7 +1517,7 @@ async function finishConsent(
         approved: false,
       });
     case "approve":
-      return approveConsent(options, issuer, fields, password);
+      return approveConsent(options, issuer, fields, password, form);
     default:
       return assertNever(decision);
   }
@@ -1338,6 +1528,7 @@ async function approveConsent(
   issuer: string,
   fields: AuthorizeFields,
   password: string,
+  form: Map<string, string>,
 ): Promise<Response> {
   if (!options.isSetupInitialized) return setupRequiredPage();
   let setCookie: string | undefined;
@@ -1357,6 +1548,25 @@ async function approveConsent(
       }
       default:
         return assertNever(outcome);
+    }
+  }
+  const cookieHeaders = new Headers();
+  applySetCookie(cookieHeaders, setCookie);
+  let note: string | undefined;
+  const wake = options.consentWake;
+  if (wake && !wake.bound(fields.client.clientId)) {
+    const draft = wakeDraftFromForm(form);
+    if (!wakeDraftBlank(draft)) {
+      const saved = await wake.save(fields.client.clientId, fields.client.clientName, draft);
+      if (!saved.ok) {
+        const copy = copyFor(options.request);
+        const page = await renderConsent(options, issuer, fields, true, wakeErrorText(copy, saved.error), 200, undefined, draft);
+        return withExtraHeaders(page, cookieHeaders);
+      }
+      if (!("skipped" in saved)) {
+        if (saved.test) note = wakeResultNote(copyFor(options.request), await wake.test(saved.name));
+        else note = copyFor(options.request).wakeSaved;
+      }
     }
   }
   const code = `mcp_code_${randomHex(24)}`;
@@ -1381,6 +1591,7 @@ async function approveConsent(
     entries,
     approved: true,
     extra: headers,
+    note,
   });
 }
 

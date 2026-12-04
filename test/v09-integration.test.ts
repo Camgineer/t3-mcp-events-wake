@@ -433,7 +433,14 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   assert.equal(listed.status, 200);
   const listedBody = (await listed.json()) as ToolResult;
   const names = (listedBody.result?.tools ?? []).map((tool) => tool.name);
-  assert.deepEqual(names, ["t3_thread_read", "t3_wake_register_channel", "t3_wake_bind_thread"]);
+  assert.deepEqual(names, [
+    "t3_thread_read",
+    "t3_wake_register_channel",
+    "t3_wake_bind_thread",
+    "t3_wake_inbox",
+    "t3_wake_ack",
+    "t3_wake_status",
+  ]);
   const registerTool = listedBody.result?.tools?.find((tool) => tool.name === "t3_wake_register_channel");
   assert.equal(typeof registerTool?.inputSchema?.properties?.projectIds, "object");
   assert.equal(typeof registerTool?.inputSchema?.properties?.titlePrefixes, "object");
@@ -576,7 +583,10 @@ test("MCP OAuth 2.1 authorizes proxy clients and setup can revoke one client", a
   ).json()) as { oauthClients?: Array<{ clientName?: string; tokenCount?: number }> };
   assert.deepEqual(
     (after.oauthClients ?? []).map((client) => ({ name: client.clientName, tokenCount: client.tokenCount })),
-    [{ name: "bot-beta", tokenCount: 1 }],
+    [
+      { name: "bot-alpha", tokenCount: 0 },
+      { name: "bot-beta", tokenCount: 1 },
+    ],
   );
 });
 
