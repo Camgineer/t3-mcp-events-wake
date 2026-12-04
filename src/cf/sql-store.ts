@@ -4,6 +4,13 @@ import { readActivity } from "../registration-state.ts";
 import type { CfSqlCursor, CfSqlStorage, SqlValue } from "./cf-types.ts";
 import { isReceiverKind, type ReceiverKind } from "./channels.ts";
 import { EXTRA_CHANNELS_META, parseExtraChannels, type ExtraChannel } from "./extra-channels.ts";
+import type {
+  McpOAuthStore,
+  OAuthAuthCodeRecord,
+  OAuthClientRecord,
+  OAuthRefreshRecord,
+  OAuthTokenRecord,
+} from "./mcp-oauth-server.ts";
 
 type Row = Record<string, unknown>;
 
@@ -220,13 +227,24 @@ function written(cursor: CfSqlCursor): number {
   return cursor.rowsWritten ?? 0;
 }
 
-export class SqlStore {
+function parseRedirectUris(raw: string | null): string[] {
+  if (raw === null || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return [];
+  }
+}
+
+export class SqlStore implements McpOAuthStore {
   private depth = 0;
   private readonly sql: CfSqlStorage;
 
   constructor(sql: CfSqlStorage) {
     this.sql = sql;
-    for (const statement of SCHEMA) this.sql.exec(statement);
+    this.ensureSchema();
     this.ensureColumn("registration", "last_notice_class", "ALTER TABLE registration ADD COLUMN last_notice_class TEXT");
     this.ensureColumn("registration", "chat_id", "ALTER TABLE registration ADD COLUMN chat_id TEXT");
     this.ensureColumn("registration", "conversation_id", "ALTER TABLE registration ADD COLUMN conversation_id TEXT");
@@ -241,6 +259,56 @@ export class SqlStore {
     this.ensureColumn("registration", "settled_run_id", "ALTER TABLE registration ADD COLUMN settled_run_id TEXT");
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
     this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
+  }
+
+  private ensureSchema(): void {
+    for (const statement of SCHEMA) this.sql.exec(statement);
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        client_name TEXT NOT NULL,
+        redirect_uris_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      )`,
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+        code_hash TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        resource TEXT,
+        scope TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+        token_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        client_id TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        resource TEXT,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      )`,
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS mcp_oauth_refreshes (
+        token_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        client_id TEXT NOT NULL,
+        client_name TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        resource TEXT,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+    );
   }
 
   private ensureColumn(table: string, name: string, ddl: string): void {
@@ -903,6 +971,246 @@ export class SqlStore {
     return {
       lastSyncAt: at !== null && at.length > 0 ? at : null,
       lastSyncError: safeSyncError(this.getMeta(LAST_SYNC_ERROR)),
+    };
+  }
+
+  saveMcpOAuthClient(client: OAuthClientRecord): void {
+    this.run(
+      `INSERT INTO mcp_oauth_clients (client_id, client_name, redirect_uris_json, created_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(client_id) DO UPDATE SET
+         client_name = excluded.client_name,
+         redirect_uris_json = excluded.redirect_uris_json,
+         created_at = excluded.created_at,
+         last_used_at = excluded.last_used_at`,
+      client.clientId,
+      client.clientName,
+      JSON.stringify(client.redirectUris),
+      client.createdAt,
+      client.lastUsedAt,
+    );
+  }
+
+  getMcpOAuthClient(clientId: string): OAuthClientRecord | undefined {
+    const row = this.query(
+      `SELECT client_id, client_name, redirect_uris_json, created_at, last_used_at
+       FROM mcp_oauth_clients WHERE client_id = ?`,
+      clientId,
+    )[0];
+    return row ? this.oauthClientFromRow(row) : undefined;
+  }
+
+  listMcpOAuthClients(): OAuthClientRecord[] {
+    return this.query(
+      `SELECT client_id, client_name, redirect_uris_json, created_at, last_used_at
+       FROM mcp_oauth_clients ORDER BY created_at ASC, client_id ASC`,
+    ).map((row) => this.oauthClientFromRow(row));
+  }
+
+  deleteMcpOAuthClient(clientId: string): boolean {
+    return this.run("DELETE FROM mcp_oauth_clients WHERE client_id = ?", clientId) === 1;
+  }
+
+  saveMcpOAuthCode(record: OAuthAuthCodeRecord): void {
+    this.run(
+      `INSERT INTO mcp_oauth_codes (
+         code_hash, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(code_hash) DO UPDATE SET
+         client_id = excluded.client_id,
+         redirect_uri = excluded.redirect_uri,
+         code_challenge = excluded.code_challenge,
+         resource = excluded.resource,
+         scope = excluded.scope,
+         expires_at = excluded.expires_at,
+         created_at = excluded.created_at`,
+      record.codeHash,
+      record.clientId,
+      record.redirectUri,
+      record.codeChallenge,
+      record.resource,
+      record.scope,
+      record.expiresAt,
+      record.createdAt,
+    );
+  }
+
+  consumeMcpOAuthCode(codeHash: string, nowMs: number): OAuthAuthCodeRecord | undefined {
+    return this.transaction(() => {
+      const row = this.query(
+        `SELECT code_hash, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at
+         FROM mcp_oauth_codes WHERE code_hash = ?`,
+        codeHash,
+      )[0];
+      if (!row) return undefined;
+      // Burn the row before the expiry check so a replay and an expired code both fail closed.
+      this.run("DELETE FROM mcp_oauth_codes WHERE code_hash = ?", codeHash);
+      const record = this.oauthCodeFromRow(row);
+      if (record.expiresAt <= nowMs) return undefined;
+      return record;
+    });
+  }
+
+  saveMcpOAuthToken(record: OAuthTokenRecord): void {
+    this.run(
+      `INSERT INTO mcp_oauth_tokens (
+         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(token_id) DO UPDATE SET
+         token_hash = excluded.token_hash,
+         client_id = excluded.client_id,
+         client_name = excluded.client_name,
+         scope = excluded.scope,
+         resource = excluded.resource,
+         expires_at = excluded.expires_at,
+         created_at = excluded.created_at,
+         last_used_at = excluded.last_used_at`,
+      record.tokenId,
+      record.tokenHash,
+      record.clientId,
+      record.clientName,
+      record.scope,
+      record.resource,
+      record.expiresAt,
+      record.createdAt,
+      record.lastUsedAt,
+    );
+  }
+
+  getMcpOAuthTokenByHash(tokenHash: string): OAuthTokenRecord | undefined {
+    const row = this.query(
+      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
+       FROM mcp_oauth_tokens WHERE token_hash = ?`,
+      tokenHash,
+    )[0];
+    return row ? this.oauthTokenFromRow(row) : undefined;
+  }
+
+  touchMcpOAuthToken(tokenId: string, nowMs: number): void {
+    this.run("UPDATE mcp_oauth_tokens SET last_used_at = ? WHERE token_id = ?", nowMs, tokenId);
+  }
+
+  listMcpOAuthTokens(): OAuthTokenRecord[] {
+    return this.query(
+      `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at, last_used_at
+       FROM mcp_oauth_tokens ORDER BY created_at ASC, token_id ASC`,
+    ).map((row) => this.oauthTokenFromRow(row));
+  }
+
+  revokeMcpOAuthToken(tokenId: string): boolean {
+    return this.run("DELETE FROM mcp_oauth_tokens WHERE token_id = ?", tokenId) === 1;
+  }
+
+  revokeMcpOAuthTokenByHash(tokenHash: string): boolean {
+    return this.run("DELETE FROM mcp_oauth_tokens WHERE token_hash = ?", tokenHash) === 1;
+  }
+
+  revokeMcpOAuthTokensByClient(clientId: string): number {
+    return this.run("DELETE FROM mcp_oauth_tokens WHERE client_id = ?", clientId);
+  }
+
+  saveMcpOAuthRefresh(record: OAuthRefreshRecord): void {
+    this.run(
+      `INSERT INTO mcp_oauth_refreshes (
+         token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(token_id) DO UPDATE SET
+         token_hash = excluded.token_hash,
+         client_id = excluded.client_id,
+         client_name = excluded.client_name,
+         scope = excluded.scope,
+         resource = excluded.resource,
+         expires_at = excluded.expires_at,
+         created_at = excluded.created_at`,
+      record.tokenId,
+      record.tokenHash,
+      record.clientId,
+      record.clientName,
+      record.scope,
+      record.resource,
+      record.expiresAt,
+      record.createdAt,
+    );
+  }
+
+  consumeMcpOAuthRefresh(tokenHash: string, nowMs: number): OAuthRefreshRecord | undefined {
+    return this.transaction(() => {
+      const row = this.query(
+        `SELECT token_id, token_hash, client_id, client_name, scope, resource, expires_at, created_at
+         FROM mcp_oauth_refreshes WHERE token_hash = ?`,
+        tokenHash,
+      )[0];
+      if (!row) return undefined;
+      this.run("DELETE FROM mcp_oauth_refreshes WHERE token_hash = ?", tokenHash);
+      const record = this.oauthRefreshFromRow(row);
+      if (record.expiresAt <= nowMs) return undefined;
+      return record;
+    });
+  }
+
+  revokeMcpOAuthRefreshByHash(tokenHash: string): boolean {
+    return this.run("DELETE FROM mcp_oauth_refreshes WHERE token_hash = ?", tokenHash) === 1;
+  }
+
+  revokeMcpOAuthRefreshesByClient(clientId: string): number {
+    return this.run("DELETE FROM mcp_oauth_refreshes WHERE client_id = ?", clientId);
+  }
+
+  pruneExpiredMcpOAuth(nowMs: number): void {
+    this.transaction(() => {
+      this.run("DELETE FROM mcp_oauth_codes WHERE expires_at <= ?", nowMs);
+      this.run("DELETE FROM mcp_oauth_tokens WHERE expires_at <= ?", nowMs);
+      this.run("DELETE FROM mcp_oauth_refreshes WHERE expires_at <= ?", nowMs);
+    });
+  }
+
+  private oauthClientFromRow(row: Row): OAuthClientRecord {
+    return {
+      clientId: text(row, "client_id") ?? "",
+      clientName: text(row, "client_name") ?? "",
+      redirectUris: parseRedirectUris(text(row, "redirect_uris_json")),
+      createdAt: numberValue(row, "created_at"),
+      lastUsedAt: numberValue(row, "last_used_at"),
+    };
+  }
+
+  private oauthCodeFromRow(row: Row): OAuthAuthCodeRecord {
+    return {
+      codeHash: text(row, "code_hash") ?? "",
+      clientId: text(row, "client_id") ?? "",
+      redirectUri: text(row, "redirect_uri") ?? "",
+      codeChallenge: text(row, "code_challenge") ?? "",
+      resource: text(row, "resource"),
+      scope: text(row, "scope") ?? "",
+      expiresAt: numberValue(row, "expires_at"),
+      createdAt: numberValue(row, "created_at"),
+    };
+  }
+
+  private oauthTokenFromRow(row: Row): OAuthTokenRecord {
+    return {
+      tokenId: text(row, "token_id") ?? "",
+      tokenHash: text(row, "token_hash") ?? "",
+      clientId: text(row, "client_id") ?? "",
+      clientName: text(row, "client_name") ?? "",
+      scope: text(row, "scope") ?? "",
+      resource: text(row, "resource"),
+      expiresAt: numberValue(row, "expires_at"),
+      createdAt: numberValue(row, "created_at"),
+      lastUsedAt: numberValue(row, "last_used_at"),
+    };
+  }
+
+  private oauthRefreshFromRow(row: Row): OAuthRefreshRecord {
+    return {
+      tokenId: text(row, "token_id") ?? "",
+      tokenHash: text(row, "token_hash") ?? "",
+      clientId: text(row, "client_id") ?? "",
+      clientName: text(row, "client_name") ?? "",
+      scope: text(row, "scope") ?? "",
+      resource: text(row, "resource"),
+      expiresAt: numberValue(row, "expires_at"),
+      createdAt: numberValue(row, "created_at"),
     };
   }
 }

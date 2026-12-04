@@ -304,19 +304,28 @@ test("proxy auth, target checks, and upstream header injection", async () => {
 
   const missing = await runtime.fetch(mcpRequest("/mcp", undefined, { jsonrpc: "2.0", id: 1, method: "tools/list" }));
   assert.equal(missing.status, 401);
-  assert.equal(missing.headers.get("www-authenticate"), "Bearer");
+  assert.equal(
+    missing.headers.get("www-authenticate"),
+    `Bearer resource_metadata="${PUBLIC_BASE}/.well-known/oauth-protected-resource/mcp"`,
+  );
   assert.deepEqual(await missing.json(), { error: "unauthorized" });
 
   const wrong = await runtime.fetch(mcpRequest("/mcp", "wrong-secret", { jsonrpc: "2.0", id: 1, method: "tools/list" }));
   assert.equal(wrong.status, 401);
-  assert.equal(wrong.headers.get("www-authenticate"), "Bearer");
+  assert.equal(
+    wrong.headers.get("www-authenticate"),
+    `Bearer resource_metadata="${PUBLIC_BASE}/.well-known/oauth-protected-resource/mcp"`,
+  );
   assertNoSecrets(await wrong.text());
 
   const emptySecret = harness({ config: { mcpProxySecret: "" } });
   saveUpstreamToken(emptySecret.runtime, UPSTREAM);
   const closed = await emptySecret.runtime.fetch(mcpRequest("/mcp", PROXY, { jsonrpc: "2.0", id: 1, method: "tools/list" }));
   assert.equal(closed.status, 401);
-  assert.equal(closed.headers.get("www-authenticate"), "Bearer");
+  assert.equal(
+    closed.headers.get("www-authenticate"),
+    `Bearer resource_metadata="${PUBLIC_BASE}/.well-known/oauth-protected-resource/mcp"`,
+  );
 
   const unknown = await runtime.fetch(mcpRequest("/mcp/missing", PROXY, { jsonrpc: "2.0", id: 1, method: "tools/list" }));
   assert.equal(unknown.status, 404);
@@ -1053,7 +1062,10 @@ test("proxy audit hardening: auth before target lookup, batch deny, SSE tools/li
     mcpRequest("/mcp/nonexistent", undefined, { jsonrpc: "2.0", id: 1, method: "tools/list" }),
   );
   assert.equal(unauthTarget.status, 401);
-  assert.equal(unauthTarget.headers.get("www-authenticate"), "Bearer");
+  assert.equal(
+    unauthTarget.headers.get("www-authenticate"),
+    `Bearer resource_metadata="${PUBLIC_BASE}/.well-known/oauth-protected-resource/mcp/nonexistent"`,
+  );
   assert.equal(hits.length, 0);
 
   // 2. JSON-RPC batch containing a denied tool is blocked before upstream

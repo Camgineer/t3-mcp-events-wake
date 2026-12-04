@@ -75,10 +75,18 @@ import { cfRedactionSecrets, parseCfConfig, resolveCfWebhook, type CfConfig } fr
 import type { CfEnv, CfSqlStorage } from "./cf-types.ts";
 import {
   extraChannelView,
+  matchExtraChannelTarget,
   prepareExtraChannel,
   removeExtraChannel,
   type ExtraChannel,
 } from "./extra-channels.ts";
+import {
+  buildMcpWwwAuthenticate,
+  handleMcpOAuthRequest,
+  isMcpOAuthPath,
+  verifyMcpOAuthAccessToken,
+  type SetupPasswordResult,
+} from "./mcp-oauth-server.ts";
 import {
   handleMcpProxy,
   WAKE_BIND_THREAD_TOOL,
@@ -448,6 +456,44 @@ export class WakeBridgeRuntime {
     return key ?? "";
   }
 
+  private setupSessionKey(): string | undefined {
+    const key = this.store.getSetupSessionKey();
+    return key && key.length > 0 ? key : undefined;
+  }
+
+  private setupCsrfSecret(): string {
+    return this.setupSessionKey() ?? this.live().adminSecret;
+  }
+
+  private async verifySetupPasswordForOAuth(password: string, url: URL): Promise<SetupPasswordResult> {
+    const nowMs = this.clock.now();
+    const { lockedUntil } = this.store.loginLock();
+    if (nowMs < lockedUntil) {
+      return { ok: false, lockedRetryAfterSec: Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)) };
+    }
+    const admin = this.live().adminSecret;
+    let accepted = admin.length > 0 && password.length > 0 && (await secretEqual(password, admin));
+    if (!accepted) {
+      const hash = this.store.getSetupPasswordHash();
+      if (hash && hash.length > 0 && password.length > 0) accepted = await verifyPassword(password, hash);
+    }
+    if (!accepted) {
+      const failure = this.store.recordLoginFailure(nowMs);
+      if (failure.retryAfterSec > 0) return { ok: false, lockedRetryAfterSec: failure.retryAfterSec };
+      return { ok: false };
+    }
+    const signing = this.sessionSigningSecret();
+    if (signing.length === 0) return { ok: false };
+    this.store.clearLoginLock();
+    this.notePublicBase(url);
+    const token = await signedLinkToken({
+      secret: signing,
+      purpose: SETUP_SESSION_PURPOSE,
+      expSec: Math.floor(this.clock.now() / 1000) + SETUP_SESSION_TTL_SEC,
+    });
+    return { ok: true, setCookie: setupCookie(token, SETUP_SESSION_TTL_SEC) };
+  }
+
   hasBootstrapPassword(): boolean {
     return (this.store.getSetupPasswordHash()?.length ?? 0) > 0;
   }
@@ -460,7 +506,14 @@ export class WakeBridgeRuntime {
     return { log: (line: string) => this.logLine(line) };
   }
 
-  private targetFor(registration: Registration, projectId: string | null): string | null {
+  private targetFor(registration: Registration, projectId: string | null, title: string | null = null): string | null {
+    const explicit = registration.webhookTarget?.trim() ?? "";
+    if (explicit.length > 0) return explicit;
+    const matched = matchExtraChannelTarget(this.store.getExtraChannels(), {
+      projectId: projectId ?? registration.projectId,
+      title: title ?? registration.title,
+    });
+    if (matched !== undefined) return matched;
     return selectWebhookTargetName({
       registrationTarget: registration.webhookTarget,
       projectId: projectId ?? registration.projectId,
@@ -518,6 +571,22 @@ export class WakeBridgeRuntime {
       if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
         if (!this.live().enableMcpProxy) return json({ error: "not found" }, 404);
         return await this.mcpProxy(request, url, waitUntil);
+      }
+      if (isMcpOAuthPath(url.pathname)) {
+        return await handleMcpOAuthRequest({
+          request,
+          url,
+          publicBaseUrl: this.live().publicBaseUrl,
+          proxyEnabled: this.live().enableMcpProxy,
+          store: this.store,
+          nowMs: this.clock.now(),
+          isSetupInitialized: this.isSetupInitialized(),
+          isSetupAuthorized: () => this.isSetupAuthorized(request),
+          verifySetupPassword: (password) => this.verifySetupPasswordForOAuth(password, url),
+          csrfSecret: () => this.setupCsrfSecret(),
+          denyTools: this.live().mcpProxyDenyTools,
+          extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
+        });
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -837,7 +906,7 @@ export class WakeBridgeRuntime {
         this.store.listRegistrations().find((row) => sameRegistration(row, ingress.registration)) ??
         ingress.registration;
       const routed = withRouting(ingress.wake, registration);
-      if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId))) return;
+      if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title))) return;
       const next = nextRegistration(registration, ingress.wake);
       this.store.upsertRegistration(next);
       this.retireIfDone(next, watch, now);
@@ -981,6 +1050,8 @@ export class WakeBridgeRuntime {
       onAutoRegister: (registration) => this.autoRegisterFromProxy(registration),
       onSyntheticTool: (name, args) => this.syntheticMcpTool(name, args),
       extraTargets: this.store.getExtraChannels().map((channel) => channel.name),
+      verifyOAuthToken: async (token) => (await verifyMcpOAuthAccessToken(token, this.store, this.clock.now())).valid,
+      wwwAuthenticate: buildMcpWwwAuthenticate(this.live().publicBaseUrl || url.origin, url.pathname),
       ...(waitUntil ? { waitUntil } : {}),
       log: (line) => this.logLine(line),
     });
@@ -1052,6 +1123,8 @@ export class WakeBridgeRuntime {
     if (Object.prototype.hasOwnProperty.call(args, "webhookUrl")) body.webhookUrl = args.webhookUrl;
     if (Object.prototype.hasOwnProperty.call(args, "webhookSecret")) body.webhookSecret = args.webhookSecret;
     if (Object.prototype.hasOwnProperty.call(args, "chatId")) body.chatId = args.chatId;
+    if (Object.prototype.hasOwnProperty.call(args, "projectIds")) body.projectIds = args.projectIds;
+    if (Object.prototype.hasOwnProperty.call(args, "titlePrefixes")) body.titlePrefixes = args.titlePrefixes;
     const prepared = prepareExtraChannel(body, this.store.getExtraChannels(), randomHex(16));
     if (!prepared.ok) return { isError: true, payload: { ok: false, error: prepared.error } };
     this.store.setExtraChannels(prepared.channels);
@@ -1475,7 +1548,7 @@ export class WakeBridgeRuntime {
         const registration = index >= 0 ? rows[index] : item.registration;
         if (!registration) continue;
         const routed = withRouting(item.wake, registration);
-        if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId))) continue;
+        if (!this.store.acceptWake(routed, now, this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title))) continue;
         const next = nextRegistration(registration, item.wake);
         this.store.upsertRegistration(next);
         this.retireIfDone(next, watch, now);
@@ -1515,7 +1588,7 @@ export class WakeBridgeRuntime {
       let next = registration;
       for (const wake of visible) {
         const routed = withRouting(wake, registration);
-        queued.push({ wake: routed, target: this.targetFor(registration, routed.body.projectId) });
+        queued.push({ wake: routed, target: this.targetFor(registration, routed.body.projectId, routed.body.title ?? registration.title) });
         next = nextRegistration(next, wake, read.view);
       }
       updates.push(next);
@@ -1786,7 +1859,8 @@ export class WakeBridgeRuntime {
         path === "/setup/api/prefs" ||
         path === "/setup/api/password" ||
         path === "/setup/api/events/retry" ||
-        path === "/setup/api/sync");
+        path === "/setup/api/sync" ||
+        path === "/setup/api/oauth/revoke");
     if (post) {
       const blocked = this.rejectCsrf(request, url);
       if (blocked) return blocked;
@@ -1806,7 +1880,9 @@ export class WakeBridgeRuntime {
     else if (request.method === "POST" && path === "/setup/api/password") response = await this.setupPassword(request, url);
     else if (request.method === "POST" && path === "/setup/api/events/retry") response = await this.setupRetry(request, url);
     else if (request.method === "POST" && path === "/setup/api/sync") response = await this.setupSync(request, url);
-    else response = json({ error: "not found" }, 404);
+    else if (request.method === "POST" && path === "/setup/api/oauth/revoke") {
+      response = await this.setupOAuthRevoke(request, url);
+    } else response = json({ error: "not found" }, 404);
     const headers = new Headers(response.headers);
     headers.set("cache-control", "no-store");
     return new Response(response.body, { status: response.status, headers });
@@ -1884,12 +1960,52 @@ export class WakeBridgeRuntime {
     return json({ ok: true }, 200, { "set-cookie": clearSetupCookie() });
   }
 
+  private async setupOAuthRevoke(request: Request, url: URL): Promise<Response> {
+    if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
+    this.notePublicBase(url);
+    const body = await readJson(request);
+    if (!body) return json({ error: "invalid json" }, 400);
+    const clientId = body.clientId;
+    if (typeof clientId !== "string" || clientId.length === 0) return json({ error: "clientId is required" }, 400);
+    if (!this.store.getMcpOAuthClient(clientId)) return json({ error: "client not found" }, 404);
+    const revokedTokens = this.store.transaction(() => {
+      const count = this.store.revokeMcpOAuthTokensByClient(clientId);
+      this.store.revokeMcpOAuthRefreshesByClient(clientId);
+      this.store.deleteMcpOAuthClient(clientId);
+      return count;
+    });
+    return json({ ok: true, revokedTokens });
+  }
+
+  private oauthClientState(nowMs: number): Array<{
+    clientId: string;
+    clientName: string;
+    tokenCount: number;
+    createdAt: string;
+    lastUsedAt: string;
+  }> {
+    this.store.pruneExpiredMcpOAuth(nowMs);
+    const activeTokenCounts = new Map<string, number>();
+    for (const token of this.store.listMcpOAuthTokens()) {
+      if (token.expiresAt <= nowMs) continue;
+      activeTokenCounts.set(token.clientId, (activeTokenCounts.get(token.clientId) ?? 0) + 1);
+    }
+    return this.store.listMcpOAuthClients().map((client) => ({
+      clientId: client.clientId,
+      clientName: client.clientName,
+      tokenCount: activeTokenCounts.get(client.clientId) ?? 0,
+      createdAt: new Date(client.createdAt).toISOString(),
+      lastUsedAt: new Date(client.lastUsedAt).toISOString(),
+    }));
+  }
+
   private async setupState(request: Request, url: URL): Promise<Response> {
     if (!(await this.isSetupAuthorized(request))) return json({ error: "unauthorized" }, 401);
     this.notePublicBase(url);
     const config = this.live();
     const saved = this.store.getSetupOverrides();
     const channel = this.defaultChannel();
+    const oauthClients = this.oauthClientState(this.clock.now());
     return json({
       authenticated: true,
       t3McpUrl: config.t3McpUrl,
@@ -1917,6 +2033,7 @@ export class WakeBridgeRuntime {
       recentEvents: this.store.recentOutbox(10).map((row) => safeRecentEvent(row)),
       muted: this.store.isMuted(),
       extraChannels: this.store.getExtraChannels().map((channel) => extraChannelView(channel)),
+      oauthClients,
       ...this.store.lastSyncView(),
     });
   }

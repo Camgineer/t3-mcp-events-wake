@@ -46,6 +46,8 @@ export type McpProxyHandlerOptions = {
   onAutoRegister: (registration: McpProxyRegistration) => void | Promise<void>;
   onSyntheticTool?: (name: string, args: Record<string, unknown>) => Promise<SyntheticToolOutcome>;
   extraTargets?: readonly string[];
+  verifyOAuthToken?: (token: string) => Promise<boolean>;
+  wwwAuthenticate?: string;
   waitUntil?: (promise: Promise<unknown>) => void;
   log?: (line: string) => void;
 };
@@ -69,8 +71,13 @@ export async function handleMcpProxy(options: McpProxyHandlerOptions): Promise<R
   const route = parseMcpProxyPath(options.url.pathname);
   if (!route) return json({ error: "not found" }, 404);
   const presented = bearerToken(options.request);
-  if (!(await bearerMatches(presented, options.config.mcpProxySecret))) {
-    return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
+  const staticMatch = await bearerMatches(presented, options.config.mcpProxySecret);
+  const oauthMatch =
+    !staticMatch && presented !== undefined && options.verifyOAuthToken
+      ? await options.verifyOAuthToken(presented)
+      : false;
+  if (!staticMatch && !oauthMatch) {
+    return json({ error: "unauthorized" }, 401, { "www-authenticate": options.wwwAuthenticate ?? "Bearer" });
   }
   if (route.target !== null && !knownProxyTarget(route.target, options.config, options.extraTargets)) {
     return json({ error: "not found" }, 404);
@@ -270,7 +277,7 @@ function syntheticToolSchemas(): ToolSchema[] {
     {
       name: WAKE_REGISTER_CHANNEL_TOOL,
       description:
-        "Register this bot as a named wake channel stored with the /setup extra channels. kind defaults to bearer. fanOut defaults to false so only this bot's threads are delivered here. test defaults to true and sends daemon.ping. webhookUrl is required for bearer, ntfy, discord, slack, and feishu. webhookSecret is required for bearer and telegram. chatId is required for telegram. The result never includes the webhook URL or secret.",
+        "Register this bot as a named wake channel stored with the /setup extra channels. kind defaults to bearer. fanOut defaults to false so only this bot's threads are delivered here. test defaults to true and sends daemon.ping. webhookUrl is required for bearer, ntfy, discord, slack, and feishu. webhookSecret is required for bearer and telegram. chatId is required for telegram. Optional projectIds and titlePrefixes route later wakes for those projects or title prefixes to this channel. The result never includes the webhook URL or secret.",
       inputSchema: {
         type: "object",
         properties: {
@@ -281,6 +288,8 @@ function syntheticToolSchemas(): ToolSchema[] {
           chatId: { type: "string" },
           fanOut: { type: "boolean" },
           test: { type: "boolean" },
+          projectIds: { type: "array", items: { type: "string" } },
+          titlePrefixes: { type: "array", items: { type: "string" } },
         },
         required: ["name"],
       },
