@@ -490,8 +490,10 @@ details details > summary { font-weight: 600; }
       var name = typeof row.name === "string" ? row.name : "";
       var kind = typeof row.kind === "string" ? row.kind : "";
       var item = el("article", { className: "event" });
+      var needsSecret = row.configured === false;
       item.append(el("p", { text: name }));
       if (kind) item.append(badge("ok", t("channel_" + kind)));
+      if (needsSecret) item.append(badge("warn", t("channelNeedsSecret")));
       if (row.fanOut) item.append(el("p", { className: "badge warn", text: t("fanOutTag") }));
       var projectBadges = tagRow(t("extraProjectIds"), row.projectIds);
       var prefixBadges = tagRow(t("extraTitlePrefixes"), row.titlePrefixes);
@@ -499,6 +501,81 @@ details details > summary { font-weight: 600; }
       if (prefixBadges) item.append(prefixBadges);
       if (state.mcpProxyEnabled && typeof row.mcpPath === "string" && row.mcpPath) {
         item.append(copyControl("mcp-path-" + name, row.mcpPath, t("copyPath"), t("copiedPath")));
+      }
+      if (needsSecret) {
+        var hintId = "complete-secret-hint-" + name;
+        var statusId = "complete-secret-status-" + name;
+        var hintKey = kind === "telegram" ? "completeTelegramHint" : "completeSecretHint";
+        item.append(el("p", { id: hintId, className: "hint", text: t(hintKey) }));
+        var secretField = passwordField(
+          "complete-secret-" + name,
+          kind === "telegram" ? t("botToken") : t("completeSecretLabel"),
+          "off",
+          t("revealSecret")
+        );
+        secretField.input.required = true;
+        secretField.input.setAttribute("aria-describedby", hintId + " " + statusId);
+        var status = el("p", { id: statusId, className: "error" });
+        status.hidden = true;
+        var save = el("button", { type: "submit", className: "primary", text: t("saveAndTestSecret") });
+        var completeForm = el("form", {
+          className: "complete-secret-form",
+          method: "post",
+          action: "/setup/api/channels"
+        }, secretField.wrap, status, save);
+        completeForm.noValidate = true;
+        completeForm.addEventListener("submit", function (event) {
+          event.preventDefault();
+          status.hidden = true;
+          status.textContent = "";
+          secretField.input.removeAttribute("aria-invalid");
+          if (!secretField.input.value.trim()) {
+            status.hidden = false;
+            status.textContent = t("completeSecretFail");
+            secretField.input.setAttribute("aria-invalid", "true");
+            say(t("completeSecretFail"));
+            secretField.input.focus();
+            return;
+          }
+          save.disabled = true;
+          api("/setup/api/channels", { name: name, webhookSecret: secretField.input.value, test: true }).then(function (result) {
+            save.disabled = false;
+            if (!result.ok) {
+              status.hidden = false;
+              status.textContent = t("completeSecretFail");
+              secretField.input.setAttribute("aria-invalid", "true");
+              say(t("channelFail"));
+              secretField.input.focus();
+              return;
+            }
+            secretField.input.value = "";
+            var ping = result.data && result.data.ping ? result.data.ping : {};
+            var outcome = typeof ping.outcome === "string" ? ping.outcome : "";
+            if (outcome === "accepted") {
+              say(t("completeSecretOk"));
+              return load();
+            }
+            var message = t("testFailed");
+            if (outcome === "failed") {
+              var pingStatus = typeof ping.status === "number" ? ping.status : 0;
+              if (pingStatus === 401 || pingStatus === 403) {
+                message = t("testFailedAuth").replace("{status}", String(pingStatus));
+              } else if (pingStatus > 0) {
+                message = t("testFailedHttp").replace("{status}", String(pingStatus));
+              }
+              status.hidden = false;
+              status.textContent = message;
+            }
+            say(message);
+            return load();
+          }).catch(function () {
+            save.disabled = false;
+            status.hidden = false;
+            status.textContent = t("reachFail");
+            say(t("reachFail"));
+          });
+        });
+        item.append(completeForm);
       }
       var remove = el("button", { type: "button", className: "ghost", text: t("deleteChannel") });
       remove.addEventListener("click", function () {

@@ -78,6 +78,7 @@ export function prepareExtraChannel(
   body: Record<string, unknown>,
   existing: readonly ExtraChannel[],
   newId: string,
+  options?: { allowPendingSecret?: boolean },
 ): { ok: true; channels: ExtraChannel[]; channel: ExtraChannel } | { ok: false; error: string } {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   if (!EXTRA_CHANNEL_NAME.test(name)) return { ok: false, error: "invalid name" };
@@ -95,7 +96,14 @@ export function prepareExtraChannel(
   if (urlField.invalid) return { ok: false, error: "webhookUrl must be https" };
   if (secretField.invalid) return { ok: false, error: "webhookSecret must be a non-empty string" };
   if (chatField.invalid) return { ok: false, error: "chatId must be a string" };
-  const normalized = normalizeFields(kind, urlField, secretField, chatField, previous);
+  const normalized = normalizeFields(
+    kind,
+    urlField,
+    secretField,
+    chatField,
+    previous,
+    options?.allowPendingSecret === true,
+  );
   if (!normalized.ok) return normalized;
   const projectIds = readRoutingRules(body, "projectIds", previous?.projectIds);
   if (!projectIds.ok) return projectIds;
@@ -286,6 +294,7 @@ function normalizeFields(
   secretField: StringField,
   chatField: StringField,
   previous: ExtraChannel | undefined,
+  allowPendingSecret: boolean,
 ): { ok: true; url: string; secret: string; chatId?: string } | { ok: false; error: string } {
   const sameKind = previous !== undefined && previous.kind === kind;
   const prevUrl = sameKind && previous ? previous.url : "";
@@ -304,7 +313,9 @@ function normalizeFields(
       if (trimmed.length === 0) return { ok: false, error: "chatId is required" };
       chatId = trimmed;
     }
-    if (secret.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
+    if (secret.length === 0 && !allowPendingSecret) {
+      return { ok: false, error: "webhookSecret must be a non-empty string" };
+    }
     if (chatId.length === 0) return { ok: false, error: "chatId is required" };
     return { ok: true, url: "", secret, chatId };
   }
@@ -330,6 +341,10 @@ function normalizeFields(
     secret = normalized;
   }
   const channel: ChannelConfig = { kind, url, secret };
+  if (allowPendingSecret && kind === "bearer" && secret.length === 0) {
+    if (isHttpsNoUserinfo(url)) return { ok: true, url, secret };
+    return { ok: false, error: "webhookUrl must be https" };
+  }
   if (!isChannelConfigured(channel)) {
     if (kind === "bearer" && secret.length === 0) return { ok: false, error: "webhookSecret must be a non-empty string" };
     return { ok: false, error: "webhookUrl must be https" };
