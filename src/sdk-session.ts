@@ -175,11 +175,39 @@ function httpStatus(error: unknown): number | undefined {
   return typeof error.status === "number" ? error.status : undefined;
 }
 
+function jsonRpcCode(error: unknown): number | undefined {
+  if (error === null || typeof error !== "object") return undefined;
+  const record = error as { code?: unknown; error?: { code?: unknown } };
+  if (typeof record.code === "number") return record.code;
+  if (record.error && typeof record.error.code === "number") return record.error.code;
+  return undefined;
+}
+
+function hasSessionTransportLanguage(message: string): boolean {
+  return /session(?:\s+id)?\s+(?:has\s+)?(?:expired|not found|invalid|missing|terminated|unknown)|mcp-session|session id|transport\s+(?:closed|error|failed)/i.test(
+    message,
+  );
+}
+
+export function isMcpSessionTransportError(error: unknown): boolean {
+  const status = httpStatus(error);
+  // Streamable HTTP uses 404 when the MCP session has expired or is unknown.
+  if (status === 404) return true;
+  const message = error instanceof Error ? error.message : "";
+  if (status === 400 && hasSessionTransportLanguage(message)) return true;
+  const code = jsonRpcCode(error);
+  if (code !== undefined && code <= -32000 && code >= -32099 && /session|transport/i.test(message)) return true;
+  return false;
+}
+
 export function mapSdkError(error: unknown): Error {
   if (error instanceof ReauthRequiredError) return error;
+  if (error instanceof TransientError) return error;
+  if (error instanceof StaleCursorError) return error;
   const status = httpStatus(error);
   if (status === 401 || status === 403) return new ReauthRequiredError(status);
   if (UnauthorizedError.isInstance(error)) return new ReauthRequiredError(401);
+  if (isMcpSessionTransportError(error)) return new TransientError("mcp session transport failure");
   if (SdkHttpError.isInstance(error)) {
     if (error.status >= 500 || error.status === 408 || error.status === 429) {
       return new TransientError("mcp http transient failure");
@@ -247,7 +275,13 @@ export class SdkEventsSession implements EventsSession {
       return { available: true, view };
     } catch (error) {
       const mapped = mapSdkError(error);
-      if (mapped instanceof ReauthRequiredError) throw mapped;
+      if (
+        mapped instanceof ReauthRequiredError ||
+        mapped instanceof TransientError ||
+        mapped instanceof StaleCursorError
+      ) {
+        throw mapped;
+      }
       return { available: false };
     }
   }

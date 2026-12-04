@@ -41,5 +41,7 @@ export type EventsSession = {
 };
 
 export function isStaleCursorMessage(message: string): boolean {
-  return /cursor/i.test(message) && /(expired|stale|unknown|invalid|rejected)/i.test(message);
+  return /\b(?:cursor(?:\s+has)?\s+expired|cursor\s+is\s+(?:stale|invalid|unknown|rejected)|(?:stale|unknown|invalid|rejected)\s+cursor)\b/i.test(
+    message,
+  );
 }

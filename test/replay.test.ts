@@ -139,7 +139,7 @@ test("replay delivers a failed row and records another failure", async () => {
   assert.equal(rows[0]?.webhook_target, "alerts");
   assert.equal(rows[1]?.state, "failed");
   assert.equal(rows[1]?.attempts, 2);
-  assert.equal(rows[1]?.last_error, "delivery failed");
+  assert.equal(rows[1]?.last_error, "http 400");
   const logged = lines.join("\n");
   assert.equal(logged.includes(SECRET), false);
   assert.equal(logged.includes(ALERT_SECRET), false);

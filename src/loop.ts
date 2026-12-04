@@ -1,7 +1,14 @@
 import { noteAuth } from "./auth-state.ts";
 import { postChannelWake } from "./channels.ts";
 import { iso, type Clock } from "./clock.ts";
-import { defaultChannelConfig, resolveWebhookDelivery, type Config } from "./config.ts";
+import {
+  DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+  DEFAULT_DRAIN_BUDGET_MS,
+  DEFAULT_MAX_FAILURES_PER_HOUR,
+  defaultChannelConfig,
+  resolveWebhookDelivery,
+  type Config,
+} from "./config.ts";
 import {
   allows,
   ingestEvent,
@@ -27,7 +34,14 @@ import {
   TransientError,
   type EventsSession,
 } from "./session.ts";
-import { emptyRegistration, nextRegistration, runningRegistration, SEND_WINDOW_MS, type Store } from "./store.ts";
+import {
+  emptyRegistration,
+  historyCutoff,
+  nextRegistration,
+  runningRegistration,
+  SEND_WINDOW_MS,
+  type Store,
+} from "./store.ts";
 import { outboxDelayMs, postWake, type FetchLike, type PostWakeResult } from "./webhook.ts";
 
 type LoopInput = {
@@ -48,6 +62,69 @@ const COOL_MAX_ENTRIES = 4_096;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const OUTBOX_LEASE_MS = 300_000;
+const DRAIN_CLAIM_BATCH = 20;
+const CIRCUIT_BASE_MS = 5_000;
+const CIRCUIT_CAP_MS = 15 * 60_000;
+
+type TargetBreaker = {
+  consecutive: number;
+  openUntil: number;
+  trips: number;
+};
+
+type Deferral = { reason: string; until: number };
+
+type DeliveryGuard = {
+  deferReason(target: string, now: number): Deferral | undefined;
+  noteRetryableFailure(target: string, now: number): void;
+  noteAccepted(target: string): void;
+};
+
+function createDeliveryGuard(config: Config): DeliveryGuard {
+  const threshold = config.circuitFailureThreshold ?? DEFAULT_CIRCUIT_FAILURE_THRESHOLD;
+  const failureCap = config.maxFailuresPerHour ?? DEFAULT_MAX_FAILURES_PER_HOUR;
+  const breakers = new Map<string, TargetBreaker>();
+  const failures: number[] = [];
+  const breakerFor = (target: string): TargetBreaker => {
+    const existing = breakers.get(target);
+    if (existing) return existing;
+    const created = { consecutive: 0, openUntil: 0, trips: 0 };
+    breakers.set(target, created);
+    return created;
+  };
+  const pruneFailures = (now: number) => {
+    while (failures.length > 0 && failures[0] !== undefined && now - failures[0] >= HOUR_MS) failures.shift();
+  };
+  return {
+    deferReason(target, now) {
+      const breaker = breakerFor(target);
+      if (breaker.openUntil > now) return { reason: "circuit open", until: breaker.openUntil };
+      pruneFailures(now);
+      if (failures.length >= failureCap && breaker.consecutive > 0) {
+        return { reason: "failure budget", until: now + CIRCUIT_BASE_MS };
+      }
+      return undefined;
+    },
+    noteRetryableFailure(target, now) {
+      const breaker = breakerFor(target);
+      breaker.consecutive += 1;
+      failures.push(now);
+      if (failures.length > failureCap * 4) failures.splice(0, failures.length - failureCap);
+      if (breaker.consecutive >= threshold) {
+        breaker.trips += 1;
+        const delay = Math.min(CIRCUIT_CAP_MS, CIRCUIT_BASE_MS * 2 ** (breaker.trips - 1));
+        breaker.openUntil = now + delay;
+        breaker.consecutive = 0;
+      }
+    },
+    noteAccepted(target) {
+      const breaker = breakerFor(target);
+      breaker.consecutive = 0;
+      breaker.trips = 0;
+      breaker.openUntil = 0;
+    },
+  };
+}
 
 type CycleState = {
   lastAutoEnrollAt?: number;
@@ -224,6 +301,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
   let watchMode = ready.watch;
   let notedListSkip = false;
   const cooled = createWakeCooldown();
+  const guard = createDeliveryGuard(config);
   const cycleState: CycleState = {};
   for (let cycle = 0; cycle < input.maxCycles; cycle += 1) {
     if (input.signal?.aborted) return;
@@ -235,19 +313,19 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
     pruneIfDue(input, cycleState);
     if (input.signal?.aborted) return;
     if (store.listRegistrations().length === 0) {
-      await drain(input, cooled);
+      await drain(input, cooled, guard);
       await clock.sleep(config.pollIntervalMs, input.signal);
       continue;
     }
     const registrations = store.listRegistrations();
     if (!store.isBootstrapped()) {
-      await compensate(input, registrations, true, cooled, session, watchMode);
+      const deferred = await compensate(input, registrations, true, cooled, session, watchMode, guard);
       if (input.signal?.aborted) return;
-      store.transaction(() => store.setBootstrapped(iso(clock)));
+      if (!deferred) store.transaction(() => store.setBootstrapped(iso(clock)));
     }
     const fresh = store.listRegistrations().filter((registration) => !registration.snapshotted);
     if (fresh.length > 0) {
-      await compensate(input, fresh, true, cooled, session, watchMode);
+      await compensate(input, fresh, true, cooled, session, watchMode, guard);
       if (input.signal?.aborted) return;
     }
     let waitMs = config.pollIntervalMs;
@@ -256,7 +334,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
       let cursor = store.getCursor(eventType);
       for (let pageIndex = 0; pageIndex < MAX_HAS_MORE; pageIndex += 1) {
         if (input.signal?.aborted) return;
-        const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, (next) => {
+        const page = await readPage(input, session, eventType, argumentsObject, cursor, cooled, guard, (next) => {
           session = next.session;
           pollTypes = next.ready.pollTypes;
           watchMode = next.ready.watch;
@@ -264,7 +342,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
         if (page === undefined) return;
         if (page.truncated) {
           log.log(`truncated type=${eventType}`);
-          await compensate(input, store.listRegistrations(), false, cooled, session, watchMode);
+          await compensate(input, store.listRegistrations(), false, cooled, session, watchMode, guard);
         }
         const now = iso(clock);
         const current = store.listRegistrations();
@@ -308,7 +386,7 @@ async function runCyclesBody(input: LoopInput & { maxCycles: number }): Promise<
         log.log(
           `poll type=${eventType} events=${page.events.length} accepted=${accepted} hasMore=${page.hasMore} truncated=${page.truncated}`,
         );
-        await drain(input, cooled);
+        await drain(input, cooled, guard);
         cursor = page.cursor;
         const delay = waitFor(page.nextPollMs, config, page.hasMore);
         if (page.hasMore) {
@@ -330,6 +408,7 @@ async function readPage(
   argumentsObject: PollArguments,
   cursor: string | null,
   cooled: WakeCooldown,
+  guard: DeliveryGuard,
   replace: (opened: { session: EventsSession; ready: PollSelection }) => void,
   watchOf: () => PollSelection["watch"],
 ): Promise<Awaited<ReturnType<EventsSession["poll"]>> | undefined> {
@@ -359,7 +438,7 @@ async function readPage(
         recoveredStale = true;
         requestCursor = null;
         log.log(`stale cursor type=${eventType}`);
-        await compensate(input, input.store.listRegistrations(), false, cooled, current, watchOf());
+        await compensate(input, input.store.listRegistrations(), false, cooled, current, watchOf(), guard);
         continue;
       }
       if (error instanceof TransientError && input.reconnect) {
@@ -407,8 +486,8 @@ function pruneIfDue(input: LoopInput, state: CycleState): void {
   const now = input.clock.now();
   if (state.lastPruneAt !== undefined && now - state.lastPruneAt < PRUNE_INTERVAL_MS) return;
   state.lastPruneAt = now;
-  const before = new Date(now - input.config.retentionDays * 86_400_000).toISOString();
-  input.store.pruneHistory(before);
+  const cutoff = historyCutoff(now, input.config.retentionDays);
+  input.store.pruneHistory(cutoff.outboxBefore, cutoff.inboxBefore);
 }
 
 async function autoEnroll(
@@ -492,47 +571,64 @@ async function compensate(
   cooled: WakeCooldown,
   session: EventsSession,
   watch: PollSelection["watch"],
-): Promise<void> {
+  guard: DeliveryGuard,
+): Promise<boolean> {
   const now = iso(input.clock);
-  const updates: Registration[] = [];
-  const queued: Array<{ wake: Wake; target: string | null }> = [];
+  let deferred = false;
+  const reads: Array<{ registration: Registration; view: Parameters<typeof wakesFromSnapshot>[1] }> = [];
   for (const registration of registrations) {
-    if (input.signal?.aborted) return;
+    if (input.signal?.aborted) return deferred;
     if (onlyUnsnapshotted && registration.snapshotted) continue;
     if (!allowsSnapshotRead(input.config.whitelist, registration)) continue;
-    const read = await session.readThread({
-      environmentId: registration.environmentId,
-      threadId: registration.threadId,
-    });
+    let read;
+    try {
+      read = await session.readThread({
+        environmentId: registration.environmentId,
+        threadId: registration.threadId,
+      });
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      if (error instanceof ReauthRequiredError) throw error;
+      if (error instanceof TransientError) {
+        deferred = true;
+        continue;
+      }
+      throw error;
+    }
     if (!read.available) {
       input.log.log("thread snapshot skipped, t3_thread_read is unavailable");
       continue;
     }
-    const found = wakesFromSnapshot(registration, read.view, now);
-    const visible = found.filter((wake) =>
-      allows(input.config.whitelist, registration, wake.body.runId),
-    );
-    if (visible.length === 0) {
-      if (found.length === 0) updates.push(runningRegistration(registration, read.view));
-      continue;
-    }
-    let next = registration;
-    for (const wake of visible) {
-      const routed = withRouting(wake, registration);
-      queued.push({ wake: routed, target: targetFor(input.config, registration, routed.body.projectId) });
-      next = nextRegistration(next, wake, read.view);
-    }
-    updates.push(next);
+    reads.push({ registration, view: read.view });
   }
   input.store.transaction(() => {
-    for (const item of queued) input.store.acceptWake(item.wake, now, item.target);
-    for (const registration of updates) {
-      input.store.upsertRegistration(registration);
-      retireIfDone(input.store, input.config, registration, watch, input.log, now);
+    const freshRows = input.store.listRegistrations();
+    for (const item of reads) {
+      const current =
+        freshRows.find((row) => sameRegistration(row, item.registration)) ?? item.registration;
+      const found = wakesFromSnapshot(current, item.view, now);
+      const visible = found.filter((wake) => allows(input.config.whitelist, current, wake.body.runId));
+      if (visible.length === 0) {
+        if (found.length === 0) {
+          const next = runningRegistration(current, item.view);
+          input.store.upsertRegistration(next);
+          retireIfDone(input.store, input.config, next, watch, input.log, now);
+        }
+        continue;
+      }
+      let next = current;
+      for (const wake of visible) {
+        const routed = withRouting(wake, current);
+        input.store.acceptWake(routed, now, targetFor(input.config, current, routed.body.projectId));
+        next = nextRegistration(next, wake, item.view);
+      }
+      input.store.upsertRegistration(next);
+      retireIfDone(input.store, input.config, next, watch, input.log, now);
     }
   });
   publish(input.config, input.store, now);
-  await drain(input, cooled);
+  await drain(input, cooled, guard);
+  return deferred;
 }
 
 function publish(config: Config, store: Store, now: string): void {
@@ -543,87 +639,111 @@ function releaseClaimed(store: Store, rows: ReadonlyArray<{ id: number }>): void
   for (const row of rows) store.releaseOutbox(row.id);
 }
 
-async function drain(input: LoopInput, cooled: WakeCooldown): Promise<void> {
-  const claimed = input.store.claimPendingOutbox(100, iso(input.clock), OUTBOX_LEASE_MS);
-  for (let index = 0; index < claimed.length; index += 1) {
-    const row = claimed[index];
-    if (!row) continue;
-    if (input.signal?.aborted) {
-      releaseClaimed(input.store, claimed.slice(index));
-      return;
-    }
-    if (cooled.has(row.dedupKey, input.clock.now())) {
-      input.store.releaseOutbox(row.id);
-      continue;
-    }
-    if (!input.store.canSend(input.config.maxSendsPerHour, input.clock.now(), HOUR_MS)) {
-      input.log.log("rate limit reached, outbox left pending");
-      releaseClaimed(input.store, claimed.slice(index));
-      return;
-    }
-    let body;
-    try {
-      body = JSON.parse(row.bodyJson) as Wake["body"];
-    } catch {
-      input.store.markOutbox(row.id, "failed", iso(input.clock), "bad outbox json");
-      continue;
-    }
-    const delivery = resolveWebhookDelivery(input.config, row.webhookTarget);
-    if (!delivery) {
-      const label = row.webhookTarget && row.webhookTarget.length > 0 ? row.webhookTarget : "default";
-      input.store.markOutbox(row.id, "failed", iso(input.clock), `webhook target unresolved: ${label}`);
-      continue;
-    }
-    const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
-    const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
-    let result: PostWakeResult;
-    try {
-      if (channel) {
-        result = await postChannelWake({
-          channel,
-          body,
-          dedupKey: row.dedupKey,
-          fetchImpl: input.fetchImpl,
-          clock: input.clock,
-          log: input.log,
-          timeoutMs: input.config.webhookTimeoutMs,
-        });
-      } else {
-        result = await postWake({
-          url: delivery.url,
-          secret: delivery.secret,
-          body,
-          dedupKey: row.dedupKey,
-          fetchImpl: input.fetchImpl,
-          clock: input.clock,
-          log: input.log,
-          timeoutMs: input.config.webhookTimeoutMs,
-          signal: input.signal,
-        });
-      }
-    } catch (error) {
-      releaseClaimed(input.store, claimed.slice(index));
-      throw error;
-    }
-    const now = iso(input.clock);
-    const retrying =
-      result.outcome === "failed" &&
-      result.retryable &&
-      row.attempts + 1 < input.config.outboxMaxAttempts;
-    if (!retrying) cooled.add(row.dedupKey, input.clock.now());
-    input.store.transaction(() => {
-      input.store.recordSend(input.clock.now());
-      if (result.outcome === "accepted") {
-        input.store.markOutbox(row.id, "accepted", now, null);
+function targetKey(name: string | null): string {
+  return name && name.trim() !== "" ? name : "";
+}
+
+async function drain(input: LoopInput, cooled: WakeCooldown, guard: DeliveryGuard): Promise<void> {
+  const budgetMs = input.config.drainBudgetMs ?? DEFAULT_DRAIN_BUDGET_MS;
+  const started = input.clock.now();
+  const budgetSpent = () => input.clock.now() - started >= budgetMs;
+  for (;;) {
+    if (input.signal?.aborted || budgetSpent()) return;
+    const claimed = input.store.claimPendingOutbox(DRAIN_CLAIM_BATCH, iso(input.clock), OUTBOX_LEASE_MS);
+    if (claimed.length === 0) return;
+    for (let index = 0; index < claimed.length; index += 1) {
+      const row = claimed[index];
+      if (!row) continue;
+      if (input.signal?.aborted || budgetSpent()) {
+        releaseClaimed(input.store, claimed.slice(index));
         return;
       }
-      if (retrying) {
+      const nowMs = input.clock.now();
+      const key = targetKey(row.webhookTarget);
+      if (cooled.has(row.dedupKey, nowMs)) {
+        // Already delivered or terminally failed in this process. Accepting the
+        // duplicate keeps the row out of the claim window on later drains.
+        input.store.acceptDuplicate(row.id, iso(input.clock));
+        continue;
+      }
+      const deferral = guard.deferReason(key, nowMs);
+      if (deferral) {
+        input.store.deferOutbox(row.id, iso(input.clock), new Date(deferral.until).toISOString(), deferral.reason);
+        continue;
+      }
+      if (!input.store.canSend(input.config.maxSendsPerHour, nowMs, HOUR_MS)) {
+        input.log.log("rate limit reached, outbox left pending");
+        releaseClaimed(input.store, claimed.slice(index));
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(row.bodyJson) as Wake["body"];
+      } catch {
+        input.store.markOutbox(row.id, "failed", iso(input.clock), "bad outbox json");
+        continue;
+      }
+      const delivery = resolveWebhookDelivery(input.config, row.webhookTarget);
+      if (!delivery) {
+        const label = row.webhookTarget && row.webhookTarget.length > 0 ? row.webhookTarget : "default";
+        input.store.markOutbox(row.id, "failed", iso(input.clock), `webhook target unresolved: ${label}`);
+        continue;
+      }
+      const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
+      const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
+      let result: PostWakeResult;
+      try {
+        if (channel) {
+          result = await postChannelWake({
+            channel,
+            body,
+            dedupKey: row.dedupKey,
+            fetchImpl: input.fetchImpl,
+            clock: input.clock,
+            log: input.log,
+            timeoutMs: input.config.webhookTimeoutMs,
+            signal: input.signal,
+          });
+        } else {
+          result = await postWake({
+            url: delivery.url,
+            secret: delivery.secret,
+            body,
+            dedupKey: row.dedupKey,
+            fetchImpl: input.fetchImpl,
+            clock: input.clock,
+            log: input.log,
+            timeoutMs: input.config.webhookTimeoutMs,
+            signal: input.signal,
+          });
+        }
+      } catch (error) {
+        releaseClaimed(input.store, claimed.slice(index));
+        throw error;
+      }
+      const now = iso(input.clock);
+      const retrying =
+        result.outcome === "failed" &&
+        result.retryable &&
+        row.attempts + 1 < input.config.outboxMaxAttempts;
+      if (result.outcome === "accepted") {
+        guard.noteAccepted(key);
+        cooled.add(row.dedupKey, input.clock.now());
+        input.store.transaction(() => {
+          input.store.recordSend(input.clock.now());
+          input.store.markOutbox(row.id, "accepted", now, null);
+        });
+        continue;
+      }
+      if (retrying && result.outcome === "failed") {
+        guard.noteRetryableFailure(key, input.clock.now());
         const delay = outboxDelayMs(row.attempts, result.retryAfterMs);
         const nextAttemptAt = new Date(input.clock.now() + delay).toISOString();
         input.store.rescheduleOutbox(row.id, now, nextAttemptAt, result.error);
-        return;
+        continue;
       }
+      cooled.add(row.dedupKey, input.clock.now());
       input.store.markOutbox(row.id, "failed", now, result.error);
-    });
+    }
   }
 }

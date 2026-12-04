@@ -44,10 +44,11 @@ export async function replayFailed(input: {
       input.log.log("rate limit reached, replay left failed");
       return { items, stoppedForRateLimit: true };
     }
+    const claimedAt = iso(input.clock);
+    if (!input.store.claimFailedOutbox(row.id, claimedAt)) continue;
     const delivery = resolveWebhookDelivery(input.config, row.webhookTarget);
     if (!delivery) {
-      const now = iso(input.clock);
-      input.store.markOutbox(row.id, "failed", now, `webhook target unresolved: ${target}`);
+      input.store.markOutbox(row.id, "failed", claimedAt, `webhook target unresolved: ${target}`);
       items.push({ id: row.id, target, action: "unresolved" });
       continue;
     }
@@ -61,31 +62,38 @@ export async function replayFailed(input: {
     }
     const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
     const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
-    const result = channel
-      ? await postChannelWake({
-          channel,
-          body,
-          dedupKey: row.dedupKey,
-          fetchImpl: input.fetchImpl,
-          clock: input.clock,
-          log: input.log,
-          timeoutMs: input.config.webhookTimeoutMs,
-        })
-      : await postWake({
-          url: delivery.url,
-          secret: delivery.secret,
-          body,
-          dedupKey: row.dedupKey,
-          fetchImpl: input.fetchImpl,
-          clock: input.clock,
-          log: input.log,
-          timeoutMs: input.config.webhookTimeoutMs,
-        });
+    let result;
+    try {
+      result = channel
+        ? await postChannelWake({
+            channel,
+            body,
+            dedupKey: row.dedupKey,
+            fetchImpl: input.fetchImpl,
+            clock: input.clock,
+            log: input.log,
+            timeoutMs: input.config.webhookTimeoutMs,
+          })
+        : await postWake({
+            url: delivery.url,
+            secret: delivery.secret,
+            body,
+            dedupKey: row.dedupKey,
+            fetchImpl: input.fetchImpl,
+            clock: input.clock,
+            log: input.log,
+            timeoutMs: input.config.webhookTimeoutMs,
+          });
+    } catch (error) {
+      input.store.restoreFailed(row.id, iso(input.clock));
+      throw error;
+    }
     const now = iso(input.clock);
     const action = result.outcome;
+    const detail = result.outcome === "accepted" ? null : result.error || row.lastError || "delivery failed";
     input.store.transaction(() => {
-      input.store.recordSend(input.clock.now());
-      input.store.markOutbox(row.id, action, now, action === "accepted" ? null : "delivery failed");
+      if (result.outcome === "accepted") input.store.recordSend(input.clock.now());
+      input.store.markOutbox(row.id, action, now, detail);
     });
     items.push({ id: row.id, target, action });
   }

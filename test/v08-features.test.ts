@@ -717,6 +717,7 @@ test("human channels enrich a missing title once, and a failed read still delive
                 latestRunId: null,
                 activeRunId: null,
                 pendingRequestCount: 0,
+                pendingRequests: [],
                 recentRuns: [],
               },
             });

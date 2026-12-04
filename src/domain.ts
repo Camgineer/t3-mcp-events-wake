@@ -483,6 +483,11 @@ export type ThreadRunView = {
   completedAt: string | null;
 };
 
+export type PendingRequestView = {
+  requestId: string;
+  kind: InputKind;
+};
+
 export type ThreadReadView = {
   projectId: string | null;
   title: string | null;
@@ -491,8 +496,31 @@ export type ThreadReadView = {
   latestRunId: string | null;
   activeRunId: string | null;
   pendingRequestCount: number;
+  pendingRequests: PendingRequestView[];
   recentRuns: ThreadRunView[];
 };
+
+function parsePendingRequests(
+  record: Record<string, unknown>,
+  thread: Record<string, unknown>,
+): PendingRequestView[] {
+  const raw = Array.isArray(record.pendingRequests)
+    ? record.pendingRequests
+    : Array.isArray(thread.pendingRequests)
+      ? thread.pendingRequests
+      : [];
+  const requests: PendingRequestView[] = [];
+  for (const entry of raw) {
+    const item = asRecord(entry);
+    if (!item) continue;
+    const requestId = asString(item.requestId);
+    if (!requestId) continue;
+    const kindRaw = asString(item.kind);
+    const kind = kindRaw && isInputKind(kindRaw) ? kindRaw : "user_input";
+    requests.push({ requestId, kind });
+  }
+  return requests;
+}
 
 export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
   const record = asRecord(raw);
@@ -520,6 +548,7 @@ export function parseThreadRead(raw: unknown): ThreadReadView | undefined {
     latestRunId: asString(thread.latestRunId),
     activeRunId: asString(thread.activeRunId),
     pendingRequestCount: typeof pending === "number" && pending > 0 ? pending : 0,
+    pendingRequests: parsePendingRequests(record, thread),
     recentRuns,
   };
 }
@@ -544,7 +573,7 @@ export function wakesFromSnapshot(
   const run = pickRun(registration, view);
   const runId = run?.runId ?? registration.runId ?? view.latestRunId ?? view.activeRunId;
   const wakes: Wake[] = [];
-  if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId) {
+  if (run && TERMINAL_RUN_STATUSES.has(run.status) && runId && runId !== registration.settledRunId) {
     const outcome = isOutcome(run.status) ? run.status : null;
     if (outcome) {
       const explicit = view.link ? [view.link] : [];
@@ -575,27 +604,55 @@ export function wakesFromSnapshot(
   const waiting =
     run?.status === "waiting" ||
     view.status === "waiting" ||
-    view.pendingRequestCount > 0;
+    view.pendingRequestCount > 0 ||
+    view.pendingRequests.length > 0;
   if (waiting) {
-    wakes.push({
-      dedupKey: snapshotInputDedupKey(registration.threadId, runId),
-      body: {
-        schemaVersion: 1,
-        source: "snapshot",
-        eventType: "thread.needs_input",
-        eventId: null,
-        occurredAt,
-        environmentId: registration.environmentId,
-        projectId: view.projectId ?? registration.projectId,
-        threadId: registration.threadId,
-        runId,
-        requestId: null,
-        outcome: null,
-        kind: "user_input",
-        untrusted: true,
-        notice: classifyInput("user_input", null),
-      },
-    });
+    const projectId = view.projectId ?? registration.projectId;
+    if (view.pendingRequests.length > 0) {
+      for (const request of view.pendingRequests) {
+        wakes.push({
+          dedupKey: inputDedupKey(registration.threadId, request.requestId),
+          body: {
+            schemaVersion: 1,
+            source: "snapshot",
+            eventType: "thread.needs_input",
+            eventId: null,
+            occurredAt,
+            environmentId: registration.environmentId,
+            projectId,
+            threadId: registration.threadId,
+            runId,
+            requestId: request.requestId,
+            outcome: null,
+            kind: request.kind,
+            untrusted: true,
+            notice: classifyInput(request.kind, request.requestId),
+          },
+        });
+      }
+    } else {
+      // The snapshot has no request id, so this key cannot match a later input:
+      // event for the same pending request. That event can wake again.
+      wakes.push({
+        dedupKey: snapshotInputDedupKey(registration.threadId, runId),
+        body: {
+          schemaVersion: 1,
+          source: "snapshot",
+          eventType: "thread.needs_input",
+          eventId: null,
+          occurredAt,
+          environmentId: registration.environmentId,
+          projectId,
+          threadId: registration.threadId,
+          runId,
+          requestId: null,
+          outcome: null,
+          kind: "user_input",
+          untrusted: true,
+          notice: classifyInput("user_input", null),
+        },
+      });
+    }
   }
   return wakes;
 }

@@ -657,6 +657,7 @@ test("syncTick webhook mode subscribes, renews the signing secret, and catches u
       latestRunId: RUN,
       activeRunId: RUN,
       pendingRequestCount: 0,
+      pendingRequests: [],
       recentRuns: [{ runId: RUN, status: "running", completedAt: null }],
     },
   };
@@ -690,6 +691,7 @@ test("syncTick webhook mode subscribes, renews the signing secret, and catches u
       latestRunId: RUN,
       activeRunId: null,
       pendingRequestCount: 0,
+      pendingRequests: [],
       recentRuns: [{ runId: RUN, status: "completed", completedAt: WHEN }],
     },
   };
