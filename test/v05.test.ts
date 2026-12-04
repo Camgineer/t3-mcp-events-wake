@@ -16,6 +16,7 @@ import {
   isValidWorkerName,
   renderWranglerToml,
   runCfInit,
+  WRANGLER_VERSION,
   type WranglerExec,
 } from "../src/cf-init.ts";
 import { main, parse } from "../src/cli.ts";
@@ -535,12 +536,13 @@ test("cf-init skips optional prompts, enrolls by default, and prints wrangler lo
     assert.equal(toml.includes("MCP_PROXY_SECRET"), false);
     assert.equal(statSync(destination).mode & 0o777, 0o600);
     const printed = textOf(out);
-    assert.match(printed, /npx wrangler login/);
+    const wrangler = WRANGLER_VERSION.replaceAll(".", "\\.");
+    assert.match(printed, new RegExp(`npx wrangler@${wrangler} login`));
     assert.match(printed, /no API token/);
-    assert.match(printed, /npx wrangler deploy -c /);
-    assert.match(printed, /npx wrangler secret put ADMIN_SECRET/);
-    assert.match(printed, /npx wrangler secret put GROK_BOT_WEBHOOK_URL/);
-    assert.match(printed, /npx wrangler secret put GROK_BOT_WEBHOOK_SECRET/);
+    assert.match(printed, new RegExp(`npx wrangler@${wrangler} deploy -c `));
+    assert.match(printed, new RegExp(`npx wrangler@${wrangler} secret put ADMIN_SECRET`));
+    assert.match(printed, new RegExp(`npx wrangler@${wrangler} secret put GROK_BOT_WEBHOOK_URL`));
+    assert.match(printed, new RegExp(`npx wrangler@${wrangler} secret put GROK_BOT_WEBHOOK_SECRET`));
     assert.equal(printed.includes("MCP_PROXY_SECRET"), false);
     assert.match(printed, /\/admin\/ping/);
     assert.match(printed, /\/oauth\/start/);
@@ -590,7 +592,7 @@ test("cf-init --yes fails fast, --no-auto-enroll omits enroll, and proxy flags a
     assert.equal(toml.includes("AUTO_ENROLL_ENVIRONMENT_IDS"), false);
     assert.match(toml, /ENABLE_MCP_PROXY = "true"/);
     assert.match(toml, /MCP_PROXY_DENY_TOOLS = "shell,write"/);
-    assert.match(textOf(out), /npx wrangler secret put MCP_PROXY_SECRET/);
+    assert.match(textOf(out), new RegExp(`npx wrangler@${WRANGLER_VERSION.replaceAll(".", "\\.")} secret put MCP_PROXY_SECRET`));
     await assert.rejects(
       () =>
         runCfInit({
@@ -927,7 +929,7 @@ test("cli help and cf-init -y dispatch without printing secrets", { concurrency:
     assert.match(toml, /ENABLE_MCP_PROXY = "true"/);
     assert.match(toml, /MCP_PROXY_DENY_TOOLS = "shell,write"/);
     assert.equal(toml.includes("AUTO_ENROLL_ENVIRONMENT_IDS"), false);
-    assert.match(ran.out, /npx wrangler login/);
+    assert.match(ran.out, new RegExp(`npx wrangler@${WRANGLER_VERSION.replaceAll(".", "\\.")} login`));
     assert.match(ran.out, /MCP_PROXY_SECRET/);
     assert.equal(ran.out.includes(SECRET), false);
     assert.equal(ran.err.includes(SECRET), false);
