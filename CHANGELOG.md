@@ -14,6 +14,7 @@ Secret-less channel pre-registration, bot usability on the Worker, security hard
 - `/setup` has a **Bots** view with copy controls for the Environment ID and the bot MCP URL. **Revoke access** revokes tokens only and the client stays listed. **Delete bot** (`POST /setup/api/bots/delete`) removes the client and the channels it owns.
 - The send budget is counted per target. Failed attempts have a separate per-target hourly failure budget. A target that has used up either budget leaves its own rows pending and does not block other targets.
 - `t3_thread_read` is no longer treated as an auto-register tool, so reads pass through without creating registrations.
+- Companion write mode. The published prompt stays read-only until the operator changes the line `Write mode: off` to `on`. On allows `t3_thread_launch` and `t3_thread_send` only from a human message in that Bot's conversation, after one confirmation per action. A wake or a Routine run never writes. `pull_request_merge`, `pull_request_create`, and `t3_project_delete` stay denied. Threads launched over that Bot's `/mcp` connection route wakes back to it, and `t3_wake_inbox` is the catch-up list when the person returns.
 
 ### Security hardening (Cloudflare Worker)
 

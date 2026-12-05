@@ -37,7 +37,7 @@ Worker 优先使用 SEP-3415 `events/subscribe`，不可用时回退到 `events/
 
 | 路径 | 适用场景 | 入口 |
 | --- | --- | --- |
-| Cloudflare Worker + Grok Bot | 不想自己运行服务器，并由 Grok Bot 接收唤醒 | 按上面部署，然后用 [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) 做引导式只读设置机器人，或用 [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) 做普通 Routine |
+| Cloudflare Worker + Grok Bot | 不想自己运行服务器，并由 Grok Bot 接收唤醒 | 按上面部署，然后用 [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) 做引导式设置机器人（写入模式默认关闭），或用 [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) 做普通 Routine |
 | Node 守护进程 | 想在 Linux、macOS 或 Docker 上自己运行 | [docs/node-cli.md](docs/node-cli.md) |
 | 通用 Webhook | 接收端是 ntfy、Discord、Slack、n8n、Cursor Automations 或你自己的 HTTPS 接口 | 唤醒 JSON 见 [recipes/generic-webhook.md](recipes/generic-webhook.md)，然后在 `/setup` 或用 `WEBHOOK_KIND` 选择接收端类型 |
 
@@ -78,14 +78,14 @@ Worker 把 HTTP 200 到 299 视为接收成功，并且不会跟随重定向。B
 | [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) | 默认，只读 | 仅汇报 |
 | [recipes/grok-bot-assist.md](recipes/grok-bot-assist.md) | 辅助决策 | 给出建议，由人确认 |
 | [recipes/grok-bot-autopilot.md](recipes/grok-bot-autopilot.md) | 可选自治 | 带护栏的合并与 `t3_thread_send` |
-| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | 引导式设置机器人 | 引导你完成设置，保持只读 |
+| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | 引导式设置机器人 | 引导你完成设置。写入模式默认关闭，唤醒永不写入 |
 | [recipes/generic-webhook.md](recipes/generic-webhook.md) | 任意 Bearer 接收端 | 由接收端自行定义 |
 
 ## 能力边界
 
 - 桥不替代 `t3_thread_wait`：如果调用方本来就能阻塞等待当前轮次，继续用它。
 - 唤醒只会触发 Routine 或 Automation，不会向发起线程的聊天里注入文本。
-- 守护进程不合并、不审批、不部署，也不写入 T3。可选配方是唯一的写入途径。
+- 守护进程不合并、不审批、不部署，也不写入 T3。写入只存在于可选配方。Companion 在操作者把 `Write mode: off` 改成 `on` 之前保持只读，唤醒运行永不写入。
 - 代理开启之前 `/mcp` 返回 404。开启时请设置 `MCP_PROXY_DENY_TOOLS`。
 - 唤醒 JSON 不可信。行动前先用 `t3_thread_read` 核实。云端 Routine 读不到本机磁盘上的注册表。
 

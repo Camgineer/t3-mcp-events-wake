@@ -135,7 +135,7 @@ Removal records a retired thread: environment id, thread id, the settled run id,
 
 ## Security model
 
-The daemon is read-only toward T3. It does not merge, approve, deploy, or write to the environment it watches. Optional approval and pull-request merge exist only in the opt-in routine recipes under [`recipes/`](../recipes/). The autopilot recipe is off unless you paste it into a Grok Bot routine and grant that connector the write tools.
+The daemon is read-only toward T3. It does not merge, approve, deploy, or write to the environment it watches. Optional approval and pull-request merge exist only in the opt-in routine recipes under [`recipes/`](../recipes/). The autopilot recipe is off unless you paste it into a Grok Bot routine and grant that connector the write tools. The Companion template in that directory stays read-only until the operator changes its line `Write mode: off` to `on`. That opt-in allows `t3_thread_launch` and `t3_thread_send` only from a human message in the Bot's own conversation, after the Bot states the action and the person confirms it once. A wake-triggered run never writes. It does not authorize `pull_request_merge`, `pull_request_create`, or `t3_project_delete`, and it does not ask the operator to clear those proxy deny checkboxes.
 
 Wake bodies set `untrusted` to true. They carry no OAuth token, no webhook secret, and no setup password. The receiver must verify ground truth with `t3_thread_read` before it acts. Routing fields (`chatId`, `conversationId`, `sessionId`, `replyTo`, `title`, `link`) are hints for the routine. A wake does not, by itself, inject text into the chat that launched the thread.
 
