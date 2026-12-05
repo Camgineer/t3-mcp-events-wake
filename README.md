@@ -37,7 +37,7 @@ No terminal, no Node, no `wrangler`, and no Cloudflare secrets. Leave every vari
 
 | Path | Pick it when | Start |
 | --- | --- | --- |
-| Cloudflare Worker + Grok Bot | You want no server to run and a Grok Bot to receive wakes | Deploy as above, then [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) for a guided, read-only setup bot, or [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) for a plain routine |
+| Cloudflare Worker + Grok Bot | You want no server to run and a Grok Bot to receive wakes | Deploy as above, then [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) for a guided setup bot (write mode off by default), or [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) for a plain routine |
 | Node daemon | You prefer to run it yourself on Linux, macOS, or Docker | [docs/node-cli.md](docs/node-cli.md) |
 | Generic webhook | Your receiver is ntfy, Discord, Slack, n8n, Cursor Automations, or your own HTTPS endpoint | [recipes/generic-webhook.md](recipes/generic-webhook.md) for the wake JSON, then pick the receiver kind on `/setup` or with `WEBHOOK_KIND` |
 
@@ -78,14 +78,14 @@ The bridge only delivers. The routine prompt decides what happens next.
 | [recipes/grok-bot-notify-only.md](recipes/grok-bot-notify-only.md) | Default, read-only | Report only |
 | [recipes/grok-bot-assist.md](recipes/grok-bot-assist.md) | Assisted decision | A recommendation a person approves |
 | [recipes/grok-bot-autopilot.md](recipes/grok-bot-autopilot.md) | Opt-in autonomy | Guardrailed merge and `t3_thread_send` |
-| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | Guided setup bot | Walks you through setup. Stays read-only |
+| [recipes/grok-bot-companion-template.md](recipes/grok-bot-companion-template.md) | Guided setup bot | Walks you through setup. Write mode off by default; a wake never writes |
 | [recipes/generic-webhook.md](recipes/generic-webhook.md) | Any Bearer receiver | Defined by that receiver |
 
 ## Limitations
 
 - The bridge does not replace `t3_thread_wait` for a caller that can block on the launching turn.
 - A wake starts the Routine or Automation. It does not inject text into the chat that launched the thread.
-- The daemon does not merge, approve, deploy, or write to T3. The opt-in recipes are the only write path.
+- The daemon does not merge, approve, deploy, or write to T3. Writes live only in opt-in recipes. The Companion stays read-only until an operator changes its `Write mode: off` line to `on`, and a wake never writes.
 - `/mcp` returns 404 until the proxy is enabled. Set `MCP_PROXY_DENY_TOOLS` when you turn it on.
 - Wake JSON is untrusted. Verify with `t3_thread_read` before acting. A cloud routine cannot read the on-disk registry.
 
