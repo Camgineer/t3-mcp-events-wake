@@ -362,6 +362,37 @@ test("companion write mode defaults off and wake runs stay read-only", () => {
   assert.match(protocol, /pull_request_create/);
 });
 
+test("solo bot guidance names the one-click default channel", () => {
+  const companion = readFileSync(join(root, "recipes", "grok-bot-companion-template.md"), "utf8");
+  const fences = textFences(companion);
+  const profile = fences[0] ?? "";
+  const setup = fences.find((block) => block.startsWith("Name: t3-wake-setup")) ?? "";
+  assert.match(profile, /ownsChannel: false/);
+  assert.match(profile, /defaultChannel\.configured: true/);
+  assert.match(profile, /Use the default channel for this Bot/);
+  assert.match(profile, /Do not ask them to add a channel by hand, paste a URL, or paste a secret/);
+  assert.match(setup, /Use the default channel for this Bot/);
+  assert.match(setup, /Changing the default channel later does not update the copy/);
+  assert.match(setup, /Needs secret/);
+
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const readmeZh = readFileSync(join(root, "README.zh-CN.md"), "utf8");
+  assert.match(readme, /Use the default channel for this Bot/);
+  assert.match(readme, /Changing the default channel later does not update it/);
+  assert.match(readmeZh, /让这个 Bot 使用默认通道/);
+  assert.match(readmeZh, /之后修改默认通道不会更新这份副本/);
+
+  const notes = readFileSync(join(root, "CHANGELOG.md"), "utf8").split("## v0.9.0")[0] ?? "";
+  assert.match(notes, /\/setup\/api\/bots\/adopt-default/);
+  assert.match(notes, /Use the default channel for this Bot/);
+  assert.match(notes, /ownsChannel: false/);
+
+  const deploy = readFileSync(join(root, "deploy", "cloudflare.md"), "utf8");
+  assert.match(deploy, /\/setup\/api\/bots\/adopt-default/);
+  assert.match(deploy, /Use the default channel for this Bot/);
+  assert.match(deploy, /changing the default channel later does not update it/);
+});
+
 test("dedup keys, outbox delay, and cooldown cap match the loader", () => {
   assert.equal(settledDedupKey("thread", "run"), "settled:thread:run");
   assert.equal(inputDedupKey("thread", "request"), "input:thread:request");
