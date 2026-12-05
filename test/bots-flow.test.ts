@@ -472,7 +472,7 @@ test("two bots approve a wake method, route, inbox, and ack only their own wakes
   const afterAck = await toolCall(runtime, tokenA, "t3_wake_inbox", {});
   assert.deepEqual(afterAck.result?.structuredContent?.items, []);
   const withAcked = await toolCall(runtime, tokenA, "t3_wake_inbox", { includeAcked: true });
-  assert.equal((withAcked.result?.structuredContent?.items as unknown[]).length, 1);
+  assert.equal((withAcked.result!.structuredContent!.items as unknown[]).length, 1);
 
   const statusA = await toolCall(runtime, tokenA, "t3_wake_status", {});
   const botsA = statusA.result?.structuredContent?.bots as Array<Record<string, unknown>>;
@@ -522,7 +522,7 @@ test("two bots approve a wake method, route, inbox, and ack only their own wakes
     summary: `${"secret-summary ".repeat(40)}\u0007`,
   });
   const noisy = await toolCall(runtime, tokenA, "t3_wake_inbox", { threadId: "thread-noisy" });
-  const noisyItem = (noisy.result?.structuredContent?.items as Array<Record<string, unknown>>)[0];
+  const noisyItem = (noisy.result!.structuredContent!.items as Array<Record<string, unknown>>)[0];
   const noisyTitle = String(noisyItem?.title ?? "");
   assert.equal(noisyTitle.includes("\u0001"), false);
   assert.equal(noisyTitle.includes("\u0007"), false);

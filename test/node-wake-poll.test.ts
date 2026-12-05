@@ -715,8 +715,8 @@ test("stale cursor compensates and continues from cursor null", async () => {
       arm(ctx.store, ctx.clock);
       await cycle(ctx);
       assert.equal(ctx.hits.length, 1);
-      assert.equal((ctx.hits[0]?.body as { source: string }).source, "snapshot");
-      assert.equal((ctx.hits[0]?.body as { outcome: string }).outcome, "cancelled");
+      assert.equal((ctx.hits[0].body as { source: string }).source, "snapshot");
+      assert.equal((ctx.hits[0].body as { outcome: string }).outcome, "cancelled");
       const nullPolls = polls(ctx).filter((call) => call.params.cursor === null);
       assert.equal(nullPolls.length, 2);
       assert.equal(ctx.store.getCursor("thread.run_settled"), "resumed");
@@ -1038,7 +1038,7 @@ test("a read failure summary is watch_noted and not ci_failed", async () => {
     async (ctx) => {
       arm(ctx.store, ctx.clock, { lastKnownStatus: "running" });
       await cycle(ctx);
-      const notice = (ctx.hits[0]?.body as { notice: { class: string } }).notice;
+      const notice = (ctx.hits[0].body as { notice: { class: string } }).notice;
       assert.equal(notice.class, "watch_noted");
       assert.notEqual(notice.class, "ci_failed");
     },
@@ -1280,7 +1280,7 @@ test("the earliest matching registration is the only row a watch updates", async
       ctx.store.saveCursor("thread.needs_input", "cursor-kept", iso(ctx.clock));
       await cycle(ctx);
       assert.equal(ctx.hits.length, 1);
-      assert.equal((ctx.hits[0]?.body as { environmentId: string }).environmentId, ENV_ID);
+      assert.equal((ctx.hits[0].body as { environmentId: string }).environmentId, ENV_ID);
       const registry = JSON.parse(await readFile(ctx.config.registryPath, "utf8")) as {
         registrations: Array<{ runId: string | null; lastNoticeClass: string | null; lastKnownStatus: string }>;
       };
@@ -1545,7 +1545,7 @@ test("transient poll failures reconnect and then deliver", async () => {
       });
       assert.equal(reconnects, 2);
       assert.equal(ctx.hits.length, 1);
-      assert.equal((ctx.hits[0]?.body as { eventId: string }).eventId, "evt_ok");
+      assert.equal((ctx.hits[0].body as { eventId: string }).eventId, "evt_ok");
       assert.equal(ctx.lines.some((line) => line.includes("reconnect transient")), true);
     },
   );

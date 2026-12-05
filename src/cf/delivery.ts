@@ -334,7 +334,7 @@ export class WakeDelivery {
         this.store.markOutbox(row.id, "failed", iso(this.clock), "bad outbox json");
         continue;
       }
-      let result;
+      let result: DeliveryResult | { outcome: "unresolved" };
       try {
         result = await this.deliverWake(row.webhookTarget, body, row.dedupKey);
       } catch (error) {

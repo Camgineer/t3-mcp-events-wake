@@ -471,7 +471,7 @@ test("t3_wake_register_channel stores a stripped secret, pings, and stops at 16 
   const relativeBody = JSON.parse(relativeText) as ToolResult;
   assert.equal(relativeBody.result?.structuredContent.ok, true);
   assert.equal("mcpUrl" in (relativeBody.result?.structuredContent ?? {}), false);
-  assert.equal((relativeBody.result?.structuredContent.channel as { mcpPath: string }).mcpPath, "/mcp/plain-bot");
+  assert.equal((relativeBody.result.structuredContent.channel as { mcpPath: string }).mcpPath, "/mcp/plain-bot");
   assertNoLeak(relativeText);
 });
 
@@ -557,7 +557,7 @@ test("t3_wake_bind_thread routes a shared /mcp launch only to that bot", async (
     )
   ).json()) as ToolResult;
   assert.equal(beta.result?.structuredContent.ok, true);
-  assert.equal((beta.result?.structuredContent.channel as { fanOut: boolean }).fanOut, true);
+  assert.equal((beta.result.structuredContent.channel as { fanOut: boolean }).fanOut, true);
 
   const launched = await runtime.fetch(
     mcp("/mcp", {

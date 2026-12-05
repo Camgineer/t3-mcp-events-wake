@@ -87,7 +87,6 @@ async function savePresetWebhook(
   kind: Exclude<ReceiverKind, "bearer">,
   saved: SetupOverrides,
 ): Promise<Response> {
-  const current = host.live();
   const rawUrl = typeof body.webhookUrl === "string" ? body.webhookUrl : undefined;
   const rawSecret = typeof body.webhookSecret === "string" ? body.webhookSecret : undefined;
   const rawChat = typeof body.chatId === "string" ? body.chatId : undefined;
