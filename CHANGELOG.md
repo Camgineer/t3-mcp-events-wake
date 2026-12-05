@@ -35,6 +35,12 @@ Secret-less channel pre-registration, bot usability on the Worker, security hard
 - The reauth alert goes through the configured receiver kind.
 - MCP URL secrets are redacted in logs, and `cf-init` pins the Wrangler version it runs.
 
+### Code health
+
+- `src/cf/worker-core.ts` is split into focused modules, and the setup API routes and their POST allow-list are one route table.
+- Test files are named by feature instead of by release.
+- CI runs on Node 22 and 24, bundles the Worker with a `wrangler deploy --dry-run` at the pinned Wrangler version, and runs `npm run lint` (Biome, correctness and suspicious rules only, no formatting).
+
 ## v0.9.0
 
 - `/mcp` is an MCP OAuth 2.1 server (RFC 9728, RFC 8414, dynamic client registration, PKCE `S256`). Grok Bot and other OAuth clients add `https://<worker>.<subdomain>.workers.dev/mcp` and click **Connect**, with no hand-written `Authorization` header. Each client token can be revoked on its own. Scripts and CLIs keep the static bearer.
