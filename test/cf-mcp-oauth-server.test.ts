@@ -72,6 +72,9 @@ class MemoryOAuthStore implements McpOAuthStore {
   }
 
   deleteMcpOAuthClient(clientId: string): boolean {
+    for (const [hash, record] of this.spent) {
+      if (record.clientId === clientId) this.spent.delete(hash);
+    }
     return this.clients.delete(clientId);
   }
 
@@ -202,6 +205,9 @@ class MemoryOAuthStore implements McpOAuthStore {
     }
     for (const [tokenId, record] of this.refreshes) {
       if (record.expiresAt <= nowMs) this.refreshes.delete(tokenId);
+    }
+    for (const [hash, record] of this.spent) {
+      if (record.expiresAt != null && record.expiresAt <= nowMs) this.spent.delete(hash);
     }
   }
 }

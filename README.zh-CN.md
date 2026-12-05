@@ -13,6 +13,8 @@
 | 控制面 | 连接到 T3 Code MCP 的 Grok Bot（或其他客户端） | 通过 `t3_thread_launch`、`t3_thread_send`、`t3_thread_wait`、`t3_thread_read` 发起和操控任务 |
 | 唤醒桥（本仓库） | Cloudflare Worker，或 Node 进程（systemd、launchd、Docker） | 读取 MCP Events `2026-07-28`（`io.modelcontextprotocol/events`）并发送唤醒 |
 
+![唤醒流程：T3 Code 线程结束，经 Cloudflare Worker 桥，即时通知到接收端](assets/wake-flow-preview.svg)
+
 Worker 优先使用 SEP-3415 `events/subscribe`，不可用时回退到 `events/poll`。Node 使用 `events/poll`。Grok Bot MCP 没有原生 MCP Events，本仓库也不调用任何私有 Grok Bot API。守护进程从不写入 T3。字段、去重与安全模型见 [docs/protocol.md](docs/protocol.md)，版本说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 <a id="setup-quick-start"></a>

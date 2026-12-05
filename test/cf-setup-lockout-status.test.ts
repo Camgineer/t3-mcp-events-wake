@@ -263,6 +263,8 @@ test("wrangler.toml keeps workers.dev, disables preview URLs, and renews every 2
     denyTools: "",
   });
   assert.match(rendered, /crons = \["\*\/25 \* \* \* \*"\]/);
+  assert.match(rendered, /^workers_dev = true$/m);
+  assert.match(rendered, /^preview_urls = false$/m);
   assert.equal(rendered.includes("*/40 * * * *"), false);
 });
 
@@ -377,4 +379,121 @@ test("syncTick records lastSyncAt and a safe lastSyncError on setup state and ad
     assert.equal(view.lastSyncAt, clearedAt);
     assert.equal(view.lastSyncError, null);
   }
+});
+
+test("GET /healthz is public, uncached, and leaks no config", async () => {
+  const runtime = harness({
+    config: {
+      adminSecret: ADMIN,
+      webhookSecret: "webhook-secret-do-not-leak",
+      webhookUrl: "https://hooks.example.invalid/secret-path",
+      mcpProxySecret: "proxy-secret-do-not-leak",
+    },
+  });
+  const response = await runtime.fetch(new Request(`${PUBLIC}/healthz`));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(response.headers.get("set-cookie"), null);
+  const text = await response.text();
+  assert.deepEqual(JSON.parse(text), { ok: true });
+  for (const secret of [ADMIN, "webhook-secret-do-not-leak", "hooks.example.invalid", "proxy-secret-do-not-leak", ENV, T3]) {
+    assert.equal(text.includes(secret), false, secret);
+  }
+  for (const method of ["POST", "PUT", "HEAD", "DELETE"]) {
+    const other = await runtime.fetch(new Request(`${PUBLIC}/healthz`, { method }));
+    assert.equal(other.status, 404, method);
+    assert.deepEqual(await other.json(), { error: "not found" });
+  }
+});
+
+test("POST /admin/register keeps omitted routing fields and clears explicit nulls", async () => {
+  const runtime = harness();
+  const threadId = "thread-route-1";
+  const created = await runtime.fetch(
+    new Request(`${PUBLIC}/admin/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        environmentId: ENV,
+        threadId,
+        projectId: "proj-1",
+        title: "Keep me",
+        link: "https://example.invalid/t/1",
+        chatId: "chat-1",
+        conversationId: "conv-1",
+        sessionId: "sess-1",
+        replyTo: "reply-1",
+        webhookTarget: "alerts",
+      }),
+    }),
+  );
+  assert.equal(created.status, 200);
+  assert.deepEqual(await created.json(), { ok: true });
+
+  const omitted = await runtime.fetch(
+    new Request(`${PUBLIC}/admin/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+      body: JSON.stringify({ environmentId: ENV, threadId }),
+    }),
+  );
+  assert.equal(omitted.status, 200);
+  await omitted.json();
+  const kept = runtime.store.listRegistrations().find((row) => row.threadId === threadId);
+  assert.ok(kept);
+  assert.equal(kept.title, "Keep me");
+  assert.equal(kept.link, "https://example.invalid/t/1");
+  assert.equal(kept.chatId, "chat-1");
+  assert.equal(kept.conversationId, "conv-1");
+  assert.equal(kept.sessionId, "sess-1");
+  assert.equal(kept.replyTo, "reply-1");
+  assert.equal(kept.webhookTarget, "alerts");
+  assert.equal(kept.projectId, "proj-1");
+
+  const cleared = await runtime.fetch(
+    new Request(`${PUBLIC}/admin/register`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        environmentId: ENV,
+        threadId,
+        chatId: null,
+        webhookTarget: null,
+        title: null,
+      }),
+    }),
+  );
+  assert.equal(cleared.status, 200);
+  await cleared.json();
+  const next = runtime.store.listRegistrations().find((row) => row.threadId === threadId);
+  assert.ok(next);
+  assert.equal(next.title, null);
+  assert.equal(next.chatId, null);
+  assert.equal(next.webhookTarget, null);
+  assert.equal(next.link, "https://example.invalid/t/1");
+  assert.equal(next.conversationId, "conv-1");
+  assert.equal(next.sessionId, "sess-1");
+  assert.equal(next.replyTo, "reply-1");
+  assert.equal(next.projectId, "proj-1");
+
+  runtime.store.upsertRegistration({
+    ...next,
+    title: "restored",
+    chatId: "chat-restored",
+    webhookTarget: "restored-target",
+  });
+  const restored = runtime.store.listRegistrations().find((row) => row.threadId === threadId);
+  assert.ok(restored);
+  runtime.store.upsertRegistration({
+    ...restored,
+    title: null,
+    chatId: null,
+    webhookTarget: null,
+  });
+  const coalesced = runtime.store.listRegistrations().find((row) => row.threadId === threadId);
+  assert.equal(coalesced?.title, "restored");
+  assert.equal(coalesced?.chatId, "chat-restored");
+  assert.equal(coalesced?.webhookTarget, "restored-target");
+  assert.equal(coalesced?.link, "https://example.invalid/t/1");
 });

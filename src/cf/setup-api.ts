@@ -154,17 +154,21 @@ function safeRecentEvent(row: RecentOutboxRow) {
   };
 }
 
+function isSetupPassword(password: unknown): password is string {
+  return (
+    typeof password === "string" &&
+    password.length >= 8 &&
+    password.length <= 256 &&
+    password.trim().length > 0
+  );
+}
+
 async function setupBootstrap(host: SetupApiHost, request: Request, url: URL): Promise<Response> {
   if (host.isSetupInitialized()) return json({ error: "already initialized" }, 409);
   const body = await readJson(request);
   if (!body) return json({ error: "invalid json" }, 400);
   const password = body.password;
-  if (
-    typeof password !== "string" ||
-    password.length < 8 ||
-    password.length > 256 ||
-    password.trim().length === 0
-  ) {
+  if (!isSetupPassword(password)) {
     return json({ error: "password must be at least 8 characters" }, 400);
   }
   const claimCode = host.config.setupClaimCode ?? "";
@@ -291,7 +295,7 @@ async function setupPassword(host: SetupApiHost, request: Request): Promise<Resp
     }
   }
   const newPassword = body.newPassword;
-  if (typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 256) {
+  if (!isSetupPassword(newPassword)) {
     if (reserved) host.store.refundLoginAttempt();
     return json({ error: "password must be 8 to 256 characters" }, 400);
   }

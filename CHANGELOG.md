@@ -2,6 +2,18 @@
 
 Behavior notes per release. Setup and reference docs describe only the current behavior: [README.md](README.md), [deploy/cloudflare.md](deploy/cloudflare.md), and [docs/node-cli.md](docs/node-cli.md).
 
+## v0.9.2
+
+Pre-OSS hygiene, a public health check, registration clears, and Worker robustness.
+
+- Removed the private `audit/` notes from the repository.
+- `GET /healthz` returns `200` `{"ok":true}` with no auth and no config. Other methods are `404`.
+- `POST /admin/register` clears a routing field when the body sends `null`. Omitting the field still keeps the stored value. Other writers still keep a stored value when they pass null.
+- The Docker image includes `recipes/` so `init` can read the templates.
+- Node `RETENTION_DAYS` is `1` to `3650`. Docs no longer say `/mcp` falls back to `ADMIN_SECRET`. `daemon.ping` covers Node `doctor --ping` and Worker test wakes. Background polling and sync do not send it.
+- A whitespace-only setup password change is rejected. The OAuth consent page does not echo a wake secret back into the retry form. Expired `mcp_oauth_spent` rows are pruned, and deleting a client deletes its spent rows.
+- The MCP client version is `0.9.2`. `cf-init` writes `workers_dev = true` and `preview_urls = false`.
+
 ## v0.9.1
 
 Secret-less channel pre-registration, bot usability on the Worker, security hardening, and Node runtime reliability.

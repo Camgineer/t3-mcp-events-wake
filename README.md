@@ -13,6 +13,8 @@ A read-only bridge that turns T3 Code MCP Events into a wake. When a T3 thread f
 | Control plane | Grok Bot (or any client) connected to T3 Code MCP | Drives work with `t3_thread_launch`, `t3_thread_send`, `t3_thread_wait`, and `t3_thread_read` |
 | Wake bridge (this repo) | Cloudflare Worker, or a Node process (systemd, launchd, Docker) | Reads MCP Events `2026-07-28` (`io.modelcontextprotocol/events`) and sends a wake |
 
+![Wake flow from a finished T3 Code thread through the Cloudflare Worker bridge to instant notifications](assets/wake-flow-preview.svg)
+
 The Worker prefers SEP-3415 `events/subscribe` and falls back to `events/poll`. Node uses `events/poll`. Grok Bot MCP has no native MCP Events, and this repo calls no private Grok Bot API. The daemon never writes to T3. Field names, dedup, and the security model are in [docs/protocol.md](docs/protocol.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 <a id="setup-quick-start"></a>

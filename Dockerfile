@@ -7,6 +7,7 @@ RUN npm ci --omit=dev
 
 COPY bin/ bin/
 COPY src/ src/
+COPY recipes/ recipes/
 
 RUN mkdir -p /app/data && chown node:node /app/data && chmod 0700 /app/data
 

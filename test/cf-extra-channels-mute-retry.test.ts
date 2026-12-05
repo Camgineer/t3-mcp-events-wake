@@ -573,6 +573,11 @@ test("changing the setup password invalidates old cookies and old passwords", as
     postJson(`${PUBLIC}/setup/api/password`, { currentSecret: ADMIN, newPassword: "short" }, headers),
   );
   assert.equal(short.status, 400);
+  const blank = await runtime.fetch(
+    postJson(`${PUBLIC}/setup/api/password`, { currentSecret: ADMIN, newPassword: "        " }, headers),
+  );
+  assert.equal(blank.status, 400);
+  assert.deepEqual(await blank.json(), { error: "password must be 8 to 256 characters" });
   const tooLong = await runtime.fetch(
     postJson(`${PUBLIC}/setup/api/password`, { currentSecret: ADMIN, newPassword: "x".repeat(257) }, headers),
   );

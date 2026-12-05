@@ -321,7 +321,7 @@ function clientOptions() {
 }
 
 export function createMcpClient(): Client {
-  return new Client({ name: "t3-mcp-events-wake", version: "0.1.0" }, clientOptions());
+  return new Client({ name: "t3-mcp-events-wake", version: "0.9.2" }, clientOptions());
 }
 
 function createProvider(config: Config, onRedirect: (url: URL) => void): FileOAuthClientProvider {

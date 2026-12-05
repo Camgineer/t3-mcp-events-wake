@@ -36,7 +36,7 @@ Idempotency-Key: settled:00000000-0000-4000-8000-000000000010:00000000-0000-4000
 | `snapshot-input:<threadId>:<runId>` | snapshot catch-up while the thread is waiting. `runId` may be empty |
 | `watch:<eventId>` | `pr.watch_wake` |
 | `reauth:<environmentId>` | `daemon.reauth_required` |
-| `ping:<epochMs>` | `daemon.ping` from `doctor --ping` only. `epochMs` is the daemon clock in milliseconds. Each invocation uses a new key |
+| `ping:<epochMs>` | `daemon.ping` from `npm start -- doctor --ping`, from `POST /admin/ping`, or from a `/setup`, channel, or bot test wake. Normal polling and sync do not send it. `epochMs` is the sender clock in milliseconds. Each invocation uses a new key |
 
 Store the key when you return 2xx. A second POST with the same key is a retry. Acknowledge it again and do not repeat the side effect.
 
@@ -147,7 +147,7 @@ Optional routing fields are added only when the registration stored them: `title
 
 ## daemon.ping
 
-Sent only by `npm start -- doctor --ping`, and only to the default webhook. `run` does not send it. The Cloudflare Worker does not send it. It is not an outbox row. The idempotency key is `ping:<epochMs>` with the daemon clock in milliseconds, so a later ping is a new key. The two HTTP tries inside that one POST reuse the key.
+A test wake. Node sends it from `npm start -- doctor --ping`, and only to the default webhook. `npm start -- run` does not send it. The Cloudflare Worker sends the same body from `POST /admin/ping` and from a test wake on `/setup`, an extra channel, or a bot connect. Normal background polling and sync do not send `daemon.ping`. It is not an outbox row. The idempotency key is `ping:<epochMs>` with the sender clock in milliseconds, so a later ping is a new key. The two HTTP tries inside that one POST reuse the key.
 
 ```json
 {

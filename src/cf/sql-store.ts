@@ -269,6 +269,13 @@ function numberValue(row: Row, key: string): number {
   return Number(value ?? 0);
 }
 
+function integerOrNull(row: Row, key: string): number | null {
+  const value = row[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "bigint") return Number(value);
+  return null;
+}
+
 function written(cursor: CfSqlCursor): number {
   if (typeof cursor.changes === "number") return cursor.changes;
   return cursor.rowsWritten ?? 0;
@@ -311,6 +318,7 @@ export class SqlStore implements McpOAuthStore {
     this.sql.exec("CREATE INDEX IF NOT EXISTS send_log_target_time ON send_log(target, sent_at)");
     this.ensureColumn("mcp_oauth_tokens", "family_id", "ALTER TABLE mcp_oauth_tokens ADD COLUMN family_id TEXT");
     this.ensureColumn("mcp_oauth_refreshes", "family_id", "ALTER TABLE mcp_oauth_refreshes ADD COLUMN family_id TEXT");
+    this.ensureColumn("mcp_oauth_spent", "expires_at", "ALTER TABLE mcp_oauth_spent ADD COLUMN expires_at INTEGER");
   }
 
   private ensureSchema(): void {
@@ -366,7 +374,8 @@ export class SqlStore implements McpOAuthStore {
         token_hash TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
         client_id TEXT NOT NULL,
-        family_id TEXT
+        family_id TEXT,
+        expires_at INTEGER
       )`,
     );
     this.sql.exec(
@@ -900,6 +909,26 @@ export class SqlStore implements McpOAuthStore {
   }
 
   upsertRegistration(registration: Registration): void {
+    this.writeRegistration(registration, "merge");
+  }
+
+  replaceRegistration(registration: Registration): void {
+    this.writeRegistration(registration, "replace");
+  }
+
+  private writeRegistration(registration: Registration, mode: "merge" | "replace"): void {
+    const routing = (column: string): string => {
+      switch (mode) {
+        case "replace":
+          return `excluded.${column}`;
+        case "merge":
+          return `COALESCE(excluded.${column}, registration.${column})`;
+        default: {
+          const unreachable: never = mode;
+          return unreachable;
+        }
+      }
+    };
     this.run(
       `INSERT INTO registration (
          environment_id, thread_id, run_key, project_id, title, link, registered_at,
@@ -909,13 +938,13 @@ export class SqlStore implements McpOAuthStore {
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(environment_id, thread_id, run_key) DO UPDATE SET
          project_id = excluded.project_id,
-         title = COALESCE(excluded.title, registration.title),
-         link = COALESCE(excluded.link, registration.link),
-         chat_id = COALESCE(excluded.chat_id, registration.chat_id),
-         conversation_id = COALESCE(excluded.conversation_id, registration.conversation_id),
-         session_id = COALESCE(excluded.session_id, registration.session_id),
-         reply_to = COALESCE(excluded.reply_to, registration.reply_to),
-         webhook_target = COALESCE(excluded.webhook_target, registration.webhook_target),
+         title = ${routing("title")},
+         link = ${routing("link")},
+         chat_id = ${routing("chat_id")},
+         conversation_id = ${routing("conversation_id")},
+         session_id = ${routing("session_id")},
+         reply_to = ${routing("reply_to")},
+         webhook_target = ${routing("webhook_target")},
          last_event_type = excluded.last_event_type,
          last_event_id = excluded.last_event_id,
          last_known_status = excluded.last_known_status,
@@ -1279,7 +1308,10 @@ export class SqlStore implements McpOAuthStore {
   }
 
   deleteMcpOAuthClient(clientId: string): boolean {
-    return this.run("DELETE FROM mcp_oauth_clients WHERE client_id = ?", clientId) === 1;
+    return this.transaction(() => {
+      this.run("DELETE FROM mcp_oauth_spent WHERE client_id = ?", clientId);
+      return this.run("DELETE FROM mcp_oauth_clients WHERE client_id = ?", clientId) === 1;
+    });
   }
 
   saveMcpOAuthCode(record: OAuthAuthCodeRecord): void {
@@ -1440,22 +1472,24 @@ export class SqlStore implements McpOAuthStore {
 
   noteMcpOAuthSpent(record: OAuthSpentRecord): void {
     this.run(
-      `INSERT INTO mcp_oauth_spent (token_hash, kind, client_id, family_id)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO mcp_oauth_spent (token_hash, kind, client_id, family_id, expires_at)
+       VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(token_hash) DO UPDATE SET
          kind = excluded.kind,
          client_id = excluded.client_id,
-         family_id = excluded.family_id`,
+         family_id = excluded.family_id,
+         expires_at = excluded.expires_at`,
       record.tokenHash,
       record.kind,
       record.clientId,
       record.familyId,
+      record.expiresAt ?? null,
     );
   }
 
   findMcpOAuthSpent(tokenHash: string): OAuthSpentRecord | undefined {
     const row = this.query(
-      "SELECT token_hash, kind, client_id, family_id FROM mcp_oauth_spent WHERE token_hash = ?",
+      "SELECT token_hash, kind, client_id, family_id, expires_at FROM mcp_oauth_spent WHERE token_hash = ?",
       tokenHash,
     )[0];
     if (!row) return undefined;
@@ -1466,6 +1500,7 @@ export class SqlStore implements McpOAuthStore {
       kind,
       clientId: text(row, "client_id") ?? "",
       familyId: text(row, "family_id"),
+      expiresAt: integerOrNull(row, "expires_at"),
     };
   }
 
@@ -1506,6 +1541,7 @@ export class SqlStore implements McpOAuthStore {
       this.run("DELETE FROM mcp_oauth_codes WHERE expires_at <= ?", nowMs);
       this.run("DELETE FROM mcp_oauth_tokens WHERE expires_at <= ?", nowMs);
       this.run("DELETE FROM mcp_oauth_refreshes WHERE expires_at <= ?", nowMs);
+      this.run("DELETE FROM mcp_oauth_spent WHERE expires_at IS NOT NULL AND expires_at <= ?", nowMs);
     });
   }
 
