@@ -197,7 +197,6 @@ const SCHEMA = [
     sent_at INTEGER NOT NULL,
     target TEXT NOT NULL DEFAULT 'default'
   )`,
-  `CREATE INDEX IF NOT EXISTS send_log_target_time ON send_log(target, sent_at)`,
   `CREATE TABLE IF NOT EXISTS send_fail_log (
     id INTEGER PRIMARY KEY,
     target TEXT NOT NULL,
@@ -308,6 +307,8 @@ export class SqlStore implements McpOAuthStore {
     this.ensureColumn("outbox", "webhook_target", "ALTER TABLE outbox ADD COLUMN webhook_target TEXT");
     this.ensureColumn("outbox", "next_attempt_at", "ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT");
     this.ensureColumn("send_log", "target", "ALTER TABLE send_log ADD COLUMN target TEXT NOT NULL DEFAULT 'default'");
+    // An index on a migrated column must be created after ensureColumn: a table from an older release has no such column yet.
+    this.sql.exec("CREATE INDEX IF NOT EXISTS send_log_target_time ON send_log(target, sent_at)");
     this.ensureColumn("mcp_oauth_tokens", "family_id", "ALTER TABLE mcp_oauth_tokens ADD COLUMN family_id TEXT");
     this.ensureColumn("mcp_oauth_refreshes", "family_id", "ALTER TABLE mcp_oauth_refreshes ADD COLUMN family_id TEXT");
   }
