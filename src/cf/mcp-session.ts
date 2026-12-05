@@ -271,7 +271,7 @@ export async function openSdkSession(
   provider: OAuthClientProvider,
   fetchImpl: FetchLike,
 ): Promise<BridgeSession> {
-  const client = new Client({ name: "t3-mcp-events-wake", version: "0.3.0" }, clientOptions());
+  const client = new Client({ name: "t3-mcp-events-wake", version: "0.9.2" }, clientOptions());
   const transport = transportFor(config, provider, fetchImpl);
   try {
     await client.connect(transport);

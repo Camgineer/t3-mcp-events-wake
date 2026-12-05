@@ -79,7 +79,7 @@ test("v0.9 setup UI is text-only and explains OAuth, deny tools, and channel rou
   assert.match(html, /proj-alpha/);
   assert.match(html, /\[bot-alpha\]/);
   assert.match(html, /state\.oauthClients/);
-  assert.match(html, /id: "oauth-clients"/);
+  assert.match(html, /id: "extra-channel-list"/);
   assert.match(html, /\/setup\/api\/oauth\/revoke/);
   assert.match(html, /clientId: clientId/);
   assert.match(html, /No OAuth clients connected yet\. Add the \/mcp URL in your bot and click Connect\./);

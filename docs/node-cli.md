@@ -83,7 +83,7 @@ Boolean flags accept `1`, `true`, and `yes`. Any other string is false. Comma li
 | `OUTBOX_MAX_ATTEMPTS` | Delivery attempts for one outbox row before it is marked failed. Default 5 |
 | `STARTUP_RECONNECT_MAX_ATTEMPTS` | Extra connects after a transient failure when stdin is not a terminal. Default 5. `0` disables them |
 | `REAUTH_ALERT_ENABLED` | POST one `daemon.reauth_required` wake on HTTP 401 or 403. Default false |
-| `RETENTION_DAYS` | Delete accepted outbox rows, and their inbox rows, older than this many days. Default 30. Pending, sending, and failed rows stay. `0` prunes accepted rows older than the current time |
+| `RETENTION_DAYS` | Delete accepted outbox rows, and their inbox rows, older than this many days. Default 30. Pending, sending, and failed rows stay. Node accepts `1` to `3650`. `0` is rejected here. Only the Cloudflare Worker accepts `0`, which prunes accepted rows older than the current time |
 
 Webhook URL precedence is `GROK_BOT_WEBHOOK_URL`, then `WEBHOOK_URL`, then the config file. Secret precedence is `GROK_BOT_WEBHOOK_SECRET`, then `GROK_BOT_WEBHOOK_SECRET_FILE`, then `WEBHOOK_SECRET`, then `WEBHOOK_SECRET_FILE`, then the config file's secret file, then the config file's secret string.
 

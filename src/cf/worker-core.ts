@@ -300,6 +300,13 @@ export class WakeBridgeRuntime {
   async fetch(request: Request, waitUntil?: (promise: Promise<unknown>) => void): Promise<Response> {
     const url = new URL(request.url);
     try {
+      if (url.pathname === "/healthz") {
+        if (request.method !== "GET") return json({ error: "not found" }, 404);
+        return json({ ok: true }, 200, {
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+      }
       if (request.method === "GET" && url.pathname === "/") {
         return new Response(null, { status: 302, headers: { location: "/setup" } });
       }
@@ -501,7 +508,7 @@ export class WakeBridgeRuntime {
       webhookTarget: overlay("webhookTarget"),
     };
     this.store.transaction(() => {
-      this.store.upsertRegistration(next);
+      this.store.replaceRegistration(next);
       this.store.clearRetiredThread(environmentId, threadId);
     });
     return json({ ok: true });

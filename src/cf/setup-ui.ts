@@ -357,53 +357,6 @@ details details > summary { font-weight: 600; }
     return line;
   }
 
-  function oauthClientsSection(state) {
-    var clients = state && Array.isArray(state.oauthClients) ? state.oauthClients : [];
-    var enabled = !!(state && state.mcpProxyEnabled);
-    if (!enabled && clients.length === 0) return null;
-    var block = el("div", { id: "oauth-clients" });
-    block.append(el("p", { className: "badge", text: t("oauthClientsTitle") }));
-    if (clients.length === 0) {
-      block.append(el("p", { className: "hint", text: t("oauthClientsEmpty") }));
-      return block;
-    }
-    clients.forEach(function (client) {
-      var clientId = client && typeof client.clientId === "string" ? client.clientId : "";
-      var clientName = client && typeof client.clientName === "string" && client.clientName ? client.clientName : clientId;
-      var tokenCount = client && typeof client.tokenCount === "number" ? client.tokenCount : 0;
-      var lastUsed = client && typeof client.lastUsedAt === "string" ? client.lastUsedAt : "";
-      var item = el("article", { className: "event" });
-      if (clientName) item.append(el("p", { text: clientName }));
-      item.append(el("p", { className: "hint", text: t("oauthTokenCount").replace("{count}", String(tokenCount)) }));
-      if (lastUsed) item.append(el("p", { className: "hint", text: t("oauthLastUsed") + " " + lastUsed }));
-      var revoke = el("button", { type: "button", className: "ghost", text: t("revokeClient") });
-      if (clientName) revoke.setAttribute("aria-label", t("revokeClient") + " " + clientName);
-      revoke.addEventListener("click", function () {
-        if (!clientId) {
-          say(t("revokeFail"));
-          return;
-        }
-        revoke.disabled = true;
-        api("/setup/api/oauth/revoke", { clientId: clientId }).then(function (result) {
-          revoke.disabled = false;
-          if (!result.ok) {
-            say(t("revokeFail"));
-            return;
-          }
-          var revoked = result.data && typeof result.data.revokedTokens === "number" ? result.data.revokedTokens : 0;
-          say(t("revokedClient").replace("{count}", String(revoked)));
-          return load();
-        }).catch(function () {
-          revoke.disabled = false;
-          say(t("reachFail"));
-        });
-      });
-      item.append(revoke);
-      block.append(item);
-    });
-    return block;
-  }
-
   function badge(kind, text) {
     return el("p", { className: "badge " + kind },
       el("span", { className: "dot", "aria-hidden": "true" }),
@@ -928,7 +881,7 @@ details details > summary { font-weight: 600; }
     form.addEventListener("submit", function (event) {
       event.preventDefault();
       error.hidden = true;
-      if (next.input.value.length < 8 || next.input.value.length > 256) {
+      if (next.input.value.length < 8 || next.input.value.length > 256 || next.input.value.trim().length === 0) {
         error.hidden = false;
         error.textContent = t("passwordShort");
         say(t("passwordTooShort"));

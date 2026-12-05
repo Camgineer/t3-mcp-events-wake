@@ -138,6 +138,8 @@ export function renderWranglerToml(input: WranglerTomlInput): string {
     'main = "src/cf/index.ts"',
     'compatibility_date = "2026-01-15"',
     'compatibility_flags = ["nodejs_compat"]',
+    "workers_dev = true",
+    "preview_urls = false",
     "",
     "[durable_objects]",
     "bindings = [",

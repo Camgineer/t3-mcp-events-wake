@@ -192,7 +192,6 @@ test("agent-facing markdown does not name env keys the code never reads", () => 
   walk(root, (path) => path.endsWith(".md"), files);
   const unknown: string[] = [];
   for (const file of files) {
-    if (relative(root, file).startsWith("audit/")) continue;
     const text = readFileSync(file, "utf8");
     const tokens = new Set<string>();
     for (const match of text.matchAll(/`([^`]+)`/g)) {
@@ -217,7 +216,6 @@ test("markdown links and anchors resolve", () => {
       .trim()
       .replace(/\s+/g, "-");
   for (const file of files) {
-    if (relative(root, file).startsWith("audit/")) continue;
     const text = readFileSync(file, "utf8");
     const ids = new Set<string>();
     for (const match of text.matchAll(/<a\s+id="([^"]+)"/g)) {

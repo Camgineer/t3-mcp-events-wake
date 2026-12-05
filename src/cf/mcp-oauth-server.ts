@@ -82,6 +82,7 @@ export type OAuthSpentRecord = {
   kind: "code" | "refresh";
   clientId: string;
   familyId: string | null;
+  expiresAt?: number | null;
 };
 
 export type RegistrationSlot = { allowed: true } | { allowed: false; retryAfterSec: number };
@@ -1280,7 +1281,7 @@ function wakeSection(copy: PageCopy, draft: ConsentWakeDraft): string {
 <p class="hint">${escapeHtml(copy.wakeHint)}</p>
 <div class="field"><label for="wake-kind">${escapeHtml(copy.wakeKindLabel)}</label><select id="wake-kind" name="wake_kind">${wakeKindOptions(copy, draft.kind)}</select></div>
 <div class="field"><label for="wake-url">${escapeHtml(copy.wakeUrlLabel)}</label><input id="wake-url" name="wake_url" type="url" inputmode="url" autocomplete="off" spellcheck="false" value="${escapeHtml(draft.url)}"></div>
-<div class="field"><label for="wake-secret">${escapeHtml(copy.wakeSecretLabel)}</label><input id="wake-secret" name="wake_secret" type="password" autocomplete="off" value="${escapeHtml(draft.secret)}"></div>
+<div class="field"><label for="wake-secret">${escapeHtml(copy.wakeSecretLabel)}</label><input id="wake-secret" name="wake_secret" type="password" autocomplete="off" value=""></div>
 <div class="field"><label for="wake-chat">${escapeHtml(copy.wakeChatLabel)}</label><input id="wake-chat" name="wake_chat" type="text" autocomplete="off" spellcheck="false" value="${escapeHtml(draft.chatId)}"></div>
 <label class="check"><input id="wake-test" name="wake_test" type="checkbox" value="1"${checked}> ${escapeHtml(copy.wakeTestLabel)}</label>
 </details>`;
@@ -1669,6 +1670,7 @@ async function handleAuthorizationCodeGrant(options: McpOAuthHandlerOptions, req
     kind: "code",
     clientId: record.clientId,
     familyId,
+    expiresAt: record.expiresAt,
   });
   return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs, familyId);
 }
@@ -1691,6 +1693,7 @@ async function handleRefreshGrant(options: McpOAuthHandlerOptions, request: Extr
     kind: "refresh",
     clientId: record.clientId,
     familyId,
+    expiresAt: record.expiresAt,
   });
   return issueTokenPair(options.store, client, record.scope, record.resource, options.nowMs, familyId);
 }

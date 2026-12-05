@@ -53,7 +53,7 @@ The cursor is saved after a page is applied. Restart continues from that cursor.
 
 A CI-fail phrase wins when the approval phrase is also present. CI and `watch_noted` do not change `lastKnownStatus` or `lastOutcome`. A registration that names one run still receives the watch. An unregistered thread is not posted. An event whose `data.type` is some other non-empty string is logged for a registered thread and is not posted. A missing `data.type` means the poll name.
 
-`daemon.ping` is the doctor test wake. `daemon.reauth_required` is the auth-failure wake. Neither is a thread notice.
+`daemon.ping` is a test wake. Node sends it from `npm start -- doctor --ping`. The Cloudflare Worker sends it from `POST /admin/ping` and from a test wake on `/setup`, an extra channel, or a bot connect. Normal background polling and sync do not send it. `daemon.reauth_required` is the auth-failure wake. Neither is a thread notice.
 
 ## Webhook JSON
 
@@ -88,7 +88,7 @@ Any HTTP status from 200 through 299 marks the outbox row `accepted`. Acceptance
 
 `daemon.reauth_required` uses the default webhook only. It is not an outbox row. The body is `schemaVersion` 1, `source` `daemon`, `eventType` `daemon.reauth_required`, `occurredAt`, `environmentId`, `httpStatus` 401 or 403, `hint`, and `untrusted` true. Its `Idempotency-Key` is `reauth:<environmentId>`. The Node `run` command sets `hint` to `run npm start -- auth` and adds no link. The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is HTTPS, and then `hint` is `Open reauthUrl in a browser to sign in again.` Without the link the Worker `hint` is `Sign in again from the setup page.` The alert goes to the default receiver in its configured kind.
 
-`daemon.ping` is sent only by `doctor --ping`. Its idempotency key is `ping:<epochMs>`.
+`daemon.ping` is a test wake, not part of background polling or sync. Node sends it from `npm start -- doctor --ping`. The Cloudflare Worker sends it from `POST /admin/ping` and from `/setup`, channel, and bot test wakes. Its idempotency key is `ping:<epochMs>`.
 
 The receiver contract for a Grok Bot routine is also in [recipes/generic-webhook.md](../recipes/generic-webhook.md).
 

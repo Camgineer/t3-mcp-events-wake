@@ -10,10 +10,8 @@
       "src/**",
       "scripts/**",
       "test/**",
-      "audit/probes/**",
       "bin/**",
       "!!**/node_modules",
-      "!!droid-wiki",
       "!!docs/config-reference.generated.md"
     ]
   },

@@ -659,8 +659,12 @@ test("consent wake validation keeps fields and never echoes a secret before the 
   assert.equal(invalid.headers.get("location"), null);
   const invalidHtml = await invalid.text();
   assert.match(invalidHtml, /Use an https URL with no username or password/);
+  assert.match(invalidHtml, /<details class="wake" open>/);
+  assert.match(invalidHtml, /<option value="bearer" selected>/);
   assert.match(invalidHtml, /value="http:\/\/bad\.example\/hook"/);
-  assert.match(invalidHtml, /name="wake_secret" type="password"[^>]*value="secret-bot-a"/);
+  assert.match(invalidHtml, /value="chat-a"/);
+  assert.match(invalidHtml, /name="wake_secret" type="password"[^>]*value=""/);
+  assert.equal(invalidHtml.includes("secret-bot-a"), false);
   assert.equal(invalidHtml.includes("mcp_code_"), false);
   assert.match(invalid.headers.get("set-cookie") ?? "", /t3_wake_session=/);
   assert.equal(runtime.store.getExtraChannels().length, 0);
@@ -787,7 +791,7 @@ test("setup page speaks in bots and keeps the legacy control snippets", () => {
   assert.match(html, /copyControl\("environment-id"/);
   assert.match(html, /copyControl\("bot-mcp-url"/);
   assert.match(html, /\/setup\/api\/bots\/delete/);
-  assert.match(html, /id: "oauth-clients"/);
+  assert.match(html, /id: "extra-channel-list"/);
   assert.match(html, /state\.oauthClients/);
   assert.match(html, /id: "extra-channel-form"/);
   assert.match(html, /text: t\("sendTest"\)/);
