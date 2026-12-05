@@ -1,4 +1,6 @@
-import { extraChannelView } from "./extra-channels.ts";
+import { randomHex } from "./auth-crypto.ts";
+import { isChannelConfigured } from "./channels.ts";
+import { extraChannelView, prepareExtraChannel, uniqueChannelName } from "./extra-channels.ts";
 import type { SetupApiHost } from "./setup-api.ts";
 import { json, readJson } from "./worker-util.ts";
 
@@ -32,6 +34,66 @@ export async function setupDeleteBot(host: SetupApiHost, request: Request): Prom
     return { revokedTokens, deletedChannels: channels.length - kept.length };
   });
   return json({ ok: true, revokedTokens: removed.revokedTokens, deletedChannels: removed.deletedChannels });
+}
+
+function adoptErrorStatus(error: string): number {
+  if (error === "client not found") return 404;
+  if (error === "client already owns a channel" || error === "channel owned by another client") return 409;
+  return 400;
+}
+
+// Snapshot of the effective default. A later change to that default does not update this channel.
+function adoptDefaultChannel(
+  host: SetupApiHost,
+  clientId: string,
+): { ok: true; name: string } | { ok: false; error: string } {
+  const client = host.store.getMcpOAuthClient(clientId);
+  if (!client) return { ok: false, error: "client not found" };
+  const existing = host.store.getExtraChannels();
+  if (existing.some((channel) => channel.ownerClientId === clientId)) {
+    return { ok: false, error: "client already owns a channel" };
+  }
+  const source = host.defaultChannel();
+  if (!isChannelConfigured(source)) return { ok: false, error: "default channel is not configured" };
+  const name = uniqueChannelName(client.clientName, existing);
+  const draft: Record<string, unknown> = {
+    name,
+    kind: source.kind,
+    fanOut: false,
+    url: source.url,
+    webhookUrl: source.url,
+    secret: source.secret,
+    webhookSecret: source.secret,
+  };
+  if (source.chatId && source.chatId.trim().length > 0) draft.chatId = source.chatId;
+  const prepared = prepareExtraChannel(draft, existing, randomHex(16), {
+    restrictOwner: true,
+    ownerClientId: clientId,
+  });
+  if (!prepared.ok) return prepared;
+  host.store.setExtraChannels(prepared.channels);
+  return { ok: true, name: prepared.channel.name };
+}
+
+export async function setupAdoptDefault(host: SetupApiHost, request: Request): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return json({ error: "invalid json" }, 400);
+  const clientId = body.clientId;
+  if (typeof clientId !== "string" || clientId.length === 0) return json({ error: "clientId is required" }, 400);
+  if (body.test !== undefined && typeof body.test !== "boolean") return json({ error: "test must be a boolean" }, 400);
+  const saved = host.store.transaction(() => adoptDefaultChannel(host, clientId));
+  if (!saved.ok) return json({ error: saved.error }, adoptErrorStatus(saved.error));
+  const payload: { ok: true; name: string; ping?: { outcome: "accepted" | "failed" | "unresolved"; status?: number } } = {
+    ok: true,
+    name: saved.name,
+  };
+  if (body.test !== false) {
+    const result = await host.deliverPing(saved.name);
+    const ping: { outcome: "accepted" | "failed" | "unresolved"; status?: number } = { outcome: result.outcome };
+    if (result.outcome === "failed" && result.status !== undefined) ping.status = result.status;
+    payload.ping = ping;
+  }
+  return json(payload);
 }
 
 export function botState(host: SetupApiHost): Array<{

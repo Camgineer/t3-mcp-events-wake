@@ -309,12 +309,19 @@ export class ProxyTools {
     return { name, configured: delivery !== undefined, host: delivery ? hostOf(delivery.url) : "" };
   }
 
+  private defaultChannelStatus(): { configured: boolean; host: string } {
+    const channel = this.delivery.defaultChannel();
+    return { configured: isChannelConfigured(channel), host: hostOf(channel.url) };
+  }
+
   private wakeInboxFromProxy(args: Record<string, unknown>, caller: McpProxyCaller): SyntheticToolOutcome {
     return inboxToolResult({
       args,
       caller,
       channels: this.store.getExtraChannels(),
       knownTargets: this.knownWakeTargets(),
+      defaultChannel: this.defaultChannelStatus(),
+      setupUrl: this.httpsSetupUrl(),
       list: (query) => this.store.listWakeInbox(query),
     });
   }
@@ -338,6 +345,7 @@ export class ProxyTools {
       describe: (name) => this.describeWakeTarget(name),
       summary: (target) => this.store.wakeInboxSummary(target),
       setupUrl: this.httpsSetupUrl(),
+      defaultChannel: this.defaultChannelStatus(),
     });
   }
 

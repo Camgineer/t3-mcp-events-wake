@@ -721,7 +721,38 @@ details details > summary { font-weight: 600; }
       card.append(el("p", { className: "hint", text: t("oauthTokenCount").replace("{count}", String(tokenCount)) }));
       if (lastUsed) card.append(el("p", { className: "hint", text: t("oauthLastUsed") + " " + lastUsed }));
       var owned = clientId && channelBuckets[clientId] ? channelBuckets[clientId] : [];
-      if (owned.length === 0) card.append(badge("warn", t("botNoWakeMethod")));
+      if (owned.length === 0) {
+        card.append(badge("warn", t("botNoWakeMethod")));
+        if (state.webhookConfigured) {
+          card.append(el("p", { className: "hint", text: t("adoptDefaultHint") }));
+          var adopt = el("button", { type: "button", className: "primary", text: t("adoptDefault") });
+          if (clientName) adopt.setAttribute("aria-label", t("adoptDefault") + " " + clientName);
+          adopt.addEventListener("click", function () {
+            if (!clientId) {
+              say(t("adoptDefaultFail"));
+              return;
+            }
+            adopt.disabled = true;
+            api("/setup/api/bots/adopt-default", { clientId: clientId }).then(function (result) {
+              adopt.disabled = false;
+              if (!result.ok) {
+                say(t("adoptDefaultFail"));
+                return load();
+              }
+              var ping = result.data && result.data.ping ? result.data.ping : {};
+              var outcome = typeof ping.outcome === "string" ? ping.outcome : "accepted";
+              say(outcome === "accepted" ? t("adoptDefaultOk") : t("testFailed"));
+              return load();
+            }).catch(function () {
+              adopt.disabled = false;
+              say(t("reachFail"));
+            });
+          });
+          card.append(adopt);
+        } else {
+          card.append(el("p", { className: "hint", text: t("adoptDefaultNeedStep2") }));
+        }
+      }
       owned.forEach(function (node) { card.append(node); });
       card.append(botActions(clientId, clientName));
       list.append(card);

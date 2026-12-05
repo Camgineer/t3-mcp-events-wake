@@ -6,6 +6,32 @@ import type { McpProxyCaller } from "./mcp-proxy.ts";
 
 export const WAKE_INBOX_CAP_PER_TARGET = 500;
 export const INBOX_INSTRUCTION = "Verify with t3_thread_read before acting";
+const ADOPT_BUTTON = "Use the default channel for this Bot";
+
+export type DefaultChannelStatus = { configured: boolean; host: string };
+
+export function noOwnedChannelGuidance(input: {
+  defaultChannel: DefaultChannelStatus;
+  setupUrl: string | undefined;
+}): { defaultChannel: DefaultChannelStatus; nextSteps: string[]; note: string } {
+  const configured = input.defaultChannel.configured === true;
+  const host = input.defaultChannel.host;
+  if (configured) {
+    const where = input.setupUrl ? `open ${input.setupUrl}` : "open the setup page";
+    const step = `For an inbox of this Bot's own, ${where}, go to Bots, and click "${ADOPT_BUTTON}". No copy and paste is needed.`;
+    return {
+      defaultChannel: { configured: true, host },
+      nextSteps: ["Wakes already reach the default channel.", step],
+      note: step,
+    };
+  }
+  const step = input.setupUrl ? `Open ${input.setupUrl} and finish Step 2.` : "Open the setup page and finish Step 2.";
+  return {
+    defaultChannel: { configured: false, host },
+    nextSteps: [step],
+    note: step,
+  };
+}
 
 export const WAKE_DELIVERY_STATUSES = ["queued", "muted", "accepted", "failed", "unresolved"] as const;
 export type WakeDeliveryStatus = (typeof WAKE_DELIVERY_STATUSES)[number];
@@ -110,11 +136,17 @@ function readLimit(value: unknown): { ok: true; limit: number } | { ok: false; e
   return { ok: true, limit: value };
 }
 
+function ownsNoChannel(caller: McpProxyCaller, targets: string[] | null): boolean {
+  return caller.kind === "oauth" && targets !== null && targets.length === 0;
+}
+
 export function inboxToolResult(input: {
   args: Record<string, unknown>;
   caller: McpProxyCaller;
   channels: readonly ExtraChannel[];
   knownTargets: readonly string[];
+  defaultChannel: DefaultChannelStatus;
+  setupUrl: string | undefined;
   list: (query: { targets: string[] | null; limit: number; includeAcked: boolean; threadId: string | null }) => WakeInboxRow[];
 }): { isError: boolean; payload: Record<string, unknown> } {
   const limit = readLimit(input.args.limit);
@@ -144,15 +176,19 @@ export function inboxToolResult(input: {
     includeAcked: input.args.includeAcked === true,
     threadId,
   });
-  return {
-    isError: false,
-    payload: {
-      ok: true,
-      untrusted: true,
-      instruction: INBOX_INSTRUCTION,
-      items: rows.map(publicInboxItem),
-    },
+  const payload: Record<string, unknown> = {
+    ok: true,
+    untrusted: true,
+    instruction: INBOX_INSTRUCTION,
+    items: rows.map(publicInboxItem),
   };
+  if (ownsNoChannel(input.caller, scope.targets)) {
+    payload.note = noOwnedChannelGuidance({
+      defaultChannel: input.defaultChannel,
+      setupUrl: input.setupUrl,
+    }).note;
+  }
+  return { isError: false, payload };
 }
 
 function publicInboxItem(row: WakeInboxRow): Record<string, unknown> {
@@ -213,6 +249,7 @@ export function statusToolResult(input: {
   describe: (name: string) => StatusChannel | undefined;
   summary: (target: string) => WakeInboxSummary;
   setupUrl: string | undefined;
+  defaultChannel: DefaultChannelStatus;
 }): { isError: boolean; payload: Record<string, unknown> } {
   const scope = inboxScope({
     caller: input.caller,
@@ -221,6 +258,22 @@ export function statusToolResult(input: {
     knownTargets: input.knownTargets,
   });
   if (!scope.ok) return { isError: true, payload: { ok: false, error: scope.error } };
+  if (ownsNoChannel(input.caller, scope.targets)) {
+    const guidance = noOwnedChannelGuidance({
+      defaultChannel: input.defaultChannel,
+      setupUrl: input.setupUrl,
+    });
+    return {
+      isError: false,
+      payload: {
+        ok: true,
+        bots: [],
+        ownsChannel: false,
+        defaultChannel: guidance.defaultChannel,
+        nextSteps: guidance.nextSteps,
+      },
+    };
+  }
   const names =
     scope.targets ??
     input.channels.map((channel) => channel.name);

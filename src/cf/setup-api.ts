@@ -4,7 +4,7 @@ import { isChannelConfigured, type ChannelConfig } from "./channels.ts";
 import type { CfConfig } from "./config.ts";
 import { extraChannelView } from "./extra-channels.ts";
 import type { PingResult } from "./delivery.ts";
-import { botState, oauthClientState, setupDeleteBot, setupOAuthRevoke } from "./setup-oauth-admin.ts";
+import { botState, oauthClientState, setupAdoptDefault, setupDeleteBot, setupOAuthRevoke } from "./setup-oauth-admin.ts";
 import { setupChannels, setupChannelsDelete, setupProxy, setupT3, setupWebhook } from "./setup-config.ts";
 import { renderSetupHtml } from "./setup-ui.ts";
 import type { RecentOutboxRow, SqlStore } from "./sql-store.ts";
@@ -55,6 +55,7 @@ const SETUP_ROUTES: readonly SetupRoute[] = [
   { method: "POST", path: "/setup/api/sync", handler: setupSync, requiresAuth: true, mutating: true },
   { method: "POST", path: "/setup/api/oauth/revoke", handler: setupOAuthRevoke, requiresAuth: true, mutating: true },
   { method: "POST", path: "/setup/api/bots/delete", handler: setupDeleteBot, requiresAuth: true, mutating: true },
+  { method: "POST", path: "/setup/api/bots/adopt-default", handler: setupAdoptDefault, requiresAuth: true, mutating: true },
 ];
 
 const SETUP_ROUTE_INDEX = new Map(SETUP_ROUTES.map((route) => [`${route.method} ${route.path}`, route]));
