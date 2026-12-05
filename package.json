@@ -18,12 +18,14 @@
   "scripts": {
     "start": "node --experimental-strip-types src/cli.ts",
     "test": "node --experimental-strip-types --test --test-reporter spec test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint ."
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^24.10.1",
     "typescript": "^5.9.3"
   }

@@ -33,6 +33,8 @@ import {
   StaleCursorError,
   TransientError,
   type EventsSession,
+  type ThreadListResult,
+  type ThreadReadResult,
 } from "./session.ts";
 import {
   emptyRegistration,
@@ -506,7 +508,7 @@ async function autoEnroll(
     return;
   }
   state.lastAutoEnrollAt = nowMs;
-  let listed;
+  let listed: ThreadListResult;
   try {
     listed = await session.listThreads({
       environmentId: input.config.environmentId,
@@ -580,7 +582,7 @@ async function compensate(
     if (input.signal?.aborted) return deferred;
     if (onlyUnsnapshotted && registration.snapshotted) continue;
     if (!allowsSnapshotRead(input.config.whitelist, registration)) continue;
-    let read;
+    let read: ThreadReadResult;
     try {
       read = await session.readThread({
         environmentId: registration.environmentId,
@@ -676,7 +678,7 @@ async function drain(input: LoopInput, cooled: WakeCooldown, guard: DeliveryGuar
         releaseClaimed(input.store, claimed.slice(index));
         return;
       }
-      let body;
+      let body: Wake["body"];
       try {
         body = JSON.parse(row.bodyJson) as Wake["body"];
       } catch {

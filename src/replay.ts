@@ -1,4 +1,4 @@
-import { postChannelWake } from "./channels.ts";
+import { postChannelWake, type DeliveryResult } from "./channels.ts";
 import type { Clock } from "./clock.ts";
 import { iso } from "./clock.ts";
 import { defaultChannelConfig, resolveWebhookDelivery, type Config } from "./config.ts";
@@ -62,7 +62,7 @@ export async function replayFailed(input: {
     }
     const defaultTarget = row.webhookTarget === null || row.webhookTarget.trim() === "";
     const channel = defaultTarget ? defaultChannelConfig(input.config, delivery) : undefined;
-    let result;
+    let result: DeliveryResult;
     try {
       result = channel
         ? await postChannelWake({
