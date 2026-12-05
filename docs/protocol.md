@@ -23,7 +23,7 @@ Grok Bot MCP does not expose native MCP Events. A wake is a POST to the receiver
 
 On the Worker, `INGRESS_MODE=auto` subscribes when the server advertises webhook delivery and uses Standard Webhooks for the push. The handshake includes the Standard Webhooks challenge. When the server advertises poll only, the Worker uses `events/poll` plus a Durable Object alarm. `INGRESS_MODE=poll` does not subscribe.
 
-v0.8.0 renews that lease on the cron `*/25 * * * *`. The cron is a second timer beside the subscription itself, so a missed refresh still re-subscribes. `events/poll` remains the fallback.
+The Worker renews that lease on the cron `*/25 * * * *`. The cron is a second timer beside the subscription itself, so a missed refresh still re-subscribes. `events/poll` remains the fallback.
 
 The Node process never registers a T3 Events webhook pointed at the wake URL.
 
@@ -57,7 +57,7 @@ A CI-fail phrase wins when the approval phrase is also present. CI and `watch_no
 
 ## Webhook JSON
 
-The POST body is JSON. `Authorization: Bearer` carries the resolved secret and is never logged. When the dedup key is non-empty, the request also sets `Idempotency-Key` to that key. ntfy, Discord, Slack, and Feishu/Lark do not send a bearer secret. Telegram uses the bot token and `WEBHOOK_CHAT_ID`. v0.8.0 fan-out posts that same wake to each selected channel.
+The POST body is JSON. `Authorization: Bearer` carries the resolved secret and is never logged. When the dedup key is non-empty, the request also sets `Idempotency-Key` to that key. ntfy, Discord, Slack, and Feishu/Lark do not send a bearer secret. Telegram uses the bot token and `WEBHOOK_CHAT_ID`. Fan-out posts that same wake to each selected channel.
 
 ```json
 {
@@ -86,7 +86,7 @@ The POST body is JSON. `Authorization: Bearer` carries the resolved secret and i
 
 Any HTTP status from 200 through 299 marks the outbox row `accepted`. Acceptance means the receiver stored the wake. It does not mean the receiver finished later work.
 
-`daemon.reauth_required` uses the default webhook only. It is not an outbox row. The body is `schemaVersion` 1, `source` `daemon`, `eventType` `daemon.reauth_required`, `occurredAt`, `environmentId`, `httpStatus` 401 or 403, `hint` `run npm start -- auth`, and `untrusted` true. Its `Idempotency-Key` is `reauth:<environmentId>`. The Node `run` command stops there. The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is HTTPS and `ADMIN_SECRET` is set.
+`daemon.reauth_required` uses the default webhook only. It is not an outbox row. The body is `schemaVersion` 1, `source` `daemon`, `eventType` `daemon.reauth_required`, `occurredAt`, `environmentId`, `httpStatus` 401 or 403, `hint`, and `untrusted` true. Its `Idempotency-Key` is `reauth:<environmentId>`. The Node `run` command sets `hint` to `run npm start -- auth` and adds no link. The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is HTTPS, and then `hint` is `Open reauthUrl in a browser to sign in again.` Without the link the Worker `hint` is `Sign in again from the setup page.` The alert goes to the default receiver in its configured kind.
 
 `daemon.ping` is sent only by `doctor --ping`. Its idempotency key is `ping:<epochMs>`.
 
@@ -143,8 +143,10 @@ The Bearer secret is sent only as `Authorization: Bearer` and is never logged. L
 
 OAuth tokens live at `OAUTH_TOKEN_PATH` with mode 0600. `.env`, `wrangler.local.toml`, `.env.cf-local`, webhook secrets, and SQLite files are gitignored. Report vulnerabilities in private. See [SECURITY.md](../SECURITY.md).
 
-`/setup` hashes the password with Web Crypto PBKDF2-SHA256 (100,000 iterations) and locks that hash atomically in Durable Object SQLite. A repeat create returns `409`. The session cookie is `HttpOnly; Secure; SameSite=Strict` and lasts 12 hours. The page does not keep the plaintext password. v0.8.0 locks sign-in after repeated failed passwords. **Change password** replaces the hash. Mute stops delivery without deleting the T3 connection. `ADMIN_SECRET` is an optional escape hatch for a forgotten password, `/admin/*`, or `cf-init`. Normal onboarding does not set it.
+`/setup` hashes the password with Web Crypto PBKDF2-SHA256 (100,000 iterations) and locks that hash atomically in Durable Object SQLite. A repeat create returns `409`. The session cookie is `HttpOnly; Secure; SameSite=Strict` and lasts 12 hours. The page does not keep the plaintext password. Sign-in locks after repeated failed passwords. A successful `ADMIN_SECRET` sign-in bypasses that lock. The cookie is signed with a key derived from the stored setup session key (or from `ADMIN_SECRET` when there is no stored password) for the purpose `setup_session`, and it carries a session epoch. Logout and **Change password** bump the epoch, so older cookies stop working. **Change password** also revokes every MCP OAuth grant and rotates the static proxy bearer when one exists. Mute stops delivery without deleting the T3 connection. `ADMIN_SECRET` is an optional escape hatch for a forgotten password, `/admin/*`, or `cf-init`. It is not accepted as an `/mcp` proxy bearer. Normal onboarding does not set it. An optional `SETUP_CLAIM_CODE` must be typed with the first password, so a stranger who finds a fresh Worker URL cannot claim it.
+
+MCP OAuth access tokens are bound to the resource they were issued for: a token issued for `/mcp` does not work on `/mcp/<name>`, and the reverse. Changing an extra channel's kind or URL without sending a new secret clears the old secret, so a stored Bearer is never replayed to a new host. Outbound webhooks do not follow redirects, and a 3xx response counts as a failed delivery.
 
 The optional `/mcp` proxy returns `404` until it is enabled. A dedicated `MCP_PROXY_SECRET` and `MCP_PROXY_DENY_TOOLS` are how write and merge tools stay off that path. The proxy is not a second set of credentials for the wake receiver.
 
-The Node single-instance lock is mode 0600. A second live `run` exits 1. Exit 2 (HTTP 401 or 403) is excluded from systemd restart so a dead token does not loop. The `daemon.reauth_required` alert, when enabled, fires at most once per 24 hours per accepted POST.
+The Node single-instance lock is mode 0600. A second live `run` exits 1. Exit 2 (HTTP 401 or 403) is excluded from systemd restart so a dead token does not loop. Under launchd the generated and example plists set `T3_WAKE_SUPERVISED=launchd`, which makes that exit status 0 so `KeepAlive` does not loop. The `daemon.reauth_required` alert, when enabled, fires at most once per 24 hours per accepted POST.

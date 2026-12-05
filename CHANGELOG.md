@@ -1,0 +1,50 @@
+# Changelog
+
+Behavior notes per release. Setup and reference docs describe only the current behavior: [README.md](README.md), [deploy/cloudflare.md](deploy/cloudflare.md), and [docs/node-cli.md](docs/node-cli.md).
+
+## v0.9.1
+
+Secret-less channel pre-registration, bot usability on the Worker, security hardening, and Node runtime reliability.
+
+### Bot usability (Cloudflare Worker)
+
+- Secret-less pre-registration. A bot calls `t3_wake_register_channel` without `webhookSecret`. The result has `needsSecret: true` and `setupUrl`. The person pastes only the secret into the **Needs secret / 待补密钥** card on `/setup` and clicks **Save & Test / 保存并测试**. A pending channel is skipped by fan-out and by project or title routing until the secret is saved. A later call without `webhookSecret` keeps a saved secret.
+- The OAuth consent page has an optional section, **Where should this bot's wakes go?** Approving creates a wake channel owned by that OAuth client, named from the client's name. Threads that client launches over `/mcp` route to it automatically, with no `t3_wake_bind_thread` call. `/mcp/<name>` stays for scripts that use the static bearer. Grok Bot's Secret sandbox still stops a bot from passing its Routine's Bearer into a tool argument, so the person types the secret in the browser.
+- New synthetic MCP tools `t3_wake_inbox`, `t3_wake_ack`, and `t3_wake_status`. An OAuth caller sees only the channels it owns. Inbox items are untrusted, so verify with `t3_thread_read`. Thread wakes through an extra channel carry `launchedBy` and any `chatId`, `conversationId`, `sessionId`, and `replyTo`.
+- `/setup` has a **Bots** view with copy controls for the Environment ID and the bot MCP URL. **Revoke access** revokes tokens only and the client stays listed. **Delete bot** (`POST /setup/api/bots/delete`) removes the client and the channels it owns.
+- The send budget is counted per target. Failed attempts have a separate per-target hourly failure budget. A target that has used up either budget leaves its own rows pending and does not block other targets.
+- `t3_thread_read` is no longer treated as an auto-register tool, so reads pass through without creating registrations.
+
+### Security hardening (Cloudflare Worker)
+
+- Optional `SETUP_CLAIM_CODE` must accompany the first setup password.
+- Password change revokes every MCP OAuth grant, rotates the static proxy bearer when one exists, and bumps the session epoch. Logout bumps the epoch too, so a copied cookie stops working.
+- The setup session cookie is signed with a key derived for the purpose `setup_session` and carries the epoch. Reauth links use their own purpose key.
+- `ADMIN_SECRET` is not accepted as an `/mcp` proxy bearer, and the static proxy secret no longer falls back to it. A correct `ADMIN_SECRET` bypasses the login lock. Failed `/admin/*` bearers share the setup lockout.
+- OAuth access tokens last 1 hour and are bound to the resource they were issued for. A spent refresh token revokes its token family. Dynamic client registration is rate limited, and a client with a live token is not evicted.
+- A channel update that changes its kind or URL without a new secret drops the saved secret. OAuth proxy callers can change only channels they own.
+
+### Node runtime reliability
+
+- Webhooks do not follow redirects, and in-flight wakes are aborted on shutdown.
+- Polling continues through session loss, drain stalls, and duplicate wakes.
+- Numeric settings from the environment and the config file are range-checked.
+- The single-instance lock is stolen only when stale. An unreadable OAuth token file is refused, not wiped. The registry and SQLite files are written with mode 0600.
+- The generated launchd plist and the example plist set `T3_WAKE_SUPERVISED=launchd`, so a re-authorization stop exits 0 and does not loop. systemd keeps `RestartPreventExitStatus=2`.
+- The reauth alert goes through the configured receiver kind.
+- MCP URL secrets are redacted in logs, and `cf-init` pins the Wrangler version it runs.
+
+## v0.9.0
+
+- `/mcp` is an MCP OAuth 2.1 server (RFC 9728, RFC 8414, dynamic client registration, PKCE `S256`). Grok Bot and other OAuth clients add `https://<worker>.<subdomain>.workers.dev/mcp` and click **Connect**, with no hand-written `Authorization` header. Each client token can be revoked on its own. Scripts and CLIs keep the static bearer.
+- Extra channels can route by `projectIds` or `titlePrefixes`, so several bots share one Worker with the proxy left off.
+- Step 3 names the deny-list tools in plain language. The Companion template stays read-only.
+
+## v0.8.0
+
+- Setup-password login lockout.
+- The `*/25` cron renews the subscription lease as a second timer beside the subscription itself.
+- Multi-channel fan-out, with up to 16 extra channels.
+- `/setup` controls to mute, change the password, retry a failed delivery, and sync now.
+- Bot self-registration on the shared `/mcp` proxy.
+- The Node CLI supports the same six receiver kinds as `/setup`.

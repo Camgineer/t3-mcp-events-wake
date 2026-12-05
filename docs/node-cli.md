@@ -14,7 +14,7 @@ Node.js 22.6 or newer. `npm install` is enough.
 
 ## Receiver kind
 
-v0.8.0 teaches the Node CLI the same six channels as `/setup`.
+The Node CLI supports the same six channels as `/setup`.
 
 | `WEBHOOK_KIND` | What the process needs |
 | --- | --- |
@@ -106,7 +106,7 @@ After connect, the client calls `events/list` and requires `thread.run_settled` 
 
 HTTP 401 or 403 exits with status 2. The process does not retry those statuses. It stores `auth_status=reauth_required`, `auth_error_status`, and `auth_error_at` in the SQLite `meta` table. `npm start -- status` prints that state and the hint `run npm start -- auth`. The same hint is written to stderr. No token is printed. A successful `auth`, or a successful `run` connect that finishes `events/list`, sets `auth_status` to `ok` and clears the error fields. When stdin is a terminal, the initial `auth` or `run` connect prints an authorization URL and waits up to `OAUTH_TIMEOUT_MS`. If that wait ends without a callback, the process exits with status 1. After the poll loop has started, 401 or 403 stops the process with status 2 and does not open a browser.
 
-When `REAUTH_ALERT_ENABLED` is true, `run` POSTs one `daemon.reauth_required` body to the default webhook before exiting 2. An accepted POST suppresses the next alert for 24 hours. A failed POST does not. The `auth` command does not send this alert. The Node body has no `reauthUrl`. The shape is in [protocol.md](protocol.md).
+When `REAUTH_ALERT_ENABLED` is true, `run` POSTs one `daemon.reauth_required` body to the default receiver, in its configured `WEBHOOK_KIND`, before exiting 2 (or 0 under launchd supervision). An accepted POST suppresses the next alert for 24 hours. A failed POST does not. The `auth` command does not send this alert. The Node body has no `reauthUrl`. The shape is in [protocol.md](protocol.md).
 
 ## init
 
@@ -190,9 +190,9 @@ npm start -- service uninstall --apply --dir /tmp/example-units
 
 `uninstall` deletes the unit when it exists (`removed <path>`, or `absent <path>`). `--apply` on Linux runs `systemctl --user disable --now` before the delete and `systemctl --user daemon-reload` after it. On macOS, `--apply` runs `launchctl bootout`. Without `--apply`, the file is still deleted and the commands are only printed.
 
-The Linux file is `t3-mcp-events-wake.service`. The default directory is `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user` when `XDG_CONFIG_HOME` is unset. `HOME` or `XDG_CONFIG_HOME` is required. The unit sets `Restart=on-failure` and `RestartPreventExitStatus=2`. `--apply` runs `systemctl --user daemon-reload` and `systemctl --user enable --now t3-mcp-events-wake.service`. This user unit is separate from the system example in [`examples/systemd/t3-mcp-events-wake.service`](../examples/systemd/t3-mcp-events-wake.service).
+The Linux file is `t3-mcp-events-wake.service`. The default directory is `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user` when `XDG_CONFIG_HOME` is unset. `HOME` or `XDG_CONFIG_HOME` is required. The unit sets `Restart=on-failure`, `RestartSec=5`, `StartLimitIntervalSec=0`, and `RestartPreventExitStatus=2`. `--apply` runs `systemctl --user daemon-reload` and `systemctl --user enable --now t3-mcp-events-wake.service`. This user unit is separate from the system example in [`examples/systemd/t3-mcp-events-wake.service`](../examples/systemd/t3-mcp-events-wake.service).
 
-The macOS file is `com.t3-mcp-events-wake.plist` (`Label` `com.t3-mcp-events-wake`) in `~/Library/LaunchAgents`. `HOME` is required to locate that directory. `KeepAlive` and `RunAtLoad` are false. `--apply` runs `launchctl bootstrap gui/<uid> <path>`. The generated label differs from the example plist [`examples/launchd/com.example.t3-mcp-events-wake.plist`](../examples/launchd/com.example.t3-mcp-events-wake.plist).
+The macOS file is `com.t3-mcp-events-wake.plist` (`Label` `com.t3-mcp-events-wake`) in `~/Library/LaunchAgents`. `HOME` is required to locate that directory. `RunAtLoad` is true. `KeepAlive` is `SuccessfulExit` false with `ThrottleInterval` 10, so launchd restarts the process only after a non-zero exit. The plist sets `T3_WAKE_SUPERVISED=launchd`, which makes a re-authorization stop exit 0 instead of 2, so launchd does not loop on a dead token. `--apply` runs `launchctl bootstrap gui/<uid> <path>`. The generated label differs from the example plist [`examples/launchd/com.example.t3-mcp-events-wake.plist`](../examples/launchd/com.example.t3-mcp-events-wake.plist).
 
 The Linux `ExecStart` is the Node binary plus `bin/t3-mcp-events-wake.js run`, with `EnvironmentFile` set to the env file. The macOS program arguments are Node, `--env-file=<env file>`, `--experimental-strip-types`, `src/cli.ts`, and `run`.
 
@@ -284,7 +284,7 @@ Accepted outbox rows, and the inbox rows that share their dedup key, are deleted
 
 ## launchd
 
-[`examples/launchd/com.example.t3-mcp-events-wake.plist`](../examples/launchd/com.example.t3-mcp-events-wake.plist) is the macOS agent. `KeepAlive` is false for the same exit 2 reason. `RunAtLoad` is false so the operator starts it after `auth`. Prefer the systemd unit when the daemon can run on the T3 Linux host. `npm start -- service install --apply` writes `~/Library/LaunchAgents/com.t3-mcp-events-wake.plist`.
+[`examples/launchd/com.example.t3-mcp-events-wake.plist`](../examples/launchd/com.example.t3-mcp-events-wake.plist) is the macOS agent. `KeepAlive` restarts only after a non-zero exit, and `T3_WAKE_SUPERVISED=launchd` turns the re-authorization exit into 0 so launchd does not loop on it. `RunAtLoad` is true, so run `auth` before you load the agent. Prefer the systemd unit when the daemon can run on the T3 Linux host. `npm start -- service install --apply` writes `~/Library/LaunchAgents/com.t3-mcp-events-wake.plist`.
 
 ## Docker Compose
 

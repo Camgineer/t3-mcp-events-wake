@@ -164,7 +164,7 @@ There is no `title`, `link`, thread id, or `httpStatus`. A 2xx check is `webhook
 
 ## daemon.reauth_required
 
-Sent only when `REAUTH_ALERT_ENABLED` is true, and only to the default webhook. The Node `run` command sends it, then exits 2. The Cloudflare Workers runtime sends it from a sync tick and keeps serving. `doctor` does not send it. One accepted alert is stored for 24 hours. A failed POST does not start that window. There is no `title`, `link`, or thread id.
+Sent only when `REAUTH_ALERT_ENABLED` is true, and only to the default receiver, using its configured kind (Bearer JSON, or the human-readable text for ntfy, Discord, Slack, Feishu, and Telegram). The Node `run` command sends it, then exits 2. The Cloudflare Workers runtime sends it from a sync tick and keeps serving. `doctor` does not send it. One accepted alert is stored for 24 hours. A failed POST does not start that window. There is no `title`, `link`, or thread id.
 
 ```json
 {
@@ -179,9 +179,11 @@ Sent only when `REAUTH_ALERT_ENABLED` is true, and only to the default webhook. 
 }
 ```
 
-`httpStatus` is 401 or 403. `hint` is `run npm start -- auth` on both runtimes. The receiver should page a person. It cannot refresh OAuth tokens by itself.
+`httpStatus` is 401 or 403. The receiver should page a person. It cannot refresh OAuth tokens by itself.
 
-The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is `https://` and `ADMIN_SECRET` is set. The Node runtime never adds it. The field is omitted when those settings are absent.
+The Node runtime sends `hint` `run npm start -- auth` and never adds `reauthUrl`. The person runs that command on the daemon host.
+
+The Cloudflare Worker adds `reauthUrl` when `PUBLIC_BASE_URL` is `https://`. Its `hint` is then `Open reauthUrl in a browser to sign in again.` Without `reauthUrl`, the Worker `hint` is `Sign in again from the setup page.` The person opens `reauthUrl`, or signs in on `/setup`. Do not tell a Worker operator to run `npm start -- auth`.
 
 ```json
 {
@@ -191,13 +193,13 @@ The Workers runtime adds `reauthUrl` when `PUBLIC_BASE_URL` is `https://` and `A
   "occurredAt": "2026-01-01T00:00:00.000Z",
   "environmentId": "00000000-0000-4000-8000-000000000000",
   "httpStatus": 401,
-  "hint": "run npm start -- auth",
+  "hint": "Open reauthUrl in a browser to sign in again.",
   "untrusted": true,
   "reauthUrl": "https://wake.example.invalid/oauth/start?token=<payload>.<signature>"
 }
 ```
 
-`reauthUrl` is `GET /oauth/start` on the Worker. The query token lasts 15 minutes. `<payload>` is base64url JSON `{"purpose":"reauth","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload, keyed with the UTF-8 bytes of `ADMIN_SECRET`. `ADMIN_SECRET` does not appear in the URL. Opening the link starts the same OAuth flow as `Authorization: Bearer <ADMIN_SECRET>` on `/oauth/start`. A person still has to approve access. Details are in [deploy/cloudflare.md](../deploy/cloudflare.md).
+`reauthUrl` is `GET /oauth/start` on the Worker. The query token lasts 15 minutes. `<payload>` is base64url JSON `{"purpose":"reauth","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload, keyed with a key derived from a Worker-side secret for the purpose `reauth`. No secret appears in the URL. Opening the link starts the same OAuth flow as a signed-in `/oauth/start`. A person still has to approve access. Details are in [deploy/cloudflare.md](../deploy/cloudflare.md).
 
 ## Minimal receiver
 

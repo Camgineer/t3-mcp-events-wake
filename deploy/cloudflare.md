@@ -13,14 +13,16 @@ Click **Deploy to Cloudflare**. Leave every env var and every secret on that for
 The button imports this repository. It does not run `cf-init`. Leave the placeholder `[vars]` in [`wrangler.toml`](../wrangler.toml) as they are. That file sets `workers_dev = true` and `preview_urls = false`, so the workers.dev hostname stays on, version preview URLs stay off, and `wrangler deploy` does not warn or fail on a PR preview migration. [`deploy/node.env.example`](node.env.example) stays under `deploy/` and is not copied to the repository root, so Deploy to Cloudflare has zero required prompts. `/setup` stores overrides in the Durable Object, and auto-discovery fills `PUBLIC_BASE_URL`, `ENVIRONMENT_ID`, and the machine label. With **Watch all threads** left on, the discovered environment is enrolled without writing `AUTO_ENROLL_ENVIRONMENT_IDS`.
 
 1. **Deploy.** On the Cloudflare form, change nothing. Do not set `ADMIN_SECRET` or any other secret.
-2. **Open `/setup` and create a password.** The first visit posts `POST /setup/api/bootstrap`. The page then shows the three-step card. A later visit posts `POST /setup/api/login` with that same password. Five consecutive failures lock that route before PBKDF2: the wait starts at 60 seconds and doubles up to 900 seconds, and the response is HTTP `429` with `Retry-After` and `Cache-Control: no-store`. The session lasts 12 hours. The page follows the browser language and offers a **中文 / EN** toggle.
+2. **Open `/setup` and create a password.** The first visit posts `POST /setup/api/bootstrap`. The page then shows the three-step card. When the optional `SETUP_CLAIM_CODE` variable is set, that first create also needs the claim code, and a wrong code is `401`. A later visit posts `POST /setup/api/login` with the same password. Five consecutive failures lock that route before PBKDF2: the wait starts at 60 seconds and doubles up to 900 seconds, and the response is HTTP `429` with `Retry-After` and `Cache-Control: no-store`. The session lasts 12 hours. The page follows the browser language and offers a **中文 / EN** toggle.
 3. **Step 1. Connect T3 Code.** Paste the T3 MCP URL (`https`, no username or password). A path of `/` is rewritten to `/mcp`. **Watch all threads** starts checked. Click **Save & Connect T3** and approve the T3 consent screen. The tab returns to `/setup?oauth=ok`.
-4. **Step 2. Connect notification channel.** Pick one of six presets: `ntfy`, `discord`, `slack`, `feishu`, `telegram`, or `bearer`. Click **Save & Send Test Wake**. The card reports whether the test wake was accepted. Named extra channels, up to 16, are saved on the same page with `POST /setup/api/channels`. Each extra channel may set `projectIds` (exact match, for example `proj-alpha`) and `titlePrefixes` (case-insensitive prefix, for example `[bot-alpha]`) so a wake can route there without binding every thread. Fan-out posts a default-channel wake to each configured extra channel saved with `fanOut: true`. A name saved there is also the `/mcp/<name>` route, with no edit to `WEBHOOK_TARGETS`. `POST /setup/api/channels/delete` removes one extra channel. ntfy, Discord, Slack, Feishu, and Telegram receive a best-effort human-readable title built from the thread title. Bearer still receives the wake JSON. On v0.9.1 a bot may pre-register a Bearer or Telegram channel without the secret. That card shows **Needs secret / 待补密钥** until **Save & Test / 保存并测试** stores the one secret field. A pending card is not used for fan-out or for project and title routing.
-5. **Step 3. Optional `/mcp` proxy.** The card is collapsed until you open it, or until the proxy is already enabled. Turn on **Enable /mcp proxy**. On v0.9.0 the proxy is an MCP OAuth 2.1 server: add `https://<worker>.<subdomain>.workers.dev/mcp` and approve in the browser with the setup password. No `Authorization` header. **Connected OAuth clients** lists those clients. Revoking one posts `POST /setup/api/oauth/revoke` and does not rotate the static bearer. The card still shows a static bearer for scripts and CLIs. **Rotate** replaces only that static bearer. Recommend denying `pull_request_merge` and `t3_project_delete`. Leave `pull_request_create` off the deny list when bots should open pull requests. Other names can be typed. Click **Save proxy**.
-6. **Recent events.** The same page lists the last 10 wakes and each delivery status. **Retry** on a failed row calls `POST /setup/api/events/retry`, which re-queues that outbox row and drains it.
-7. **Controls.** **Pause** and **Resume** call `POST /setup/api/prefs` with `{ "muted": boolean }`. **Change password** calls `POST /setup/api/password` and invalidates older setup sessions. **Sync Now** calls `POST /setup/api/sync`.
+4. **Step 2. Connect notification channel.** Pick one of six presets: `ntfy`, `discord`, `slack`, `feishu`, `telegram`, or `bearer`. Click **Save & Send Test Wake**. The card reports whether the test wake was accepted. Named extra channels, up to 16, are saved on the same page with `POST /setup/api/channels`. Each extra channel may set `projectIds` (exact match, for example `proj-alpha`) and `titlePrefixes` (case-insensitive prefix, for example `[bot-alpha]`) so a wake can route there without binding every thread. Fan-out posts a default-channel wake to each configured extra channel saved with `fanOut: true`. A name saved there is also the `/mcp/<name>` route, with no edit to `WEBHOOK_TARGETS`. `POST /setup/api/channels/delete` removes one extra channel. ntfy, Discord, Slack, Feishu, and Telegram receive a best-effort human-readable title built from the thread title. Bearer still receives the wake JSON. A bot may also pre-register a Bearer or Telegram channel without the secret. That card shows **Needs secret / 待补密钥** until **Save & Test / 保存并测试** stores the one secret field. A pending card is not used for fan-out or for project and title routing.
+5. **Step 3. Optional `/mcp` proxy.** The card is collapsed until you open it, or until the proxy is already enabled. Turn on **Enable /mcp proxy**. The proxy is an MCP OAuth 2.1 server: add `https://<worker>.<subdomain>.workers.dev/mcp` in the bot and click **Connect**. The browser opens the Worker's consent page. No `Authorization` header is involved. The card also shows a static bearer, once, for scripts and CLIs. **Rotate** replaces only that static bearer. Recommend denying `pull_request_merge` and `t3_project_delete`. Leave `pull_request_create` off the deny list when bots should open pull requests. Other names can be typed. Click **Save proxy**.
+6. **Consent-page wake setup.** The consent page has an optional section, **Where should this bot's wakes go?** The person picks a kind (`bearer`, `ntfy`, `discord`, `slack`, `feishu`, or `telegram`), pastes the URL and, when the kind needs one, the secret or chat id, and may tick **Send a test wake**. Blank means access only. Approving saves a channel owned by that OAuth client (`ownerClientId`), named from the client's `client_name`, with `fanOut` off. The secret stays on the Worker and is not returned to the bot. Threads that client launches over `/mcp` route to that channel automatically, with no `t3_wake_bind_thread` call. This is the path to use for Grok Bot, whose Secret sandbox stops a bot from passing its Routine's Bearer into an MCP tool argument. `/mcp/<name>` stays for scripts that use the static bearer.
+7. **Bots view.** `/setup` lists each connected OAuth client as a bot with its wake method, last wake, pending count, and **Send test**. It has copy controls for the **Environment ID** and the **Bot MCP URL**. **Revoke access** (`POST /setup/api/oauth/revoke`) revokes that client's access and refresh tokens only. The client stays listed and its channel is kept, so the bot can connect again. **Delete bot** (`POST /setup/api/bots/delete`) revokes the tokens, removes the client, and removes every channel it owns. Neither action rotates the static bearer.
+8. **Recent events.** The same page lists the last 10 wakes and each delivery status. **Retry** on a failed row calls `POST /setup/api/events/retry`, which re-queues that outbox row and drains it.
+9. **Controls.** **Pause** and **Resume** call `POST /setup/api/prefs` with `{ "muted": boolean }`. **Change password** calls `POST /setup/api/password`. It invalidates older setup sessions, revokes every MCP OAuth grant (bots must connect again), and rotates the static proxy bearer when one exists. **Sync Now** calls `POST /setup/api/sync`.
 
-`ADMIN_SECRET` is optional. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. The browser path does not need it. After the setup password exists, the 25-minute cron still syncs when `ADMIN_SECRET` is empty. A public `/admin/*` call does not.
+`ADMIN_SECRET` is optional. Set it in Cloudflare Settings only to sign in after a forgotten setup password, or when a CLI client calls `/admin/*` or you run `cf-init`. It is not accepted as an `/mcp` proxy bearer. The browser path does not need it. After the setup password exists, the 25-minute cron still syncs when `ADMIN_SECRET` is empty. A public `/admin/*` call does not.
 
 Headers, status codes, channel kinds, and discovery rules are in [Browser `/setup`](#browser-setup). A shareable Grok Bot wrapper for this wizard is [recipes/grok-bot-companion-template.md](../recipes/grok-bot-companion-template.md).
 
@@ -70,7 +72,7 @@ The Worker entry is [`src/cf/index.ts`](../src/cf/index.ts). It forwards every r
 
 The cron in `wrangler.toml` is `*/25 * * * *` (every 25 minutes). Two of those ticks fit inside the 60-minute subscription TTL, so one missed run still renews the lease before it expires. The same file sets `workers_dev = true` and `preview_urls = false`. Each cron run calls the Durable Object directly at `https://wake-bridge.internal/admin/sync`. The public Worker `fetch` handler returns `404` `{"error":"not found"}` for every hostname that ends in `.internal`, including `wake-bridge.internal` and a name such as `evil.example.internal`, and it does not forward those requests. When `ADMIN_SECRET` is set, the cron request carries `Authorization: Bearer <ADMIN_SECRET>`. When `ADMIN_SECRET` is empty and a setup password is already stored, that internal call runs the sync tick without the bearer and can return `200`. Before the password exists, the same cron fails closed. A public `POST /admin/sync` with no bearer stays `401`.
 
-Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, `test/v06.test.ts`, and `test/v07.test.ts` build this object in-process against a SQLite shim. `npm test` does not open a live network connection. The tests do not deploy to Cloudflare and they do not prove that T3 can reach your Worker. After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Smoke-test the proxy on that same deployment only after you turn it on.
+After you deploy, open `/setup` (or call `POST /admin/ping` and finish `GET /oauth/start`) and confirm a signed delivery or a poll tick and one wake on your own account. Section 9 lists what the automated tests do not prove.
 
 <a id="browser-setup"></a>
 
@@ -84,17 +86,18 @@ Unit tests in `test/v03.test.ts`, `test/v04.test.ts`, `test/v05.test.ts`, `test/
 | --- | --- |
 | `GET /` | `302` with `Location: /setup` |
 | `GET /setup` | `200` `text/html; charset=utf-8`. Headers below. Signed-in or not, the document is the same shell. `data-setup-mode` is `bootstrap` until a setup password or `ADMIN_SECRET` exists, then `login`. `data-admin-configured` is `true` only when `ADMIN_SECRET` is non-empty |
-| `POST /setup/api/bootstrap` | First-run password lock. Success sets the session cookie. A repeat is `409` |
-| `POST /setup/api/login` | Checks `{ "secret" }` against the stored setup password, or against `ADMIN_SECRET` when that secret is set. Five consecutive failures return `429` before PBKDF2. Success sets the session cookie |
+| `POST /setup/api/bootstrap` | First-run password lock. When `SETUP_CLAIM_CODE` is set the body must also carry the matching `claimCode`, or the route is `401`. Success sets the session cookie. A repeat is `409` |
+| `POST /setup/api/login` | Checks `{ "secret" }` against `ADMIN_SECRET` when that secret is set, then against the stored setup password. Five consecutive failures return `429` before PBKDF2. A correct `ADMIN_SECRET` signs in even during that wait. Success sets the session cookie |
 | `POST /setup/api/logout` | Clears the cookie. A session is not required |
 | `GET /setup/api/state` | Session or `Authorization: Bearer <ADMIN_SECRET>`. The JSON has no webhook URL, webhook bearer, proxy bearer, password hash, or session key. It includes `recentEvents`, `lastSyncAt`, and a safe `lastSyncError` |
 | `POST /setup/api/t3` | Saves the T3 MCP URL and the watch-all flag. A path of `/` becomes `/mcp`. Returns `oauthStartUrl` |
 | `POST /setup/api/webhook` | Saves one of the six channel kinds. `test: true` also sends a test wake |
 | `POST /setup/api/channels` | Session required. Saves one named extra channel, up to 16, for fan-out, `/mcp/:target`, and optional `projectIds` / `titlePrefixes` routing. Does not edit `WEBHOOK_TARGETS` |
 | `POST /setup/api/channels/delete` | Session required. Removes one extra channel saved by `POST /setup/api/channels` |
-| `POST /setup/api/oauth/revoke` | Session required. Revokes one connected MCP OAuth client and its tokens. Does not rotate `MCP_PROXY_SECRET` |
+| `POST /setup/api/oauth/revoke` | Session required. Revokes the access and refresh tokens of one connected MCP OAuth client. The client and its channels stay. Does not rotate `MCP_PROXY_SECRET` |
+| `POST /setup/api/bots/delete` | Session required. Body `{ "clientId" }`. Revokes that client's tokens, deletes the client, and deletes every extra channel it owns. `404` when the client is unknown |
 | `POST /setup/api/prefs` | Session required. Body `{ "muted": boolean }`. `true` pauses notification delivery. `false` resumes it |
-| `POST /setup/api/password` | Session required. Replaces the setup password and invalidates older setup sessions |
+| `POST /setup/api/password` | Session required. Replaces the setup password, invalidates older setup sessions, revokes every MCP OAuth grant, and rotates the static proxy bearer when one exists |
 | `POST /setup/api/events/retry` | Session required. Re-queues one failed Recent Events outbox row and drains it |
 | `POST /setup/api/proxy` | Saves the proxy switch and deny list. Returns a new bearer once when it generates or rotates one |
 | `POST /setup/api/sync` | Session required. Runs one sync tick (**Sync Now**). Records `lastSyncAt` and a safe `lastSyncError` |
@@ -110,29 +113,29 @@ Any other method or path under `/setup/api` is `404` `{"error":"not found"}`.
 
 Handler responses from `/setup/api/*`, including `200`, `400`, `401`, `404`, `409`, and `429`, set `Cache-Control: no-store`. The early `415` and `403` checks return before that header is added, so those two responses do not set `Cache-Control`.
 
-Each `POST` to `/setup/api/bootstrap`, `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, `/setup/api/channels`, `/setup/api/channels/delete`, `/setup/api/prefs`, `/setup/api/password`, `/setup/api/events/retry`, `/setup/api/proxy`, `/setup/api/sync`, and `/setup/api/oauth/revoke` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
+Each `POST` to `/setup/api/bootstrap`, `/setup/api/login`, `/setup/api/logout`, `/setup/api/t3`, `/setup/api/webhook`, `/setup/api/channels`, `/setup/api/channels/delete`, `/setup/api/prefs`, `/setup/api/password`, `/setup/api/events/retry`, `/setup/api/proxy`, `/setup/api/sync`, `/setup/api/oauth/revoke`, and `/setup/api/bots/delete` requires `Content-Type` to start with `application/json` (trimmed, compared case-insensitively). Anything else is `415` `{"error":"content type"}`. When the `Origin` header is present it must equal the origin of the request URL. A mismatch is `403` `{"error":"origin mismatch"}`. An absent `Origin` is allowed. JSON bodies are objects of at most 64 KiB. A larger body, invalid JSON, or a non-object is `400` `{"error":"invalid json"}`.
 
-`POST /setup/api/bootstrap` is the first-run lock. The body is `{ "password" }`. The password must be 8 to 256 characters and must not be only whitespace. Any other password is `400` `{"error":"password must be at least 8 characters"}`. The Worker hashes it with Web Crypto PBKDF2-SHA256: a 16-byte random salt, 100,000 iterations, and 256 derived bits. The stored form is `pbkdf2_sha256$100000$<salt hex>$<hash hex>` in SQLite meta `setup:password_hash`. The same transaction writes a random 32-byte hex key to `setup:session_key`. If a password hash is already stored, or `ADMIN_SECRET` is already set, the route returns `409` `{"error":"already initialized"}` and sets no cookie. Two overlapping creates: one commit wins, the other gets that `409`. Success is `200` `{"ok":true}` and the session cookie below. The page asks the operator to type the password twice. That check stays in the browser. The request body contains the password once.
+`POST /setup/api/bootstrap` is the first-run lock. The body is `{ "password" }`. The password must be 8 to 256 characters and must not be only whitespace. Any other password is `400` `{"error":"password must be at least 8 characters"}`. The Worker hashes it with Web Crypto PBKDF2-SHA256: a 16-byte random salt, 100,000 iterations, and 256 derived bits. The stored form is `pbkdf2_sha256$100000$<salt hex>$<hash hex>` in SQLite meta `setup:password_hash`. The same transaction writes a random 32-byte hex key to `setup:session_key`. When `SETUP_CLAIM_CODE` is non-empty, the body must include a `claimCode` that matches it (constant-time compare). A missing or wrong code is `401` `{"error":"invalid claim code"}` and nothing is stored, so a stranger who finds a fresh Worker URL cannot claim it. If a password hash is already stored, or `ADMIN_SECRET` is already set, the route returns `409` `{"error":"already initialized"}` and sets no cookie. Two overlapping creates: one commit wins, the other gets that `409`. Success is `200` `{"ok":true}` and the session cookie below. The page asks the operator to type the password twice. That check stays in the browser. The request body contains the password once.
 
-`POST /setup/api/login` is `401` `{"error":"unauthorized"}` when setup is not initialized yet. Before it hashes a password, it checks the lockout window. Five consecutive failures start an exponential backoff of 60 seconds, then 120, 240, 480, and 900 seconds. Further failures stay at 900 seconds. While that window is open the route returns `429` and does not run PBKDF2 and does not compare `ADMIN_SECRET`:
+`POST /setup/api/login` is `401` `{"error":"unauthorized"}` when setup is not initialized yet. Before it hashes a password, it checks the lockout window. Five consecutive failures start an exponential backoff of 60 seconds, then 120, 240, 480, and 900 seconds. Further failures stay at 900 seconds. While that window is open the route returns `429` and does not run PBKDF2. `ADMIN_SECRET` is compared first and is the recovery path: a correct `ADMIN_SECRET` signs in even while a lock is open, and a successful sign-in clears the lock. A wrong `ADMIN_SECRET` counts like any other wrong password:
 
 ```json
 {"error":"too many failed attempts","retryAfterSec":60}
 ```
 
-`retryAfterSec` is the remaining whole seconds, at least 1. The response sets `Retry-After` to that same number and `Cache-Control: no-store`. It sets no cookie. The first four failures in a row stay `401` `{"error":"unauthorized"}`. A correct password or `ADMIN_SECRET` presented during the window is still `429`. A successful sign-in clears the failure count and the lock.
+`retryAfterSec` is the remaining whole seconds, at least 1. The response sets `Retry-After` to that same number and `Cache-Control: no-store`. It sets no cookie. The first four failures in a row stay `401` `{"error":"unauthorized"}`. A correct setup password presented during the window is still `429`. A successful sign-in clears the failure count and the lock.
 
-After the window check, the route accepts either secret. When `ADMIN_SECRET` is non-empty, the presented value and `ADMIN_SECRET` are hashed with SHA-256 and compared in constant time. If that does not match, the Worker checks the presented value against the stored PBKDF2 hash. A miss is `401` and sets no cookie. `ADMIN_SECRET` is the forgot-password override: it signs the operator in without replacing the stored password hash. Success is `200` `{"ok":true}` and:
+The route accepts either secret. When `ADMIN_SECRET` is non-empty, the presented value and `ADMIN_SECRET` are hashed with SHA-256 and compared in constant time first. If that does not match, the Worker applies the lock window above and checks the presented value against the stored PBKDF2 hash. A miss is `401` and sets no cookie. `ADMIN_SECRET` is the forgot-password override: it signs the operator in without replacing the stored password hash. Success is `200` `{"ok":true}` and:
 
 ```http
 Set-Cookie: t3_wake_session=<payload>.<signature>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
 ```
 
-`<payload>` is base64url JSON `{"purpose":"setup_session","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. When `ADMIN_SECRET` is empty, the HMAC key is the random SQLite `setup:session_key` from bootstrap. When `ADMIN_SECRET` is non-empty, that secret is the HMAC key instead, and a cookie minted before the secret was set has to be created again by signing in. The raw password is not a cookie field. The cookie lasts 12 hours (43200 seconds). Logout is `200` `{"ok":true}` with the same cookie attributes and `Max-Age=0`.
+`<payload>` is base64url JSON `{"purpose":"setup_session","exp":<unix seconds>,"epoch":<integer>}`. `<signature>` is base64url HMAC-SHA256 of that payload. The HMAC key is not a raw secret. It is derived as hex HMAC-SHA256 of a base secret with the purpose string `setup_session`. The base secret is the random SQLite `setup:session_key` written at bootstrap. Only when no setup password is stored does `ADMIN_SECRET` act as the base secret. The `epoch` must equal the Worker's current session epoch. Logout and **Change password** bump that epoch, so every older cookie stops working even before it expires. A cookie minted under another base secret has to be created again by signing in. The raw password is not a cookie field. The cookie lasts 12 hours (43200 seconds). Logout is `200` `{"ok":true}` with the same cookie attributes and `Max-Age=0`.
 
 The page language starts from the browser. `navigator.language` that starts with `zh` selects 简体中文. Any other language selects English. A stored `wake-setup-lang` of `zh` or `en` wins over the browser. The **中文 / EN** button toggles the language and writes that key.
 
-`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookKind`, `webhookChatIdSet`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, `registrationCount`, `recentEvents`, `lastSyncAt`, and `lastSyncError`. It omits `webhookUrl`, `webhookSecret`, the proxy bearer, the password hash, and `setup:session_key`.
+`GET /setup/api/state` is `401` `{"error":"unauthorized"}` without a valid `t3_wake_session` cookie or `Authorization: Bearer <ADMIN_SECRET>`. `200` returns `authenticated`, `t3McpUrl`, `publicBaseUrl`, `environmentId`, `environmentLabel`, `autoEnrollAll`, `webhookConfigured`, `webhookKind`, `webhookChatIdSet`, `webhookSecretSet`, `mcpProxyEnabled`, `mcpProxySecretSet`, `mcpProxyDenyTools`, `activeIngress`, `auth`, `subscriptions` (`eventType`, `id`, `expiresAt`, `updatedAt`), `outbox`, `registrationCount`, `recentEvents`, `muted`, `extraChannels`, `oauthClients`, `bots` (per bot: `name`, `ownerClientId`, `configured`, `needsSecret`, `host`, `pendingWakes`, `lastWakeAt`, `lastDeliveryStatus`), `lastSyncAt`, and `lastSyncError`. It omits `webhookUrl`, `webhookSecret`, the proxy bearer, the password hash, and `setup:session_key`.
 
 `lastSyncAt` is the ISO-8601 time of the last sync tick, or `null` before the first tick. `lastSyncError` is `null` after a successful tick. A T3 HTTP 401 or 403 stores `reauth_required`. Any other thrown failure stores `sync_failed`. Any other stored string, including exception text, a secret, or a URL, is returned as `null`. `GET /admin/status` returns the same two fields. `POST /setup/api/sync` (**Sync Now**) runs one ingress tick and writes them. So does `POST /admin/sync` and the 25-minute cron.
 
@@ -169,16 +172,16 @@ These routes need a valid `t3_wake_session` cookie or `Authorization: Bearer <AD
 
 A wake chooses a target in this order and then stops:
 
-1. An explicit thread binding. `webhookTarget` comes from `/mcp/:target`, from `t3_wake_bind_thread`, or from `POST /admin/register`.
+1. An explicit thread binding. `webhookTarget` comes from `/mcp/:target`, from `t3_wake_bind_thread`, from `POST /admin/register`, or, for a thread an OAuth client launches or sends to over `/mcp`, from the channel that client owns. That last case needs no explicit bind. A thread already bound to another target keeps it.
 2. Extra-channel `projectIds` (exact), then extra-channel `titlePrefixes` (case-insensitive).
 3. `WEBHOOK_TARGET_BY_PROJECT`, then `WEBHOOK_TARGET_BY_ENVIRONMENT`.
-4. The default Step 2 channel. Extra channels with `fanOut: true` that are configured also receive that wake. A pending channel (`configured: false`), including a v0.9.1 secret-less pre-registration whose secret is not saved yet, is skipped by this fan-out and by the project id and title prefix match above. A named target does not fan out.
+4. The default Step 2 channel. Extra channels with `fanOut: true` that are configured also receive that wake. A pending channel (`configured: false`), including a secret-less pre-registration whose secret is not saved yet, is skipped by this fan-out and by the project id and title prefix match above. A named target does not fan out.
 
-`POST /setup/api/oauth/revoke` needs the same session. It revokes one OAuth client shown under Step 3 **Connected OAuth clients**, including that client's access and refresh tokens. Rotating the static proxy bearer does not call this route.
+`POST /setup/api/oauth/revoke` needs the same session. It revokes the access and refresh tokens of one OAuth client shown under Step 3 **Connected OAuth clients** or in the Bots view. The client and its channels stay listed, so the bot can connect again. `POST /setup/api/bots/delete` goes further: it also deletes the client and every channel that client owns. Rotating the static proxy bearer calls neither route.
 
 `POST /setup/api/prefs` takes `{ "muted": boolean }`. `muted: true` pauses notification delivery. `muted: false` resumes it. A non-boolean `muted` is `400`.
 
-`POST /setup/api/password` replaces the setup password. The new password uses the same 8 to 256 character rule as bootstrap, hashed with the same PBKDF2-SHA256 parameters. Success invalidates setup sessions minted before this call and sets a new `t3_wake_session` cookie. `ADMIN_SECRET` is unchanged. It remains the forgot-password override.
+`POST /setup/api/password` replaces the setup password. The new password uses the same 8 to 256 character rule as bootstrap, hashed with the same PBKDF2-SHA256 parameters. Success invalidates setup sessions minted before this call (new session key and a bumped epoch), revokes every MCP OAuth grant, and rotates the static proxy bearer when a dedicated one exists. A rotated bearer is returned once as `generatedSecret`. The response sets a new `t3_wake_session` cookie. `ADMIN_SECRET` is unchanged. It remains the forgot-password override. Bots must click **Connect** again.
 
 `POST /setup/api/events/retry` names one failed outbox `id` from Recent Events. The Worker re-queues that row and drains it. It does not mint a new event id and does not return a webhook URL or a bearer.
 
@@ -190,7 +193,7 @@ A wake chooses a target in this order and then stops:
 {"ok":true,"generatedSecret":"<64 hex chars>","mcpUrl":"https://<worker>/mcp"}
 ```
 
-That `generatedSecret` is the static proxy bearer (the setup override that plays the role of `MCP_PROXY_SECRET`). A later save that does not rotate returns `200` `{"ok":true}` and omits `generatedSecret`. `GET /setup/api/state` then reports `mcpProxySecretSet: true` and does not return the secret. The page shows the token once and tells the operator to copy it there. Rotating it does not revoke OAuth clients. Interactive clients on v0.9.0 use **Connect** instead of this bearer.
+That `generatedSecret` is the static proxy bearer (the setup override that plays the role of `MCP_PROXY_SECRET`). A later save that does not rotate returns `200` `{"ok":true}` and omits `generatedSecret`. `GET /setup/api/state` then reports `mcpProxySecretSet: true` and does not return the secret. The page shows the token once and tells the operator to copy it there. Rotating it does not revoke OAuth clients. Interactive clients use **Connect** instead of this bearer.
 
 ### Auto-discovery
 
@@ -253,7 +256,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `SUBSCRIPTION_TTL_MS` | `3600000` | `ttlMs` sent to `events/subscribe`. Positive integer |
 | `POLL_INTERVAL_MS` | `3000` | Delay before the next poll alarm. `0` waits 1000 ms |
 | `POLL_MAX_EVENTS` | `50` | Page size for `events/poll` |
-| `MAX_SENDS_PER_HOUR` | `60` | Outbound cap |
+| `MAX_SENDS_PER_HOUR` | `60` | Accepted sends per hour, counted per target (the default channel, each extra channel, and each named target have their own count). A fixed per-target failure budget of 8 failed attempts per hour sits beside it. While either is used up, that target's rows stay pending and other targets keep sending |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | Attempts before an outbox row is `failed` |
 | `WEBHOOK_TIMEOUT_MS` | `15000` | Outbound POST timeout |
 | `REAUTH_ALERT_ENABLED` | false | POST `daemon.reauth_required` on HTTP 401 or 403 |
@@ -293,12 +296,14 @@ Use `WEBHOOK_SECRET` instead of `GROK_BOT_WEBHOOK_SECRET` when the generic alias
 
 `ADMIN_SECRET` is optional on the [fastest path](#fastest-path). The browser wizard locks `/setup` with the password from `POST /setup/api/bootstrap`. Set `ADMIN_SECRET` for either of these:
 
-- A forgot-password override. `POST /setup/api/login` accepts this secret even after a setup password is stored. It does not replace the stored password hash. When this secret is non-empty, it is also the HMAC key for the `t3_wake_session` cookie.
+- A forgot-password override. `POST /setup/api/login` accepts this secret even after a setup password is stored, and it bypasses the login lock. It does not replace the stored password hash. It is the cookie base secret only while no setup password is stored.
 - CLI access. Every public `/admin/*` route, and the bearer form of `/oauth/start`, requires `Authorization: Bearer <ADMIN_SECRET>`. `cf-init --deploy` writes the secret. If it is empty, those bearer routes return 401. The internal cron is the exception: after a setup password exists, `https://wake-bridge.internal/admin/sync` runs the sync tick without this secret. That hostname is not reachable from the public Worker `fetch` handler.
 
-`ADMIN_SECRET` is also the HMAC key for `reauthUrl`. If it is empty, reauth alerts omit `reauthUrl`. When it is empty, the setup cookie is signed with SQLite `setup:session_key` instead.
+`SETUP_CLAIM_CODE` is optional. When it is set, the first setup password can be created only with a matching claim code. Use it for a Worker whose URL is public before you reach `/setup`. Set it as a secret, or in the Cloudflare dashboard.
 
-`MCP_PROXY_SECRET` is optional. When the proxy is enabled it remains the static bearer for `/mcp` and `/mcp/:target`, for CLIs, scripts, and clients that cannot do OAuth. When that secret is unset, the static path accepts `ADMIN_SECRET`. Prefer a dedicated `MCP_PROXY_SECRET` so a static client is not also an admin client. v0.9.0 also accepts an OAuth access token issued by this Worker. Rotating the static secret does not revoke those OAuth clients. Revoke one client with `POST /setup/api/oauth/revoke`. A request with neither a valid OAuth access token nor a matching static bearer fails closed with 401. Details are in section 8.
+`ADMIN_SECRET` does not sign `reauthUrl` links and is not required for them. See [section 7](#7-reauthurl).
+
+`MCP_PROXY_SECRET` is optional. When the proxy is enabled it remains the static bearer for `/mcp` and `/mcp/:target`, for CLIs, scripts, and clients that cannot do OAuth. `ADMIN_SECRET` is never accepted as a proxy bearer: presenting it is `401`. The proxy also accepts an OAuth access token issued by this Worker. Rotating the static secret does not revoke those OAuth clients. Revoke one client with `POST /setup/api/oauth/revoke`, or remove it with `POST /setup/api/bots/delete`. A request with neither a valid OAuth access token nor a matching static bearer fails closed with 401. Details are in section 8.
 
 Named targets use `secretEnv`. An inline `secret` on a target is ignored, and a target whose secret is empty does not send. `/setup` can store up to 16 extra named channels with `POST /setup/api/channels` instead of this JSON. A channel fans out only when its `fanOut` flag is true. The same post accepts `projectIds` and `titlePrefixes`. Those names are valid `/mcp/:target` routes. They are kept in the Durable Object, not in `WEBHOOK_TARGETS`.
 
@@ -348,7 +353,7 @@ A start request that finds an existing session runs one sync tick and returns HT
 
 ## 5. Admin HTTP API
 
-Every admin route requires `Authorization: Bearer <ADMIN_SECRET>`. A missing or wrong token is `401` `{"error":"unauthorized"}`. Bodies are JSON, at most 64 KiB. The routes do not return the cursor string, the signing secret, webhook URLs, or webhook secrets.
+Every admin route requires `Authorization: Bearer <ADMIN_SECRET>`. A missing token, or an empty `ADMIN_SECRET`, is `401` `{"error":"unauthorized"}`. A wrong token is also `401`, but it counts toward the same lockout as the setup login. Once that lock is open, the route answers `429` with `Retry-After`. A correct `ADMIN_SECRET` always passes and clears the lock. Bodies are JSON, at most 64 KiB. The routes do not return the cursor string, the signing secret, webhook URLs, or webhook secrets.
 
 ### GET /admin/status
 
@@ -420,7 +425,7 @@ curl -sS -X POST \
 {"items":[{"id":1,"target":"default","action":"dry-run"}],"stoppedForRateLimit":false}
 ```
 
-`action` is `dry-run`, `accepted`, `failed`, or `unresolved`. `target` is the target name, or `default`. A real replay stops when `MAX_SENDS_PER_HOUR` is already reached and sets `stoppedForRateLimit` to true. It does not print secrets.
+`action` is `dry-run`, `accepted`, `failed`, or `unresolved`. `target` is the target name, or `default`. A real replay stops for a target when its `MAX_SENDS_PER_HOUR` count or its per-target failure budget (8 failed attempts per hour) is already reached, and sets `stoppedForRateLimit` to true. It does not print secrets.
 
 ### POST /admin/sync
 
@@ -484,17 +489,19 @@ A subscribe result with `truncated: true` reads each registered thread with `t3_
 
 `INGRESS_MODE=webhook` uses the same choice as `auto`. It does not fail closed when the server only advertises poll.
 
+<a id="7-reauthurl"></a>
+
 ## 7. reauthUrl
 
-On HTTP 401 or 403 from T3, the Worker stores `auth_status=reauth_required`. When `REAUTH_ALERT_ENABLED` is true, and the default webhook URL and secret are set, it POSTs one `daemon.reauth_required` body to that default webhook. An accepted POST suppresses the next alert for 24 hours. A failed POST does not. The `hint` is `run npm start -- auth`.
+On HTTP 401 or 403 from T3, the Worker stores `auth_status=reauth_required`. When `REAUTH_ALERT_ENABLED` is true, and the default channel is configured, it sends one `daemon.reauth_required` body through that default channel in its configured kind (Bearer JSON, or the human-readable text for ntfy, Discord, Slack, Feishu, and Telegram). An accepted POST suppresses the next alert for 24 hours. A failed POST does not.
 
-When `PUBLIC_BASE_URL` is `https://` and `ADMIN_SECRET` is non-empty, the body also includes `reauthUrl`:
+When `PUBLIC_BASE_URL` is `https://`, the body includes `reauthUrl` and `hint` is `Open reauthUrl in a browser to sign in again.` Otherwise `reauthUrl` is omitted and `hint` is `Sign in again from the setup page.` The Node runtime's hint `run npm start -- auth` does not apply to the Worker.
 
 `https://wake.example.invalid/oauth/start?token=<payload>.<signature>`
 
-`<payload>` is base64url JSON `{"purpose":"reauth","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. The HMAC key is the UTF-8 bytes of `ADMIN_SECRET`. The secret does not appear in the URL, the JSON, or the logs. The token lasts 900 seconds (15 minutes). `GET /oauth/start?token=...` accepts an unexpired token in place of the bearer header. A tampered or expired token is 401.
+`<payload>` is base64url JSON `{"purpose":"reauth","exp":<unix seconds>}`. `<signature>` is base64url HMAC-SHA256 of that payload. The HMAC key is derived from a Worker-side base secret for the purpose `reauth`: the setup session key (or `ADMIN_SECRET` when no password is stored), or the inbound webhook signing secret as a last resort. No secret appears in the URL, the JSON, or the logs. The token lasts 900 seconds (15 minutes). `GET /oauth/start?token=...` accepts an unexpired token in place of the cookie or bearer. A tampered or expired token is 401.
 
-The Node `run` command can send the same alert. It never adds `reauthUrl`. Field details are in [recipes/generic-webhook.md](../recipes/generic-webhook.md).
+The Node `run` command can send the same alert. It never adds `reauthUrl`, and its `hint` is `run npm start -- auth`. Field details are in [recipes/generic-webhook.md](../recipes/generic-webhook.md).
 
 ## 8. Optional MCP Proxy Mode (`ENABLE_MCP_PROXY=true`)
 
@@ -513,7 +520,7 @@ This mode is separate from the read-only wake sidecar. The sidecar reads MCP Eve
 
 `GET`, `POST`, and `DELETE` are forwarded. Any other method is `405` `{"error":"method not allowed"}` with `Allow: GET, POST, DELETE`. The query string on the Worker URL is appended to `T3_MCP_URL`.
 
-### MCP OAuth 2.1 server (v0.9.0)
+### MCP OAuth 2.1 server
 
 While the proxy is enabled, `/mcp` is also an MCP OAuth 2.1 authorization server. Grok Bot and other OAuth clients add `https://<worker>.<subdomain>.workers.dev/mcp` and use **Connect / Approve**. They do not send a hand-written `Authorization` header. This sign-in is the Worker's own consent. It is not the T3 OAuth screen in [section 4](#4-first-time-oauth). The proxy still forwards with the T3 access token stored after that earlier handshake.
 
@@ -540,15 +547,17 @@ WWW-Authenticate: Bearer resource_metadata="https://<worker>.<subdomain>.workers
 The client then does this:
 
 1. Read the protected-resource metadata, then the authorization-server metadata.
-2. Dynamic client registration (`POST /mcp-oauth/register`). At most 64 clients are stored. When that cap is full, the oldest client that has no unexpired access token is evicted, and its refresh tokens are revoked with it. If every client still has a live access token, registration returns `429` `{"error":"too_many_clients"}`.
-3. The browser opens the consent page. The page reuses the `/setup` password, the same login lockout, and the `t3_wake_session` cookie. A valid session skips the password. A missing setup password tells the operator to finish `/setup` first.
-4. The client exchanges the code with PKCE `S256` at `POST /mcp-oauth/token`. The access token lasts 30 days. The refresh token lasts 180 days and rotates: presenting it consumes it and returns a new pair. Access tokens, refresh tokens, and authorization codes are stored as SHA-256 hashes in Durable Object SQLite. The raw token is not stored.
+2. Dynamic client registration (`POST /mcp-oauth/register`). At most 64 clients are stored. When that cap is full, the oldest client that has no unexpired access token is evicted, and its refresh tokens are revoked with it. If every client still has a live access token, registration returns `429` `{"error":"too_many_clients"}`. Registration is also rate limited per window: `429` `{"error":"rate_limited"}` with `Retry-After`.
+3. The browser opens the consent page. The page reuses the `/setup` password, the same login lockout, and the `t3_wake_session` cookie. A valid session skips the password. A missing setup password tells the operator to finish `/setup` first. The page also carries the optional **Where should this bot's wakes go?** section described under [Consent-page wake setup](#consent-page-wake-setup).
+4. The client exchanges the code with PKCE `S256` at `POST /mcp-oauth/token`. The authorization code lasts 120 seconds and works once. The access token lasts 1 hour. The refresh token lasts 180 days and rotates: presenting it consumes it and returns a new pair. Presenting a spent refresh token revokes that token family. Access tokens, refresh tokens, and authorization codes are stored as SHA-256 hashes in Durable Object SQLite. The raw token is not stored.
 
-The static `MCP_PROXY_SECRET` stays for CLIs, scripts, and clients that cannot run this flow. When `MCP_PROXY_SECRET` is unset, that static path still accepts `ADMIN_SECRET`. Rotating or replacing the static secret does not revoke OAuth clients. Revoke one client from `/setup` Step 3 (**Connected OAuth clients**), which posts `POST /setup/api/oauth/revoke`. `POST /mcp-oauth/revoke` revokes only the token in that request.
+Every access token is bound to the resource its client requested. A token issued for `/mcp` is accepted only on `/mcp`, and a token issued for `/mcp/<name>` only on that path. A token presented on any other resource is `401`.
+
+The static `MCP_PROXY_SECRET` stays for CLIs, scripts, and clients that cannot run this flow. Rotating or replacing the static secret does not revoke OAuth clients. Revoke one client from `/setup` (Step 3 **Connected OAuth clients**, or **Revoke access** in the Bots view), which posts `POST /setup/api/oauth/revoke`. `POST /mcp-oauth/revoke` revokes only the token in that request.
 
 ### Auth
 
-Send either a valid OAuth access token or `Authorization: Bearer <MCP_PROXY_SECRET>`. When `MCP_PROXY_SECRET` is unset, the static path uses `ADMIN_SECRET`. A missing or wrong credential is `401` `{"error":"unauthorized"}` with the `WWW-Authenticate` header above.
+Send either a valid OAuth access token for this resource or `Authorization: Bearer <MCP_PROXY_SECRET>`. `ADMIN_SECRET` is not accepted. A missing or wrong credential is `401` `{"error":"unauthorized"}` with the `WWW-Authenticate` header above.
 
 The check runs before named-target lookup, so an unauthenticated probe of `/mcp/<name>` cannot tell whether that name is configured. After a valid credential, an unknown name that matches the pattern is `404` `{"error":"not found"}`. A configured name with an empty URL or secret still proxies; delivery of a later wake follows the usual unresolved-target rule and does not send.
 
@@ -576,7 +585,7 @@ The Worker then arms a Durable Object alarm 500 ms out only when no registration
 
 `MCP_PROXY_DENY_TOOLS` is a comma-separated list. Names are trimmed and empty pieces are dropped. An empty value denies nothing.
 
-On `tools/list`, each denied name is removed from `result.tools` before the response is returned. The same rewrite then appends `t3_wake_register_channel` and `t3_wake_bind_thread` unless that name is in the deny list. That rewrite covers `application/json` and `text/event-stream`. The event-stream filter reads the whole upstream body, rewrites each `data:` JSON payload, and leaves other SSE lines in place. It does not use `tee()`.
+On `tools/list`, each denied name is removed from `result.tools` before the response is returned. The same rewrite then appends the synthetic tools `t3_wake_register_channel`, `t3_wake_bind_thread`, `t3_wake_inbox`, `t3_wake_ack`, and `t3_wake_status` unless that name is in the deny list. That rewrite covers `application/json` and `text/event-stream`. The event-stream filter reads the whole upstream body, rewrites each `data:` JSON payload, and leaves other SSE lines in place. It does not use `tee()`.
 
 On `tools/call`, a denied name is rejected before the Worker contacts T3. The HTTP status is `200`. The body is a JSON-RPC error:
 
@@ -586,15 +595,15 @@ On `tools/call`, a denied name is rejected before the Worker contacts T3. The HT
 
 `id` is the caller id, or `null` when the request has none. A JSON-RPC batch that contains any denied `tools/call` is rejected the same way, as one array, and is not forwarded. Every call in that batch whose id is not null receives `-32003`, including calls that named an allowed tool. The deny check runs only after auth, target lookup, the method check, and the stored-token check. A request with no stored OAuth token is `503` even when the tool is denied.
 
-### Bot self-registration
+### Bot self-registration and wake inbox
 
-`t3_wake_register_channel` and `t3_wake_bind_thread` are handled inside the Worker. They are not forwarded to T3. A denied name still returns `-32003` before any write, for a single call and for a JSON-RPC batch.
+`t3_wake_register_channel`, `t3_wake_bind_thread`, `t3_wake_inbox`, `t3_wake_ack`, and `t3_wake_status` are handled inside the Worker. They are not forwarded to T3. A denied name still returns `-32003` before any write, for a single call and for a JSON-RPC batch.
 
 `t3_wake_register_channel` uses the same validation and Durable Object row as `POST /setup/api/channels`. `name` matches `^[A-Za-z0-9._-]{1,64}$`. `kind` defaults to `bearer`. `fanOut` defaults to `false`, so a self-registered bot does not receive every default wake. `test` defaults to `true`. `webhookUrl` is required for `bearer`, `ntfy`, `discord`, `slack`, and `feishu`. `chatId` is required for `telegram`. Optional `projectIds` and `titlePrefixes` use the same limits as `POST /setup/api/channels`. The cap is 16 extra channels. The tool result is secret-free.
 
-On v0.9.1, `webhookSecret` may be omitted for `bearer` when `webhookUrl` is set, and for `telegram` when `chatId` is set. That call pre-registers the channel and does not send `daemon.ping`. Grok Bot's platform Secret sandbox blocks a bot from reading its own Webhook Routine's encrypted Bearer secret and from passing that secret into this tool, so a Grok Bot webhook is finished by the person on `/setup`. A supplied `webhookSecret` is still stored through the same normalizer as `/setup` (a pasted `Authorization: Bearer ` prefix is removed). That configured call sets `channel.configured` and `channel.secretSet` to true and, when `test` is not `false`, sends `daemon.ping`. `ping.outcome` is then `accepted` or `failed`. A failed ping stays on the tool result and does not set `isError`.
+`webhookSecret` may be omitted for `bearer` when `webhookUrl` is set, and for `telegram` when `chatId` is set. That call pre-registers the channel and does not send `daemon.ping`. Grok Bot's platform Secret sandbox blocks a bot from reading its own Webhook Routine's encrypted Bearer secret and from passing that secret into this tool, so a Grok Bot webhook is finished by the person on `/setup`. A supplied `webhookSecret` is still stored through the same normalizer as `/setup` (a pasted `Authorization: Bearer ` prefix is removed). That configured call sets `channel.configured` and `channel.secretSet` to true and, when `test` is not `false`, sends `daemon.ping`. `ping.outcome` is then `accepted` or `failed`. A failed ping stays on the tool result and does not set `isError`.
 
-A secret-less `bearer` call returns:
+The result also carries `environmentId`, `projectIds`, `routing`, and `nextSteps`. `routing` is `automatic` when the caller is an OAuth client that owns the channel, and `manual` otherwise (a static-bearer caller, for example). A secret-less `bearer` call returns the fields below, plus those:
 
 ```json
 {"ok":true,"channel":{"id":"...","name":"bot-alpha","kind":"bearer","fanOut":false,"configured":false,"secretSet":false,"chatIdSet":false,"mcpPath":"/mcp/bot-alpha","projectIds":[],"titlePrefixes":[]},"needsSecret":true,"mcpUrl":"https://<worker>/mcp/bot-alpha","setupUrl":"https://<worker>/setup","ping":{"outcome":"skipped","reason":"secret_required"}}
@@ -608,11 +617,31 @@ Calling `t3_wake_register_channel` again for the same `name` without `webhookSec
 
 A pending channel (`configured: false`) is skipped by `fanOut` and by `projectIds` / `titlePrefixes` auto-routing until the secret is saved. After it is configured, the order in [Extra channels](#extra-channels-pause-password-retry-and-sync) applies. ntfy, Discord, Slack, and Feishu do not need this secret step.
 
-`t3_wake_bind_thread` requires `threadId` and `target`. `target` must be an extra channel name or a `WEBHOOK_TARGETS` key. `environmentId` defaults to the bridge environment. The call upserts the thread registration with `webhookTarget` set to `target`. A thread launched on the shared `/mcp` URL can be bound afterward, and later wakes for that thread deliver only to `target`. An unknown target or a missing `threadId` is `isError: true`. The success payload is `{ "ok": true, "threadId", "environmentId", "target" }`.
+`t3_wake_bind_thread` requires `threadId` and `target`. `target` must be an extra channel name or a `WEBHOOK_TARGETS` key. `environmentId` defaults to the bridge environment. The call upserts the thread registration with `webhookTarget` set to `target`. A thread launched on the shared `/mcp` URL can be bound afterward, and later wakes for that thread deliver only to `target`. An unknown target or a missing `threadId` is `isError: true`. An OAuth client may bind only to a channel it owns, or to a `WEBHOOK_TARGETS` key, and a channel owned by another client is `isError: true` (`channel owned by another client`). The same ownership rule applies to `t3_wake_register_channel`: an OAuth client cannot overwrite another client's channel. The success payload is `{ "ok": true, "threadId", "environmentId", "target" }`.
 
-Several bots on v0.9.1 share one `https://<worker>.<subdomain>.workers.dev/mcp` URL and send no HTTP headers. The operator clicks **Connect / Approve** and signs in with the setup password. OAuth is what removes the header. Each bot then creates its own Webhook Routine and calls `t3_wake_register_channel` without `webhookSecret` (`name`, `webhookUrl`, `fanOut: false`, optional `projectIds` such as `proj-alpha` and `titlePrefixes` such as `[bot-alpha]`). The operator opens the returned `setupUrl` once and pastes only each Webhook Secret into that card's **Needs secret / 待补密钥** box, then clicks **Save & Test / 保存并测试**. The Secret sandbox still blocks the bot from supplying that Bearer, so this is not a zero-paste webhook setup. Most solo users only need one Companion Bot, or a channel that stores no secret (`ntfy`, Feishu, Discord, or Slack). After the secret is saved, the bot calls `t3_wake_bind_thread` or switches its MCP client to the returned `/mcp/<name>`. Revoke one bot from **Connected OAuth clients** without rotating the static bearer.
+<a id="consent-page-wake-setup"></a>
 
-To skip the proxy, keep each sub-bot on the official T3 Code MCP and save its webhook as an extra channel with `projectIds` or `titlePrefixes`. A Bearer or Telegram channel on that path still needs the secret typed on `/setup`. Routing order is in [Extra channels](#extra-channels-pause-password-retry-and-sync). A static `MCP_PROXY_SECRET` remains the path for a CLI or a client that cannot do OAuth. On a Worker older than v0.9.0, that static header has to be set in the connector's creation form. Adding the URL with no header on those older Workers creates a connector that cannot be repaired from its detail page. Secret-less pre-registration needs v0.9.1.
+#### Consent-page wake setup
+
+The approve step of the consent page can create the wake channel in the same click, so a bot needs no tool call and a Grok Bot user never moves a secret through chat. Choose a kind, enter the URL (and the secret or chat id the kind needs), and optionally tick **Send a test wake**. The Worker validates it with the same normalizer as `/setup`, names the channel from the client's `client_name` (made unique when needed), saves it with `fanOut: false` and `ownerClientId` set to that client, and sends the test wake when asked. The page then reports **Test wake accepted.**, or says the method was saved but the test failed or could not be sent. Leaving the section blank approves access only, and a client that already owns a channel does not create another. A validation error is shown on the consent page and nothing is approved.
+
+Threads that this client launches over `/mcp` register against its channel automatically. `/mcp/<name>` remains for static-bearer scripts.
+
+#### Wake inbox tools
+
+Every queued wake is also recorded in a per-target inbox, for the default channel as well. The inbox keeps at most 500 rows per target and is pruned by `RETENTION_DAYS`. A thread wake delivered through an extra channel adds `launchedBy` (the channel name) and any `chatId`, `conversationId`, `sessionId`, and `replyTo` stored on the channel or registration. `schemaVersion` stays 1.
+
+| Tool | Behavior |
+| --- | --- |
+| `t3_wake_inbox` | Lists wake results routed to this bot. Optional `limit` (1 to 50, default 20), `includeAcked` (default false), `threadId`, and `target`. The result is `untrusted: true` with the instruction to verify with `t3_thread_read` before acting. Each item has `id`, `receivedAt`, `eventType`, `threadId`, `runId`, `requestId`, `outcome`, `notice` (`class`, optional `prUrl`), `title`, and `deliveryStatus` (`queued`, `muted`, `accepted`, `failed`, or `unresolved`) |
+| `t3_wake_ack` | Takes `ids` from `t3_wake_inbox` and marks them acknowledged so they leave the default listing. It changes only the bridge inbox |
+| `t3_wake_status` | Shows this bot's wake method: name, `configured` or `needsSecret`, webhook host only, `pendingWakes`, `lastWakeAt`, and `setupUrl`. Never a URL or secret |
+
+An OAuth caller sees and acknowledges only channels it owns. A request for another client's channel is `isError: true`. A static-bearer caller may pass `target`, or sees every target. The inbox is a convenience for a bot that missed a wake. It is not a trust boundary: the items are copies of untrusted wake fields.
+
+Several bots share one `https://<worker>.<subdomain>.workers.dev/mcp` URL and send no HTTP headers. Each operator click on **Connect** opens the consent page, where the person enters that bot's wake method once (see [Consent-page wake setup](#consent-page-wake-setup)). Each bot gets its own OAuth token, its own channel, and its own inbox, and a bot sees only its own. When a bot skips that section, it can call `t3_wake_register_channel` without `webhookSecret` (`name`, `webhookUrl`, `fanOut: false`, optional `projectIds` such as `proj-alpha` and `titlePrefixes` such as `[bot-alpha]`). The person then opens the returned `setupUrl` once and pastes only that Webhook Secret into the card's **Needs secret / 待补密钥** box, then clicks **Save & Test / 保存并测试**. The Secret sandbox still blocks a Grok Bot from supplying that Bearer itself, so neither route is zero-paste. Most solo users only need one Companion Bot, or a channel that stores no secret (`ntfy`, Feishu, Discord, or Slack). Revoke or delete one bot from the Bots view without rotating the static bearer.
+
+To skip the proxy, keep each sub-bot on the official T3 Code MCP and save its webhook as an extra channel with `projectIds` or `titlePrefixes`. A Bearer or Telegram channel on that path still needs the secret typed on `/setup`. Routing order is in [Extra channels](#extra-channels-pause-password-retry-and-sync). A static `MCP_PROXY_SECRET` remains the path for a CLI or a client that cannot do OAuth.
 
 ### Security tradeoffs and operational caveats
 
@@ -622,8 +651,8 @@ Proxy mode puts this Worker in the control path. An OAuth client, and a client t
 
 Long-running SSE calls such as `t3_thread_wait` stay subject to Cloudflare Workers streaming and idle limits. Prefer the async wake path for a long run. The proxy does not extend those platform limits and does not replace the sidecar.
 
-`npm test` covers this Worker and this proxy in-process: `test/v03.test.ts` for the runtime, `test/v04.test.ts` for the proxy, `test/v09-mcp-oauth.test.ts` for the MCP OAuth server, and `test/v09-channel-routing.test.ts` for `projectIds` and `titlePrefixes`. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys the Worker or completes real T3 OAuth. Smoke-test a live Cloudflare deployment with a real T3 OAuth handshake after `wrangler deploy` before you point a client at `/mcp`.
+Smoke-test a live Cloudflare deployment with a real T3 OAuth handshake after `wrangler deploy` before you point a client at `/mcp`. Section 9 lists the test limits.
 
 ## 9. What the tests do not prove
 
-`npm test` exercises the Worker in-process. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys this Worker or receives a live T3 outbound webhook. A green test run does not show that your account, route, OAuth app, or firewall accepts the handshake. Verify those after `wrangler deploy`. The proxy checks in section 8 have the same limit: `test/v04.test.ts` is not a live `/mcp` call.
+`npm test` exercises the Worker in-process. SQLite calls go through a shim, not a live Durable Object. Nothing in CI deploys this Worker or receives a live T3 outbound webhook. A green test run does not show that your account, route, OAuth app, or firewall accepts the handshake. Verify those after `wrangler deploy`.
