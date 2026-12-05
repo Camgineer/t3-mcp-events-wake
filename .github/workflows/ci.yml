@@ -7,6 +7,22 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  worker-bundle:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -14,5 +30,7 @@ jobs:
           node-version: 22.x
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+      - name: Bundle the Worker without deploying
+        run: |
+          version=$(node --experimental-strip-types -e 'import("./src/cf-init.ts").then((m) => console.log(m.WRANGLER_VERSION))')
+          npx --yes "wrangler@${version}" deploy --dry-run --outdir "$RUNNER_TEMP/worker-out"
