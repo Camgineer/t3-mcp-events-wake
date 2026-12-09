@@ -574,6 +574,34 @@ export class SqlStore implements McpOAuthStore {
     return new Date(Date.parse(acceptedAt) + holdMs).toISOString();
   }
 
+  supersededSettle(id: number): boolean {
+    return (
+      this.query(
+        `SELECT 1 AS hit FROM outbox held JOIN outbox newer
+           ON newer.id > held.id
+          AND newer.state <> 'coalesced'
+          AND json_extract(newer.body_json, '$.eventType') IN ('thread.run_settled', 'thread.needs_input')
+          AND json_extract(newer.body_json, '$.environmentId') = json_extract(held.body_json, '$.environmentId')
+          AND json_extract(newer.body_json, '$.threadId') = json_extract(held.body_json, '$.threadId')
+         WHERE held.id = ? AND json_extract(held.body_json, '$.eventType') = 'thread.run_settled'
+         LIMIT 1`,
+        id,
+      ).length > 0
+    );
+  }
+
+  markCoalesced(id: number, now: string): void {
+    const rows = this.query(
+      `UPDATE outbox
+       SET state = 'coalesced', updated_at = ?, last_error = 'coalesced', next_attempt_at = NULL
+       WHERE id = ?
+       RETURNING dedup_key, webhook_target`,
+      now,
+      id,
+    );
+    for (const row of rows) this.setWakeDelivery(text(row, "webhook_target"), text(row, "dedup_key") ?? "", "coalesced");
+  }
+
   heldWakes(): HeldWake[] {
     return this.query(
       `SELECT id, body_json, webhook_target, next_attempt_at FROM outbox

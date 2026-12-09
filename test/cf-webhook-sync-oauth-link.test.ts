@@ -118,7 +118,7 @@ function headerRecord(headers: HeadersInit | undefined): Record<string, string> 
   return out;
 }
 
-function recordingFetch(hits: Hit[], statusFor: (index: number) => number = () => 200): FetchLike {
+function recordingFetch(hits: Hit[], statusFor: (index: number) => number | Promise<number> = () => 200): FetchLike {
   return async (url, init) => {
     hits.push({
       url: String(url),
@@ -126,7 +126,7 @@ function recordingFetch(hits: Hit[], statusFor: (index: number) => number = () =
       headers: headerRecord(init?.headers),
       body: typeof init?.body === "string" ? init.body : "",
     });
-    return new Response("{}", { status: statusFor(hits.length), headers: { "content-type": "application/json" } });
+    return new Response("{}", { status: await statusFor(hits.length), headers: { "content-type": "application/json" } });
   };
 }
 
@@ -225,7 +225,7 @@ function harness(options: {
   session?: FakeSession;
   sessionFactory?: (session: FakeSession) => BridgeSession | Promise<BridgeSession>;
   hits?: Hit[];
-  statusFor?: (index: number) => number;
+  statusFor?: (index: number) => number | Promise<number>;
   lines?: string[];
   alarms?: number[];
 }): {
@@ -1124,7 +1124,16 @@ const THREAD_B = "00000000-0000-4000-8000-000000000005";
 const HOLD_MS = 120_000;
 
 async function coalescingRelay() {
-  const relay = harness({ config: { settleCoalesceMs: HOLD_MS } });
+  let duringPost: (() => Promise<void>) | undefined;
+  const relay = harness({
+    config: { settleCoalesceMs: HOLD_MS },
+    statusFor: async () => {
+      const hook = duringPost;
+      duringPost = undefined;
+      if (hook) await hook();
+      return 200;
+    },
+  });
   relay.runtime.store.setSigningSecret(OFFICIAL_SECRET);
   for (const threadId of [THREAD, THREAD_B]) {
     const registered = await relay.runtime.fetch(admin("/admin/register", ADMIN, { ...registrationBody, threadId, runId: null }));
@@ -1158,6 +1167,9 @@ async function coalescingRelay() {
       deliver("thread.needs_input", { threadId, runId, requestId: `req-${runId}`, kind: "user_input" }),
     advance: (ms: number) => relay.clock.sleep(ms),
     alarm: () => relay.runtime.syncTick(),
+    onNextPost: (hook: () => Promise<void>) => {
+      duringPost = hook;
+    },
     sentWakes: () => relay.hits.map((hit) => JSON.parse(hit.body) as { eventType: string; threadId: string; runId: string }),
   };
 }
@@ -1240,4 +1252,40 @@ test("settles for different threads are held and sent independently", async () =
       [THREAD, "a-2"],
     ],
   );
+});
+
+test("a held settle that falls due while another wake is posting is sent in the same alarm run", async () => {
+  const relay = await coalescingRelay();
+  relay.session.listed = ["thread.run_settled", "thread.needs_input", "pr.watch_wake"].map((name) => ({
+    name,
+    delivery: ["webhook"],
+  }));
+  await relay.settle(THREAD, "a-1");
+  await relay.advance(2_000);
+  await relay.settle(THREAD_B, "b-1");
+  await relay.advance(HOLD_MS - 2_000);
+  relay.onNextPost(() => relay.advance(3_000));
+  assert.deepEqual(await relay.alarm(), { ingress: "webhook", auth: "ok" });
+  assert.deepEqual(
+    relay.sentWakes().map((wake) => wake.runId),
+    ["a-1", "b-1"],
+  );
+});
+
+test("a claimed settle is dropped when needs_input for its thread arrives while an earlier wake is posting", async () => {
+  const relay = await coalescingRelay();
+  await relay.settle(THREAD_B, "b-1");
+  await relay.advance(1_000);
+  await relay.settle(THREAD, "a-1");
+  await relay.advance(HOLD_MS);
+  relay.onNextPost(() => relay.needsInput(THREAD, "a-2"));
+  await relay.alarm();
+  assert.deepEqual(
+    relay.sentWakes().map((wake) => [wake.threadId, wake.eventType]),
+    [
+      [THREAD_B, "thread.run_settled"],
+      [THREAD, "thread.needs_input"],
+    ],
+  );
+  assert.deepEqual(relay.runtime.store.counts(), { pending: 0, sending: 0, accepted: 2, failed: 0, coalesced: 1 });
 });

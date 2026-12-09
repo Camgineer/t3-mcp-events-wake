@@ -288,7 +288,8 @@ export class WakeDelivery {
 
   async drain(): Promise<void> {
     try {
-      await this.drainDue();
+      let progressed = true;
+      while (progressed) progressed = await this.drainDue();
     } finally {
       await this.armNextAttempt();
     }
@@ -299,7 +300,7 @@ export class WakeDelivery {
     if (next !== null && this.scheduleAlarm) await this.scheduleAlarm(Date.parse(next));
   }
 
-  private async drainDue(): Promise<void> {
+  private async drainDue(): Promise<boolean> {
     const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
     if (this.store.isMuted()) {
       const now = iso(this.clock);
@@ -308,16 +309,22 @@ export class WakeDelivery {
         this.store.setWakeDelivery(row.webhookTarget, row.dedupKey, "muted");
       }
       if (claimed.length > 0) this.logLine("notifications muted");
-      return;
+      return claimed.length > 0;
     }
     const blocked = new Set<string>();
     const logged = new Set<string>();
+    let released = 0;
     for (let index = 0; index < claimed.length; index += 1) {
       const row = claimed[index];
       if (!row) continue;
+      if (this.live().settleCoalesceMs > 0 && this.store.supersededSettle(row.id)) {
+        this.store.markCoalesced(row.id, iso(this.clock));
+        continue;
+      }
       const label = targetLabel(row.webhookTarget);
       if (blocked.has(label)) {
         this.store.releaseOutbox(row.id);
+        released += 1;
         continue;
       }
       const nowMs = this.clock.now();
@@ -328,6 +335,7 @@ export class WakeDelivery {
           logged.add(`send:${label}`);
         }
         this.store.releaseOutbox(row.id);
+        released += 1;
         continue;
       }
       if (!this.store.canFail(label, FAILURE_SENDS_PER_HOUR, nowMs, SEND_WINDOW_MS)) {
@@ -337,6 +345,7 @@ export class WakeDelivery {
           logged.add(`fail:${label}`);
         }
         this.store.releaseOutbox(row.id);
+        released += 1;
         continue;
       }
       let body: Wake["body"];
@@ -379,6 +388,7 @@ export class WakeDelivery {
         this.store.markOutbox(row.id, "failed", now, result.error);
       });
     }
+    return claimed.length > released;
   }
 
   async replay(request: Request): Promise<Response> {
