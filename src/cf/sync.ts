@@ -233,7 +233,7 @@ export class SyncEngine {
         this.store.listRegistrations().find((row) => sameRegistration(row, ingress.registration)) ??
         ingress.registration;
       const routed = this.routedWake(ingress.wake, registration);
-      if (!this.store.acceptWake(routed.wake, now, routed.target)) return;
+      if (!this.store.acceptWake(routed.wake, now, routed.target, this.live().settleCoalesceMs)) return;
       const next = nextRegistration(registration, ingress.wake);
       this.store.upsertRegistration(next);
       this.retireIfDone(next, watch, now);
@@ -472,7 +472,7 @@ export class SyncEngine {
         const registration = index >= 0 ? rows[index] : item.registration;
         if (!registration) continue;
         const routed = this.routedWake(item.wake, registration);
-        if (!this.store.acceptWake(routed.wake, now, routed.target)) continue;
+        if (!this.store.acceptWake(routed.wake, now, routed.target, this.live().settleCoalesceMs)) continue;
         const next = nextRegistration(registration, item.wake);
         this.store.upsertRegistration(next);
         this.retireIfDone(next, watch, now);
@@ -517,7 +517,7 @@ export class SyncEngine {
       updates.push(next);
     }
     this.store.transaction(() => {
-      for (const item of queued) this.store.acceptWake(item.wake, now, item.target);
+      for (const item of queued) this.store.acceptWake(item.wake, now, item.target, this.live().settleCoalesceMs);
       for (const registration of updates) {
         this.store.upsertRegistration(registration);
         this.retireIfDone(registration, watch, now);

@@ -130,6 +130,7 @@ function baseConfig(overrides: Partial<CfConfig> = {}): CfConfig {
     ingressMode: "auto",
     subscriptionTtlMs: 3_600_000,
     outboxMaxAttempts: 5,
+    settleCoalesceMs: 0,
     reauthAlertEnabled: false,
     retentionDays: 30,
     enableMcpProxy: false,

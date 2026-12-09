@@ -43,7 +43,23 @@ export type OutboxCounts = {
   sending: number;
   accepted: number;
   failed: number;
+  coalesced: number;
 };
+
+export type HeldWake = {
+  id: number;
+  environmentId: string;
+  threadId: string;
+  runId: string;
+  webhookTarget: string | null;
+  sendAt: string;
+};
+
+const SETTLED = "thread.run_settled";
+const PENDING_SETTLE_FOR_THREAD = `state = 'pending'
+  AND json_extract(body_json, '$.eventType') = 'thread.run_settled'
+  AND json_extract(body_json, '$.environmentId') = ?
+  AND json_extract(body_json, '$.threadId') = ?`;
 
 export type RetiredThread = {
   environmentId: string;
@@ -504,7 +520,7 @@ export class SqlStore implements McpOAuthStore {
     );
   }
 
-  acceptWake(wake: Wake, acceptedAt: string, webhookTarget: string | null = null): boolean {
+  acceptWake(wake: Wake, acceptedAt: string, webhookTarget: string | null = null, settleHoldMs = 0): boolean {
     const eventId = wake.body.eventId;
     if (eventId) {
       const existing = this.query("SELECT 1 AS hit FROM inbox WHERE event_id = ?", eventId)[0];
@@ -525,18 +541,64 @@ export class SqlStore implements McpOAuthStore {
       acceptedAt,
     );
     if (inserted.length !== 1) return false;
+    const sendAt = this.coalesceSettles(wake.body, acceptedAt, settleHoldMs);
     this.run(
-      `INSERT INTO outbox (dedup_key, event_id, body_json, state, attempts, created_at, updated_at, webhook_target)
-       VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)`,
+      `INSERT INTO outbox (dedup_key, event_id, body_json, state, attempts, created_at, updated_at, webhook_target, next_attempt_at)
+       VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
       wake.dedupKey,
       eventId,
       JSON.stringify(wake.body),
       acceptedAt,
       acceptedAt,
       webhookTarget,
+      sendAt,
     );
     this.insertWakeInbox(wakeInboxDraft(wake, sendTarget(webhookTarget)), "queued");
     return true;
+  }
+
+  private coalesceSettles(body: Wake["body"], acceptedAt: string, holdMs: number): string | null {
+    if (holdMs <= 0) return null;
+    if (body.eventType !== SETTLED && body.eventType !== "thread.needs_input") return null;
+    const superseded = this.query(
+      `UPDATE outbox
+       SET state = 'coalesced', updated_at = ?, last_error = 'coalesced', next_attempt_at = NULL
+       WHERE ${PENDING_SETTLE_FOR_THREAD}
+       RETURNING dedup_key, webhook_target`,
+      acceptedAt,
+      body.environmentId,
+      body.threadId,
+    );
+    for (const row of superseded) this.setWakeDelivery(text(row, "webhook_target"), text(row, "dedup_key") ?? "", "coalesced");
+    if (body.eventType !== SETTLED) return null;
+    return new Date(Date.parse(acceptedAt) + holdMs).toISOString();
+  }
+
+  heldWakes(): HeldWake[] {
+    return this.query(
+      `SELECT id, body_json, webhook_target, next_attempt_at FROM outbox
+       WHERE state = 'pending' AND attempts = 0 AND next_attempt_at IS NOT NULL
+         AND json_extract(body_json, '$.eventType') = 'thread.run_settled'
+       ORDER BY next_attempt_at, id`,
+    ).map((row) => {
+      const body = JSON.parse(text(row, "body_json") ?? "{}") as Partial<Wake["body"]>;
+      return {
+        id: numberValue(row, "id"),
+        environmentId: body.environmentId ?? "",
+        threadId: body.threadId ?? "",
+        runId: body.runId ?? "",
+        webhookTarget: text(row, "webhook_target"),
+        sendAt: text(row, "next_attempt_at") ?? "",
+      };
+    });
+  }
+
+  nextPendingAttemptAt(nowIso: string): string | null {
+    const row = this.query(
+      "SELECT MIN(next_attempt_at) AS at FROM outbox WHERE state = 'pending' AND next_attempt_at > ?",
+      nowIso,
+    )[0];
+    return row ? text(row, "at") : null;
   }
 
   claimPendingOutbox(limit: number, nowIso: string, leaseMs = 300_000): OutboxRow[] {
@@ -718,10 +780,10 @@ export class SqlStore implements McpOAuthStore {
   }
 
   counts(): OutboxCounts {
-    const counts = { pending: 0, sending: 0, accepted: 0, failed: 0 };
+    const counts = { pending: 0, sending: 0, accepted: 0, failed: 0, coalesced: 0 };
     for (const row of this.query("SELECT state, COUNT(*) AS n FROM outbox GROUP BY state")) {
       const state = text(row, "state");
-      if (state === "pending" || state === "sending" || state === "accepted" || state === "failed") {
+      if (state === "pending" || state === "sending" || state === "accepted" || state === "failed" || state === "coalesced") {
         counts[state] = numberValue(row, "n");
       }
     }
@@ -732,11 +794,11 @@ export class SqlStore implements McpOAuthStore {
     this.transaction(() => {
       this.run(
         `DELETE FROM inbox WHERE dedup_key IN (
-           SELECT dedup_key FROM outbox WHERE state = 'accepted' AND updated_at < ?
+           SELECT dedup_key FROM outbox WHERE state IN ('accepted', 'coalesced') AND updated_at < ?
          )`,
         beforeIso,
       );
-      this.run("DELETE FROM outbox WHERE state = 'accepted' AND updated_at < ?", beforeIso);
+      this.run("DELETE FROM outbox WHERE state IN ('accepted', 'coalesced') AND updated_at < ?", beforeIso);
       this.run("DELETE FROM wake_inbox WHERE received_at < ?", beforeIso);
     });
   }

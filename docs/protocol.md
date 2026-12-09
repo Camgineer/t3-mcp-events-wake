@@ -113,6 +113,8 @@ Each delivery calls the webhook up to twice. A network error, a timeout, HTTP 40
 
 If the delivery is still retryable and the row has attempts left (`OUTBOX_MAX_ATTEMPTS`, default 5), the row returns to `pending` with `next_attempt_at`. The delay by the attempt count already stored is 5 seconds, 30 seconds, 2 minutes, then 10 minutes, or longer when the capped `Retry-After` exceeds that step. The 30 second cap means the header can only lengthen the first step. When attempts are exhausted, the row is `failed`. A row left in `sending` is claimed again after 300000 milliseconds.
 
+The Workers runtime holds each `thread.run_settled` row in `pending` with `next_attempt_at` set `SETTLE_COALESCE_MS` milliseconds ahead (default 120000). A newer settle for the same environment and thread moves the held row to `coalesced` and is held in its place, so a burst of settles sends only the last one. A `thread.needs_input` for that thread also moves the held settle to `coalesced` and is sent at once. A `coalesced` row is never sent and its inbox entry has `deliveryStatus` `coalesced`. The Durable Object alarm fires at the earliest future `next_attempt_at`, and the cron drains anything still due. `GET /admin/status` lists held settles under `heldWakes`. `0` turns this off. The Node daemon does not coalesce.
+
 The POST aborts after `WEBHOOK_TIMEOUT_MS` milliseconds. The default is 15000.
 
 When a delivery is accepted, fails with a non-retryable status, or exhausts its attempts, that key is cooled down in memory for one hour. The cooldown keeps at most 4096 keys. A later claim of a cooled key is returned to `pending` and is not posted.

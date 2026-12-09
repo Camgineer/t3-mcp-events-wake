@@ -33,7 +33,7 @@ export function noOwnedChannelGuidance(input: {
   };
 }
 
-export const WAKE_DELIVERY_STATUSES = ["queued", "muted", "accepted", "failed", "unresolved"] as const;
+export const WAKE_DELIVERY_STATUSES = ["queued", "muted", "accepted", "failed", "unresolved", "coalesced"] as const;
 export type WakeDeliveryStatus = (typeof WAKE_DELIVERY_STATUSES)[number];
 
 export type WakeInboxDraft = {

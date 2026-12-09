@@ -41,6 +41,7 @@ Do not edit by hand. `test/agent-text-contract.test.ts` fails when this file dri
 | `REAUTH_ALERT_ENABLED` | `src/cf/config.ts`, `src/config.ts` |
 | `REGISTRY_PATH` | `src/config.ts` |
 | `RETENTION_DAYS` | `src/cf/config.ts`, `src/config.ts` |
+| `SETTLE_COALESCE_MS` | `src/cf/config.ts` |
 | `SETUP_CLAIM_CODE` | `src/cf/config.ts` |
 | `STARTUP_RECONNECT_MAX_ATTEMPTS` | `src/config.ts` |
 | `SUBSCRIPTION_TTL_MS` | `src/cf/config.ts` |

@@ -458,6 +458,7 @@ export class WakeBridgeRuntime {
             : null,
       })),
       outbox: this.store.counts(),
+      heldWakes: this.store.heldWakes(),
       registrations: this.store.listRegistrations().map(publicRegistration),
       auth: this.store.authView(),
       subscriptions: this.store.listSubscriptions().map((row) => ({

@@ -153,6 +153,7 @@ function baseConfig(overrides: Partial<CfConfig> = {}): CfConfig {
     ingressMode: "auto",
     subscriptionTtlMs: 3_600_000,
     outboxMaxAttempts: 5,
+    settleCoalesceMs: 0,
     reauthAlertEnabled: false,
     retentionDays: 30,
     enableMcpProxy: false,
@@ -234,17 +235,19 @@ function harness(options: {
   lines: string[];
   alarms: number[];
   db: DatabaseSync;
+  clock: Clock;
 } {
   const db = new DatabaseSync(":memory:");
   const session = options.session ?? new FakeSession();
   const hits = options.hits ?? [];
   const lines = options.lines ?? [];
   const alarms = options.alarms ?? [];
+  const clock = clockAt(NOW);
   const runtime = new WakeBridgeRuntime({
     sql: new NodeSqlStorage(db),
     config: baseConfig(options.config),
     fetchImpl: recordingFetch(hits, options.statusFor),
-    clock: clockAt(NOW),
+    clock,
     sessionFactory: async () => (options.sessionFactory ? options.sessionFactory(session) : session),
     finishAuth: async () => undefined,
     scheduleAlarm: (epochMs) => {
@@ -252,7 +255,7 @@ function harness(options: {
     },
     log: { log: (line) => lines.push(line) },
   });
-  return { runtime, session, hits, lines, alarms, db };
+  return { runtime, session, hits, lines, alarms, db, clock };
 }
 
 function assertClean(text: string, extra: readonly string[] = []): void {
@@ -1022,6 +1025,7 @@ test("cf config ignores inline target secret and SqlStore tolerates CF rowsWritt
       fromEnv: { url: "https://hook.example/env", secretEnv: "TARGET_SECRET" },
     }),
     TARGET_SECRET: "env-target-secret",
+    SETTLE_COALESCE_MS: "0",
   } as unknown as CfEnv);
   assert.equal(parsed.webhookTargets.inlineOnly?.secret, "");
   assert.equal(parsed.webhookTargets.fromEnv?.secret, "env-target-secret");
@@ -1114,4 +1118,126 @@ test("syncTick retries once, then alerts the default route after two failed sync
   assert.equal(hits.filter((hit) => String(hit.body).includes("daemon.sync_failing")).length, 1);
   await assert.rejects(() => runtime.syncTick());
   assert.equal(hits.filter((hit) => String(hit.body).includes("daemon.sync_failing")).length, 1);
+});
+
+const THREAD_B = "00000000-0000-4000-8000-000000000005";
+const HOLD_MS = 120_000;
+
+async function coalescingRelay() {
+  const relay = harness({ config: { settleCoalesceMs: HOLD_MS } });
+  relay.runtime.store.setSigningSecret(OFFICIAL_SECRET);
+  for (const threadId of [THREAD, THREAD_B]) {
+    const registered = await relay.runtime.fetch(admin("/admin/register", ADMIN, { ...registrationBody, threadId, runId: null }));
+    assert.equal(registered.status, 200);
+  }
+  for (const name of ["thread.needs_input", "pr.watch_wake", "thread.run_settled"]) {
+    relay.runtime.store.saveSubscription({
+      eventType: name,
+      subscriptionId: "sub-live",
+      secret: OFFICIAL_SECRET,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: WHEN,
+    });
+  }
+  let sent = 0;
+  const deliver = async (name: string, data: Record<string, unknown>) => {
+    sent += 1;
+    const at = new Date(relay.clock.now()).toISOString();
+    const request = await signedBody(
+      OFFICIAL_SECRET,
+      { eventId: `evt-${sent}`, name, timestamp: at, data: { occurredAt: at, ...data } },
+      { "x-mcp-subscription-id": "sub-live" },
+      Math.floor(relay.clock.now() / 1000),
+    );
+    assert.equal((await relay.runtime.fetch(request)).status, 200);
+  };
+  return {
+    ...relay,
+    settle: (threadId: string, runId: string) => deliver("thread.run_settled", { threadId, runId, outcome: "completed" }),
+    needsInput: (threadId: string, runId: string) =>
+      deliver("thread.needs_input", { threadId, runId, requestId: `req-${runId}`, kind: "user_input" }),
+    advance: (ms: number) => relay.clock.sleep(ms),
+    alarm: () => relay.runtime.syncTick(),
+    sentWakes: () => relay.hits.map((hit) => JSON.parse(hit.body) as { eventType: string; threadId: string; runId: string }),
+  };
+}
+
+test("a burst of five settles for one thread sends one wake carrying the last settle", async () => {
+  const relay = await coalescingRelay();
+  for (let run = 1; run <= 5; run += 1) {
+    await relay.settle(THREAD, `run-${run}`);
+    assert.equal(relay.hits.length, 0, `settle ${run} must be held, not sent`);
+    if (run < 5) await relay.advance(20_000);
+  }
+  const lastSettleAt = relay.clock.now();
+  assert.equal(relay.alarms.at(-1), lastSettleAt + HOLD_MS);
+  const status = await relay.runtime.fetch(admin("/admin/status", ADMIN, undefined, "GET"));
+  const view = (await status.json()) as { heldWakes: Array<{ threadId: string; runId: string; sendAt: string }>; outbox: Record<string, number> };
+  assert.deepEqual(
+    view.heldWakes.map((held) => [held.threadId, held.runId, held.sendAt]),
+    [[THREAD, "run-5", new Date(lastSettleAt + HOLD_MS).toISOString()]],
+  );
+  assert.deepEqual(view.outbox, { pending: 1, sending: 0, accepted: 0, failed: 0, coalesced: 4 });
+
+  await relay.advance(HOLD_MS - 1);
+  await relay.alarm();
+  assert.equal(relay.hits.length, 0, "the wake must wait for the full quiet window");
+  await relay.advance(1);
+  await relay.alarm();
+  assert.deepEqual(relay.sentWakes().map((wake) => [wake.eventType, wake.runId]), [["thread.run_settled", "run-5"]]);
+  assert.equal(relay.hits[0]?.headers["idempotency-key"], settledDedupKey(THREAD, "run-5"));
+  assert.deepEqual(relay.runtime.store.counts(), { pending: 0, sending: 0, accepted: 1, failed: 0, coalesced: 4 });
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.equal(relay.hits.length, 1);
+});
+
+test("a lone settle is sent once when the quiet window closes", async () => {
+  assert.equal(parseCfConfig({} as CfEnv).settleCoalesceMs, HOLD_MS);
+  const relay = await coalescingRelay();
+  await relay.settle(THREAD, "run-1");
+  assert.equal(relay.hits.length, 0);
+  assert.equal(relay.alarms.at(-1), NOW + HOLD_MS);
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.deepEqual(relay.sentWakes().map((wake) => wake.runId), ["run-1"]);
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.equal(relay.hits.length, 1);
+});
+
+test("needs_input is sent at once and drops the held settle for that thread", async () => {
+  const relay = await coalescingRelay();
+  await relay.settle(THREAD, "run-1");
+  await relay.advance(30_000);
+  await relay.needsInput(THREAD, "run-2");
+  assert.deepEqual(relay.sentWakes().map((wake) => wake.eventType), ["thread.needs_input"]);
+  assert.equal(relay.runtime.store.counts().coalesced, 1);
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.deepEqual(relay.sentWakes().map((wake) => wake.eventType), ["thread.needs_input"]);
+});
+
+test("settles for different threads are held and sent independently", async () => {
+  const relay = await coalescingRelay();
+  await relay.settle(THREAD, "a-1");
+  await relay.advance(60_000);
+  await relay.settle(THREAD_B, "b-1");
+  await relay.advance(30_000);
+  await relay.settle(THREAD, "a-2");
+  await relay.advance(30_000);
+  await relay.alarm();
+  assert.equal(relay.hits.length, 0, "thread A restarted its window, thread B is not due yet");
+  await relay.advance(60_000);
+  await relay.alarm();
+  assert.deepEqual(relay.sentWakes().map((wake) => [wake.threadId, wake.runId]), [[THREAD_B, "b-1"]]);
+  await relay.advance(30_000);
+  await relay.alarm();
+  assert.deepEqual(
+    relay.sentWakes().map((wake) => [wake.threadId, wake.runId]),
+    [
+      [THREAD_B, "b-1"],
+      [THREAD, "a-2"],
+    ],
+  );
 });

@@ -32,6 +32,7 @@ export type CfConfig = {
   ingressMode: IngressMode;
   subscriptionTtlMs: number;
   outboxMaxAttempts: number;
+  settleCoalesceMs: number;
   reauthAlertEnabled: boolean;
   retentionDays: number;
   enableMcpProxy: boolean;
@@ -191,6 +192,7 @@ export function parseCfConfig(env: CfEnv): CfConfig {
       "SUBSCRIPTION_TTL_MS",
     ),
     outboxMaxAttempts: positive(envString(env, "OUTBOX_MAX_ATTEMPTS"), 5, "OUTBOX_MAX_ATTEMPTS"),
+    settleCoalesceMs: nonNegative(envString(env, "SETTLE_COALESCE_MS"), 120_000, "SETTLE_COALESCE_MS"),
     reauthAlertEnabled: flag(envString(env, "REAUTH_ALERT_ENABLED")),
     retentionDays: nonNegative(envString(env, "RETENTION_DAYS"), 30, "RETENTION_DAYS"),
     enableMcpProxy: flag(envString(env, "ENABLE_MCP_PROXY")),

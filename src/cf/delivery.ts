@@ -287,6 +287,19 @@ export class WakeDelivery {
   }
 
   async drain(): Promise<void> {
+    try {
+      await this.drainDue();
+    } finally {
+      await this.armNextAttempt();
+    }
+  }
+
+  private async armNextAttempt(): Promise<void> {
+    const next = this.store.nextPendingAttemptAt(iso(this.clock));
+    if (next !== null && this.scheduleAlarm) await this.scheduleAlarm(Date.parse(next));
+  }
+
+  private async drainDue(): Promise<void> {
     const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
     if (this.store.isMuted()) {
       const now = iso(this.clock);
@@ -297,7 +310,6 @@ export class WakeDelivery {
       if (claimed.length > 0) this.logLine("notifications muted");
       return;
     }
-    let earliestRetryAt: number | undefined;
     const blocked = new Set<string>();
     const logged = new Set<string>();
     for (let index = 0; index < claimed.length; index += 1) {
@@ -361,15 +373,11 @@ export class WakeDelivery {
         if (retrying) {
           const delay = outboxDelayMs(row.attempts, result.retryAfterMs);
           const nextAtMs = this.clock.now() + delay;
-          if (earliestRetryAt === undefined || nextAtMs < earliestRetryAt) earliestRetryAt = nextAtMs;
           this.store.rescheduleOutbox(row.id, now, new Date(nextAtMs).toISOString(), result.error);
           return;
         }
         this.store.markOutbox(row.id, "failed", now, result.error);
       });
-    }
-    if (earliestRetryAt !== undefined && this.scheduleAlarm) {
-      await this.scheduleAlarm(earliestRetryAt);
     }
   }
 

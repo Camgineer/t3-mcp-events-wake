@@ -16,7 +16,11 @@ function runtimeFor(state: CfDurableObjectState, env: CfEnv): WakeBridgeRuntime 
       openSdkSession(live ?? config, provider, globalThis.fetch.bind(globalThis)),
     finishAuth: (provider, params, live) =>
       finishSdkAuth(live ?? config, provider, params, globalThis.fetch.bind(globalThis)),
-    scheduleAlarm: (epochMs) => state.storage.setAlarm(epochMs),
+    scheduleAlarm: async (epochMs) => {
+      const current = await state.storage.getAlarm?.();
+      if (typeof current === "number" && current > Date.now() && current <= epochMs) return;
+      await state.storage.setAlarm(epochMs);
+    },
   });
 }
 

@@ -260,6 +260,7 @@ Booleans accept `1`, `true`, and `yes`. Any other string is false, including `"f
 | `POLL_MAX_EVENTS` | `50` | Page size for `events/poll` |
 | `MAX_SENDS_PER_HOUR` | `60` | Accepted sends per hour, counted per target (the default channel, each extra channel, and each named target have their own count). A fixed per-target failure budget of 8 failed attempts per hour sits beside it. While either is used up, that target's rows stay pending and other targets keep sending |
 | `OUTBOX_MAX_ATTEMPTS` | `5` | Attempts before an outbox row is `failed` |
+| `SETTLE_COALESCE_MS` | `120000` | Hold each `thread.run_settled` this long. A newer settle for the same thread replaces it and restarts the wait, so a burst sends one wake. A `thread.needs_input` drops the held settle. `0` sends at once |
 | `WEBHOOK_TIMEOUT_MS` | `15000` | Outbound POST timeout |
 | `REAUTH_ALERT_ENABLED` | false | POST `daemon.reauth_required` on HTTP 401 or 403 |
 | `RETENTION_DAYS` | `30` | Delete accepted outbox rows, and matching inbox rows, older than this |
