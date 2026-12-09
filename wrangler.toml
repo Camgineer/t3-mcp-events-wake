@@ -23,7 +23,7 @@ new_sqlite_classes = ["WakeBridgeDO"]
 
 [triggers]
 # Two renewal windows inside the 60-minute subscription TTL.
-crons = ["*/25 * * * *"]
+crons = ["*/10 * * * *"]
 
 # Placeholder vars only. Do not put real secrets in this file.
 # The Deploy to Cloudflare button does not need these secrets.

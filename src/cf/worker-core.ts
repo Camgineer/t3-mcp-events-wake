@@ -1,7 +1,7 @@
 import { UnauthorizedError, type OAuthClientMetadata } from "@modelcontextprotocol/client";
 
 import { iso, type Clock } from "../clock.ts";
-import type { ReauthAlertBody, Registration } from "../domain.ts";
+import type { ReauthAlertBody, Registration, SyncFailingBody } from "../domain.ts";
 import { redact, type Logger } from "../redact.ts";
 import { emptyRegistration } from "../registration-state.ts";
 import { ReauthRequiredError } from "../session.ts";
@@ -56,6 +56,7 @@ export type { BridgeSession, FinishAuth, RuntimeOptions, SessionFactory, SyncRes
 export const SETUP_SESSION_PURPOSE = "setup_session";
 export const SETUP_SESSION_TTL_SEC = 43_200;
 const REAUTH_ALERT_WINDOW_MS = 86_400_000;
+const SYNC_ALERT_WINDOW_MS = 6 * 3_600_000;
 const WORKER_REAUTH_HINT = "Open reauthUrl in a browser to sign in again.";
 const WORKER_REAUTH_FALLBACK = "Sign in again from the setup page.";
 
@@ -183,6 +184,7 @@ export class WakeBridgeRuntime {
       logLine,
       openSession,
       noteReauth: (status) => this.noteReauth(status),
+      noteSyncFailure: (streak) => this.noteSyncFailure(streak),
     });
     this.tools = new ProxyTools({
       store: this.store,
@@ -511,7 +513,8 @@ export class WakeBridgeRuntime {
       this.store.replaceRegistration(next);
       this.store.clearRetiredThread(environmentId, threadId);
     });
-    return json({ ok: true });
+    if (body.resync === false) return json({ ok: true });
+    return json({ ok: true, ...(await this.resyncAfterChange()) });
   }
 
   private async mcpProxy(
@@ -541,6 +544,17 @@ export class WakeBridgeRuntime {
     });
   }
 
+  // Subscriptions are filtered by registered threadIds at subscribe time, so a thread
+  // registered after the last sync gets no events until the next one. Resubscribe now.
+  private async resyncAfterChange(): Promise<{ resynced: boolean }> {
+    try {
+      await this.syncTick();
+      return { resynced: true };
+    } catch {
+      return { resynced: false };
+    }
+  }
+
   private async adminUnregister(request: Request): Promise<Response> {
     const denied = await this.guardAdmin(request);
     if (denied) return denied;
@@ -552,7 +566,7 @@ export class WakeBridgeRuntime {
     const runId = nullableString(body, "runId") ?? null;
     const removed = this.store.removeRegistration(environmentId, threadId, runId);
     if (!removed) return json({ error: "registration not found" }, 404);
-    return json({ ok: true });
+    return json({ ok: true, ...(await this.resyncAfterChange()) });
   }
 
   private async adminReplay(request: Request): Promise<Response> {
@@ -666,6 +680,34 @@ export class WakeBridgeRuntime {
 
   async syncTick(): Promise<SyncResult> {
     return this.sync.syncTick();
+  }
+
+  private async noteSyncFailure(streak: number): Promise<void> {
+    const at = iso(this.clock);
+    const previous = this.store.getMeta("sync_alert_sent_at");
+    if (previous) {
+      const then = Date.parse(previous);
+      if (!Number.isNaN(then) && Date.parse(at) - then < SYNC_ALERT_WINDOW_MS) return;
+    }
+    if (!isChannelConfigured(this.delivery.defaultChannel())) return;
+    const body: SyncFailingBody = {
+      schemaVersion: 1,
+      source: "daemon",
+      eventType: "daemon.sync_failing",
+      occurredAt: at,
+      environmentId: this.live().environmentId,
+      consecutiveFailures: streak,
+      lastSyncAt: this.store.lastSyncView().lastSyncAt,
+      hint: "The relay cannot renew its T3 subscriptions. Run POST /admin/sync; if it keeps failing, check T3 sign-in.",
+      untrusted: true,
+    };
+    try {
+      const result = await this.delivery.deliverWake(null, body, `sync_failing:${Math.floor(this.clock.now() / SYNC_ALERT_WINDOW_MS)}`);
+      if (result.outcome === "accepted") this.store.setMeta("sync_alert_sent_at", at);
+      else this.logLine("sync alert failed");
+    } catch {
+      this.logLine("sync alert failed");
+    }
   }
 
   private async noteReauth(status: 401 | 403): Promise<void> {

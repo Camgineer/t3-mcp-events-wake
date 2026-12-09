@@ -1,5 +1,5 @@
 import { iso, type Clock } from "../clock.ts";
-import type { DaemonPingBody, ReauthAlertBody, Wake } from "../domain.ts";
+import type { DaemonPingBody, ReauthAlertBody, SyncFailingBody, Wake } from "../domain.ts";
 import type { Logger } from "../redact.ts";
 import { outboxDelayMs, postWake, type FetchLike } from "../webhook.ts";
 import { annotateThreadWake } from "./bots.ts";
@@ -38,8 +38,8 @@ export type DeliveryDeps = {
   openSession(): Promise<BridgeSession>;
 };
 
-function isThreadWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody): body is Wake["body"] {
-  return body.eventType !== "daemon.ping" && body.eventType !== "daemon.reauth_required" && body.threadId.length > 0;
+function isThreadWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody): body is Wake["body"] {
+  return body.eventType !== "daemon.ping" && body.eventType !== "daemon.reauth_required" && body.eventType !== "daemon.sync_failing" && body.threadId.length > 0;
 }
 
 function wakeTitleBlank(body: Wake["body"]): boolean {
@@ -160,9 +160,9 @@ export class WakeDelivery {
   }
 
   private async enrichWakeBody(
-    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody,
     target: string | null,
-  ): Promise<Wake["body"] | DaemonPingBody | ReauthAlertBody> {
+  ): Promise<Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody> {
     if (!isThreadWake(body) || !wakeTitleBlank(body) || !this.humanDestination(target)) return body;
     const environmentId = body.environmentId.length > 0 ? body.environmentId : this.live().environmentId;
     const stored = this.storedThreadTitle(environmentId, body.threadId);
@@ -175,7 +175,7 @@ export class WakeDelivery {
 
   private async postConfigured(
     channel: ChannelConfig,
-    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody,
     dedupKey: string,
     timeoutMs: number,
   ): Promise<DeliveryResult> {
@@ -191,7 +191,7 @@ export class WakeDelivery {
   }
 
   private async fanOutExtras(
-    body: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody,
     dedupKey: string,
     timeoutMs: number,
   ): Promise<void> {
@@ -221,7 +221,7 @@ export class WakeDelivery {
 
   async deliverWake(
     target: string | null,
-    rawBody: Wake["body"] | DaemonPingBody | ReauthAlertBody,
+    rawBody: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody,
     dedupKey: string,
   ): Promise<DeliveryResult | { outcome: "unresolved" }> {
     const annotated = annotateThreadWake(rawBody, target ? this.extraByName(target) : undefined);

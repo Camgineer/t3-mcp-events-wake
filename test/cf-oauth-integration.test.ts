@@ -602,7 +602,7 @@ test("extra channel routing rules select the wake target ahead of the default ch
           { name: "thread.run_settled", delivery: ["poll"] },
           { name: "thread.needs_input", delivery: ["poll"] },
         ]),
-      poll: (request) => Promise.resolve(request.name === "thread.run_settled" && request.cursor === null ? pollPage : emptyPage),
+      poll: (request) => Promise.resolve(request.name === "thread.run_settled" ? pollPage : emptyPage),
     }),
   });
   assert.equal((await runtime.fetch(new Request(`${PUBLIC}/mcp`, { method: "POST" }))).status, 404);

@@ -103,6 +103,18 @@ export type ReauthAlertBody = {
   reauthUrl?: string;
 };
 
+export type SyncFailingBody = {
+  schemaVersion: 1;
+  source: "daemon";
+  eventType: "daemon.sync_failing";
+  occurredAt: string;
+  environmentId: string;
+  consecutiveFailures: number;
+  lastSyncAt: string | null;
+  hint: string;
+  untrusted: true;
+};
+
 export type DaemonPingBody = {
   schemaVersion: 1;
   source: "daemon";

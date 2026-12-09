@@ -151,7 +151,7 @@ export function renderWranglerToml(input: WranglerTomlInput): string {
     'new_sqlite_classes = ["WakeBridgeDO"]',
     "",
     "[triggers]",
-    'crons = ["*/25 * * * *"]',
+    'crons = ["*/10 * * * *"]',
     "",
     "[vars]",
     ...vars.map(([key, value]) => `${key} = ${tomlString(value)}`),

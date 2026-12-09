@@ -242,12 +242,12 @@ test("setup login locks out after 5 failures, refuses a valid password, then bac
   assert.equal(admin.store.getMeta("setup:login_locked_until"), null);
 });
 
-test("wrangler.toml keeps workers.dev, disables preview URLs, and renews every 25 minutes", async () => {
+test("wrangler.toml keeps workers.dev, disables preview URLs, and renews every 10 minutes", async () => {
   const rootDir = fileURLToPath(new URL("..", import.meta.url));
   const wranglerToml = await readFile(join(rootDir, "wrangler.toml"), "utf8");
   assert.match(wranglerToml, /^workers_dev = true$/m);
   assert.match(wranglerToml, /^preview_urls = false$/m);
-  assert.match(wranglerToml, /crons = \["\*\/25 \* \* \* \*"\]/);
+  assert.match(wranglerToml, /crons = \["\*\/10 \* \* \* \*"\]/);
   const varsSection = wranglerToml.split("[vars]")[1] ?? "";
   for (const line of varsSection.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -262,7 +262,7 @@ test("wrangler.toml keeps workers.dev, disables preview URLs, and renews every 2
     enableMcpProxy: false,
     denyTools: "",
   });
-  assert.match(rendered, /crons = \["\*\/25 \* \* \* \*"\]/);
+  assert.match(rendered, /crons = \["\*\/10 \* \* \* \*"\]/);
   assert.match(rendered, /^workers_dev = true$/m);
   assert.match(rendered, /^preview_urls = false$/m);
   assert.equal(rendered.includes("*/40 * * * *"), false);
@@ -351,7 +351,7 @@ test("syncTick records lastSyncAt and a safe lastSyncError on setup state and ad
       return true;
     },
   );
-  assert.equal(closed, 2);
+  assert.equal(closed, 3);
   const failedAt = new Date(at.ms).toISOString();
   assert.equal(runtime.store.getMeta("last_sync_at"), failedAt);
   assert.equal(runtime.store.getMeta("last_sync_error"), "sync_failed");
@@ -429,7 +429,7 @@ test("POST /admin/register keeps omitted routing fields and clears explicit null
     }),
   );
   assert.equal(created.status, 200);
-  assert.deepEqual(await created.json(), { ok: true });
+  assert.deepEqual(await created.json(), { ok: true, resynced: true });
 
   const omitted = await runtime.fetch(
     new Request(`${PUBLIC}/admin/register`, {

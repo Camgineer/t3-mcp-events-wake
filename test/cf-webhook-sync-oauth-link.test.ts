@@ -300,6 +300,7 @@ function admin(pathname: string, token: string, body?: unknown, method = "POST")
 }
 
 const registrationBody = {
+  resync: false,
   environmentId: ENV,
   threadId: THREAD,
   runId: RUN,
@@ -1101,4 +1102,16 @@ test("cf config ignores inline target secret and SqlStore tolerates CF rowsWritt
   );
   assert.equal(unreg.status, 200);
   assert.equal(runtime.store.listRegistrations().length, 0);
+});
+
+test("syncTick retries once, then alerts the default route after two failed syncs in a row", async () => {
+  const session = new FakeSession();
+  session.listEvents = () => Promise.reject(new Error("boom"));
+  const { runtime, hits } = harness({ session });
+  await assert.rejects(() => runtime.syncTick());
+  assert.equal(hits.some((hit) => String(hit.body).includes("daemon.sync_failing")), false);
+  await assert.rejects(() => runtime.syncTick());
+  assert.equal(hits.filter((hit) => String(hit.body).includes("daemon.sync_failing")).length, 1);
+  await assert.rejects(() => runtime.syncTick());
+  assert.equal(hits.filter((hit) => String(hit.body).includes("daemon.sync_failing")).length, 1);
 });

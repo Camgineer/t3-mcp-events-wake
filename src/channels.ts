@@ -1,5 +1,5 @@
 import type { Clock } from "./clock.ts";
-import type { DaemonPingBody, ReauthAlertBody, Wake } from "./domain.ts";
+import type { DaemonPingBody, ReauthAlertBody, SyncFailingBody, Wake } from "./domain.ts";
 import type { Logger } from "./redact.ts";
 import { openRequestSignal } from "./request-signal.ts";
 import { discardResponseBody, isWebhookRedirect, postWake, type FetchLike } from "./webhook.ts";
@@ -114,13 +114,22 @@ function routedTitle(body: Wake["body"]): string {
   return title.length > 0 ? title : "Thread";
 }
 
-export function formatHumanWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody): HumanWake {
+export function formatHumanWake(body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody): HumanWake {
   switch (body.eventType) {
     case "daemon.ping":
       return {
         title: "Wake bridge ping",
         text: "Wake bridge ping. The receiver is connected.",
         tag: "ping",
+      };
+    case "daemon.sync_failing":
+      return {
+        title: "Wake relay sync failing",
+        text: joinLines([
+          `Wake relay sync failed ${body.consecutiveFailures} times in a row. Wakes may be missed.`,
+          body.hint,
+        ]),
+        tag: "warning",
       };
     case "daemon.reauth_required": {
       const link = httpsLink(body.reauthUrl);
@@ -314,7 +323,7 @@ async function postWithRetry(input: {
 
 export async function postChannelWake(input: {
   channel: ChannelConfig;
-  body: Wake["body"] | DaemonPingBody | ReauthAlertBody;
+  body: Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody;
   dedupKey: string;
   fetchImpl: FetchLike;
   clock: Clock;

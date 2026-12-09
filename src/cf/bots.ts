@@ -1,4 +1,4 @@
-import type { DaemonPingBody, ReauthAlertBody, Wake } from "../domain.ts";
+import type { DaemonPingBody, ReauthAlertBody, SyncFailingBody, Wake } from "../domain.ts";
 import { CONTEXT_TEXT_MAX, type ExtraChannel } from "./extra-channels.ts";
 import type { McpProxyCaller } from "./mcp-proxy.ts";
 
@@ -14,7 +14,7 @@ type ContextKey = (typeof CONTEXT_KEYS)[number];
 
 const THREAD_EVENTS = new Set(["thread.run_settled", "thread.needs_input", "pr.watch_wake"]);
 
-type Deliverable = Wake["body"] | DaemonPingBody | ReauthAlertBody;
+type Deliverable = Wake["body"] | DaemonPingBody | ReauthAlertBody | SyncFailingBody;
 
 export function resolveAutoWebhookTarget(input: {
   caller: McpProxyCaller | undefined;

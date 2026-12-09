@@ -45,6 +45,10 @@ const AUTO_ENROLL_INTERVAL_MS = 30_000;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const MAX_CHALLENGE_BYTES = 8 * 1024;
 
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 60) : "unknown";
+}
+
 function sameRegistration(left: Registration, right: Registration): boolean {
   return left.environmentId === right.environmentId && left.threadId === right.threadId && left.runId === right.runId;
 }
@@ -91,6 +95,7 @@ export type SyncDeps = {
   logLine(line: string): void;
   openSession(): Promise<BridgeSession>;
   noteReauth(status: 401 | 403): Promise<void>;
+  noteSyncFailure(streak: number): Promise<void>;
 };
 
 export class SyncEngine {
@@ -289,6 +294,25 @@ export class SyncEngine {
   }
 
   async syncTick(): Promise<SyncResult> {
+    try {
+      return await this.syncTickOnce();
+    } catch (first) {
+      this.logLine(`sync attempt 1 failed name=${errorName(first)}`);
+      try {
+        const result = await this.syncTickOnce();
+        this.store.setMeta("sync_fail_streak", "0");
+        return result;
+      } catch (second) {
+        const streak = Number(this.store.getMeta("sync_fail_streak") ?? "0") + 1;
+        this.store.setMeta("sync_fail_streak", String(Number.isFinite(streak) ? streak : 1));
+        this.logLine(`sync attempt 2 failed name=${errorName(second)} streak=${streak}`);
+        if (streak >= 2) await this.deps.noteSyncFailure(streak).catch(() => undefined);
+        throw second;
+      }
+    }
+  }
+
+  private async syncTickOnce(): Promise<SyncResult> {
     let session: BridgeSession | undefined;
     let syncError = "";
     try {
@@ -301,6 +325,7 @@ export class SyncEngine {
       if (this.webhookReady(listed)) {
         await this.subscribeAll(session, listed);
         this.store.setMeta("active_ingress", "webhook");
+        this.store.setMeta("sync_fail_streak", "0");
         return { ingress: "webhook", auth: "ok" };
       }
       await this.pollPass(session, listed);
