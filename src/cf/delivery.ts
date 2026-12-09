@@ -287,21 +287,21 @@ export class WakeDelivery {
   }
 
   async drain(): Promise<void> {
+    let claimedAt = iso(this.clock);
     try {
-      let progressed = true;
-      while (progressed) progressed = await this.drainDue();
+      while (await this.drainDue(claimedAt)) claimedAt = iso(this.clock);
     } finally {
-      await this.armNextAttempt();
+      await this.armNextAttempt(claimedAt);
     }
   }
 
-  private async armNextAttempt(): Promise<void> {
-    const next = this.store.nextPendingAttemptAt(iso(this.clock));
+  private async armNextAttempt(claimedAt: string): Promise<void> {
+    const next = this.store.nextPendingAttemptAt(claimedAt);
     if (next !== null && this.scheduleAlarm) await this.scheduleAlarm(Date.parse(next));
   }
 
-  private async drainDue(): Promise<boolean> {
-    const claimed = this.store.claimPendingOutbox(100, iso(this.clock), OUTBOX_LEASE_MS);
+  private async drainDue(claimedAt: string): Promise<boolean> {
+    const claimed = this.store.claimPendingOutbox(100, claimedAt, OUTBOX_LEASE_MS);
     if (this.store.isMuted()) {
       const now = iso(this.clock);
       for (const row of claimed) {

@@ -59,7 +59,8 @@ const SETTLED = "thread.run_settled";
 const PENDING_SETTLE_FOR_THREAD = `state = 'pending'
   AND json_extract(body_json, '$.eventType') = 'thread.run_settled'
   AND json_extract(body_json, '$.environmentId') = ?
-  AND json_extract(body_json, '$.threadId') = ?`;
+  AND json_extract(body_json, '$.threadId') = ?
+  AND julianday(json_extract(body_json, '$.occurredAt')) <= julianday(?)`;
 
 export type RetiredThread = {
   environmentId: string;
@@ -568,6 +569,7 @@ export class SqlStore implements McpOAuthStore {
       acceptedAt,
       body.environmentId,
       body.threadId,
+      body.occurredAt,
     );
     for (const row of superseded) this.setWakeDelivery(text(row, "webhook_target"), text(row, "dedup_key") ?? "", "coalesced");
     if (body.eventType !== SETTLED) return null;
@@ -578,11 +580,18 @@ export class SqlStore implements McpOAuthStore {
     return (
       this.query(
         `SELECT 1 AS hit FROM outbox held JOIN outbox newer
-           ON newer.id > held.id
+           ON newer.id <> held.id
           AND newer.state <> 'coalesced'
           AND json_extract(newer.body_json, '$.eventType') IN ('thread.run_settled', 'thread.needs_input')
           AND json_extract(newer.body_json, '$.environmentId') = json_extract(held.body_json, '$.environmentId')
           AND json_extract(newer.body_json, '$.threadId') = json_extract(held.body_json, '$.threadId')
+          AND (
+            julianday(json_extract(newer.body_json, '$.occurredAt')) > julianday(json_extract(held.body_json, '$.occurredAt'))
+            OR (
+              julianday(json_extract(newer.body_json, '$.occurredAt')) = julianday(json_extract(held.body_json, '$.occurredAt'))
+              AND newer.id > held.id
+            )
+          )
          WHERE held.id = ? AND json_extract(held.body_json, '$.eventType') = 'thread.run_settled'
          LIMIT 1`,
         id,

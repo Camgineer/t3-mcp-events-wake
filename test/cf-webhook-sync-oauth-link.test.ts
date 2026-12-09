@@ -1167,6 +1167,7 @@ async function coalescingRelay() {
       deliver("thread.needs_input", { threadId, runId, requestId: `req-${runId}`, kind: "user_input" }),
     advance: (ms: number) => relay.clock.sleep(ms),
     alarm: () => relay.runtime.syncTick(),
+    deliver,
     onNextPost: (hook: () => Promise<void>) => {
       duringPost = hook;
     },
@@ -1288,4 +1289,36 @@ test("a claimed settle is dropped when needs_input for its thread arrives while 
     ],
   );
   assert.deepEqual(relay.runtime.store.counts(), { pending: 0, sending: 0, accepted: 2, failed: 0, coalesced: 1 });
+});
+
+test("an older needs_input that arrives after a newer settle does not drop the settle", async () => {
+  const relay = await coalescingRelay();
+  const askedAt = new Date(relay.clock.now()).toISOString();
+  await relay.advance(1_000);
+  await relay.settle(THREAD, "run-1");
+  await relay.deliver("thread.needs_input", {
+    threadId: THREAD,
+    runId: "run-1",
+    requestId: "req-old",
+    kind: "user_input",
+    occurredAt: askedAt,
+  });
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.deepEqual(
+    relay.sentWakes().map((wake) => wake.eventType),
+    ["thread.needs_input", "thread.run_settled"],
+  );
+});
+
+test("a stale settle inserted after a newer one is dropped and the newer one is sent", async () => {
+  const relay = await coalescingRelay();
+  const staleAt = new Date(relay.clock.now()).toISOString();
+  await relay.advance(10_000);
+  await relay.settle(THREAD, "run-2");
+  await relay.deliver("thread.run_settled", { threadId: THREAD, runId: "run-1", outcome: "completed", occurredAt: staleAt });
+  await relay.advance(HOLD_MS);
+  await relay.alarm();
+  assert.deepEqual(relay.sentWakes().map((wake) => wake.runId), ["run-2"]);
+  assert.deepEqual(relay.runtime.store.counts(), { pending: 0, sending: 0, accepted: 1, failed: 0, coalesced: 1 });
 });
